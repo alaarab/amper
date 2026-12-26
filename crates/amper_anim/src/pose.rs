@@ -150,13 +150,17 @@ impl Skeleton {
     /// Panics if `out` or either pose array has fewer than `bone_count()` entries.
     pub fn globals(&self, pose: &Pose, root: Mat4, out: &mut [Mat4]) {
         for (i, parent) in self.parents.iter().enumerate() {
-            out[i] = parent.map_or(root, |p| out[p])
-                * Mat4::from_scale_rotation_translation(
-                    self.scales[i],
-                    pose.rotations[i],
-                    pose.translations[i],
-                );
+            out[i] = parent.map_or(root, |p| out[p]) * self.local(pose, i);
         }
+    }
+
+    /// One bone's transform below its parent.
+    pub(crate) fn local(&self, pose: &Pose, bone: usize) -> Mat4 {
+        Mat4::from_scale_rotation_translation(
+            self.scales[bone],
+            pose.rotations[bone],
+            pose.translations[bone],
+        )
     }
 
     /// One bone's transform as [`globals`](Self::globals) finds it under an identity root. It

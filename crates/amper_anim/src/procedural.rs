@@ -1,10 +1,15 @@
 //! Procedural lean, spring motion and aiming for animated skeletons.
 
 use amper_client_core::Error;
-use glam::{Mat4, Quat, Vec3};
+use glam::{Quat, Vec3};
 use serde::Deserialize;
 
-use crate::{Pose, Skeleton, feet::smooth, graph::joint};
+use crate::{
+    Pose, Skeleton,
+    body::Evaluation,
+    feet::{rotation, smooth},
+    graph::joint,
+};
 
 #[derive(Default)]
 pub(crate) struct Presets {
@@ -158,6 +163,13 @@ impl Spring {
             self.apply_weighted(pose, acceleration, dt, 1.);
         }
     }
+    /// [`apply`](Self::apply) for a pose under evaluation.
+    pub(crate) fn drive(&mut self, body: &mut Evaluation<'_>, acceleration: Vec3, dt: f32) {
+        if dt.is_finite() && dt >= 0. && acceleration.is_finite() {
+            let turned = self.turned(body.pose().rotations[self.bone], acceleration, dt, 1.);
+            body.set_rotation(self.bone, turned);
+        }
+    }
     pub(crate) fn apply_weighted(
         &mut self,
         pose: &mut Pose,
@@ -165,6 +177,11 @@ impl Spring {
         dt: f32,
         weight: f32,
     ) {
+        pose.rotations[self.bone] =
+            self.turned(pose.rotations[self.bone], acceleration, dt, weight);
+    }
+    /// Advances the spring and returns `rotation` bent by it.
+    fn turned(&mut self, rotation: Quat, acceleration: Vec3, dt: f32, weight: f32) -> Quat {
         let force = Vec3::Y.cross(self.gravity - acceleration * self.drag);
         // Substeps keep the implicit spring stable through a render stall.
         let steps = (dt * 120.0).ceil().clamp(1.0, 32.0) as u32;
@@ -180,28 +197,29 @@ impl Spring {
                 Vec3::ZERO
             };
         }
-        pose.rotations[self.bone] =
-            (pose.rotations[self.bone] * Quat::from_scaled_axis(self.angle * weight)).normalize();
+        (rotation * Quat::from_scaled_axis(self.angle * weight)).normalize()
     }
 }
 
-pub(crate) fn aim(
-    skeleton: &Skeleton,
-    pose: &mut Pose,
-    globals: &[Mat4],
-    root: Mat4,
+/// The axis of a world-space `turn` for each bone of a look chain. All are taken from the pose as
+/// it stands before the look and the springs, so read them before either writes.
+pub(crate) fn aim_axes(
+    body: &mut Evaluation<'_>,
     chain: &[(usize, f32)],
     turn: Vec3,
+    axes: &mut Vec<Vec3>,
 ) {
-    for &(bone, share) in chain {
-        let parent = skeleton.parents[bone].map_or(root, |parent| globals[parent]);
-        let axis = parent
-            .to_scale_rotation_translation()
-            .1
-            .normalize()
-            .conjugate()
-            * turn;
-        pose.rotations[bone] =
-            (Quat::from_scaled_axis(axis * share) * pose.rotations[bone]).normalize();
+    axes.clear();
+    axes.extend(
+        chain
+            .iter()
+            .map(|&(bone, _)| rotation(body.parent(bone)).conjugate() * turn),
+    );
+}
+
+pub(crate) fn aim(body: &mut Evaluation<'_>, chain: &[(usize, f32)], axes: &[Vec3]) {
+    for (&(bone, share), &axis) in chain.iter().zip(axes) {
+        let turned = Quat::from_scaled_axis(axis * share) * body.pose().rotations[bone];
+        body.set_rotation(bone, turned.normalize());
     }
 }

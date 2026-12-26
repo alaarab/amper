@@ -4,6 +4,7 @@ use glam::{Affine3A, Mat4, Quat, Vec3};
 
 use crate::{
     LayerId, LayerView, Pose, PoseEdit, PoseHooks, RigConfig, RigId,
+    body::Body,
     feet::{Feet, FootLocks, Pivot, Step, flat, point},
     graph::{BoundGraph, Fallback, Graph, Timeline},
     layer::{Command, LayerState, LayerStep},
@@ -13,8 +14,7 @@ use crate::{
 };
 
 pub(crate) struct Rig {
-    pub global: Vec<Mat4>,
-    pub pose: Pose,
+    pub body: Body,
     pub motion: Motion,
     layers: Vec<LayerState>,
     previous: Pose,
@@ -27,6 +27,7 @@ pub(crate) struct Rig {
     fallback_lean: Option<Lean>,
     use_look: bool,
     look_turn: Vec3,
+    look_axes: Vec<Vec3>,
     /// The last measured velocity. A rig that was just put down has none.
     velocity: Option<Vec3>,
     initialized: bool,
@@ -54,8 +55,7 @@ impl Rig {
     pub(crate) fn heap_bytes(&self) -> usize {
         use amper_client_core::vec_bytes;
 
-        vec_bytes(&self.global)
-            + self.pose.heap_bytes()
+        self.body.heap_bytes()
             + self.previous.heap_bytes()
             + vec_bytes(&self.layers)
             + self
@@ -65,6 +65,7 @@ impl Rig {
                 .sum::<usize>()
             + vec_bytes(&self.overlay_times)
             + vec_bytes(&self.springs)
+            + vec_bytes(&self.look_axes)
     }
 
     /// A rig for one character. An error names the graph and the preset that did not bind.
@@ -122,12 +123,8 @@ impl Rig {
             })
             .transpose()?
             .unwrap_or_default();
-        let mut global = vec![Mat4::IDENTITY; model.skeleton.bone_count()];
-        let pose = Pose::rest(&model.skeleton);
-        model.skeleton.globals(&pose, Mat4::IDENTITY, &mut global);
         Ok(Self {
-            global,
-            pose,
+            body: Body::new(&model.skeleton),
             previous: Pose::rest(&model.skeleton),
             overlay_times: if graph.layers.len() > 1 {
                 vec![None; model.skeleton.bone_count()]
@@ -157,6 +154,7 @@ impl Rig {
             fallback_lean,
             use_look: config.look,
             look_turn: Vec3::ZERO,
+            look_axes: Vec::with_capacity(graph.look.len()),
             velocity: None,
             initialized: false,
         })
@@ -197,7 +195,9 @@ impl Rig {
 
     pub(crate) fn planted(&self) -> Option<u8> {
         let feet = self.feet.as_ref()?;
-        Some(self.locks.planted(feet, &self.global) as u8)
+        let globals = self.body.globals();
+        let toe_heights = || feet.legs.map(|leg| point(globals[leg.toe]).y);
+        Some(self.locks.planted(toe_heights) as u8)
     }
 
     pub(crate) fn initialized(&self) -> bool {
@@ -280,7 +280,10 @@ impl Rig {
                 .unwrap_or(ease)
         });
         let mut idle = self.layers[graph.locomotion].is_idle(&graph.layers[graph.locomotion]);
-        self.pose.copy_from(&skeleton.rest);
+        // From here to `finish` the pose is written, and only `body` knows its transforms.
+        let mut body = self.body.evaluate(skeleton, root);
+        let pose = body.pose_mut();
+        pose.copy_from(&skeleton.rest);
         for (i, (state, layer)) in self.layers.iter_mut().zip(&graph.layers).enumerate() {
             let dt = match layer.timeline {
                 Timeline::World => world_dt,
@@ -320,9 +323,9 @@ impl Rig {
             if state.weight > 0.0 {
                 let start = profiler.start();
                 if layer.additive {
-                    self.pose.add(&state.pose, &layer.mask, state.weight);
+                    pose.add(&state.pose, &layer.mask, state.weight);
                 } else {
-                    self.pose.blend(&state.pose, &layer.mask, state.weight);
+                    pose.blend(&state.pose, &layer.mask, state.weight);
                 }
                 AnimProfiler::record(&mut profiler.stats.blend_ms, start);
             }
@@ -352,8 +355,6 @@ impl Rig {
         if world_dt > 0.0 || !tracked {
             self.velocity = tracked.then_some(raw_velocity);
         }
-        skeleton.globals(&self.pose, root, &mut self.global);
-        let mut lean_changed = false;
         // The bound per-unit preset, or the model's own legs when the rig names none.
         let feet = self.feet;
         if let Some(feet) = &feet {
@@ -371,34 +372,32 @@ impl Rig {
                 } else {
                     (Vec3::ZERO, 0.0)
                 };
-                let parent = skeleton.parents[feet.pelvis].map_or(root, |p| self.global[p]);
+                // The chest pitches about an axis of the pose before the pelvis moves.
+                let chest = feet.torso;
+                let chest_parent = (chest_pitch != 0.0).then(|| body.parent(chest));
                 if offset != Vec3::ZERO || reach != 0.0 || pitch != 0.0 {
                     let turn = Quat::from_rotation_y(yaw);
-                    let inverse = parent.inverse();
-                    self.pose.translations[feet.pelvis] +=
-                        inverse.transform_vector3(turn * (offset + Vec3::Z * reach));
+                    let inverse = body.parent(feet.pelvis).inverse();
+                    let moved = body.pose().translations[feet.pelvis]
+                        + inverse.transform_vector3(turn * (offset + Vec3::Z * reach));
+                    body.set_translation(feet.pelvis, moved);
                     let axis = inverse.transform_vector3(turn * Vec3::X).normalize();
-                    self.pose.rotations[feet.pelvis] = (Quat::from_axis_angle(axis, pitch)
-                        * self.pose.rotations[feet.pelvis])
-                        .normalize();
-                    lean_changed = true;
+                    let turned =
+                        Quat::from_axis_angle(axis, pitch) * body.pose().rotations[feet.pelvis];
+                    body.set_rotation(feet.pelvis, turned.normalize());
                 }
-                if chest_pitch != 0.0 {
-                    let chest = feet.torso;
-                    let parent = skeleton.parents[chest].map_or(root, |p| self.global[p]);
+                if let Some(parent) = chest_parent {
                     let axis = parent
                         .inverse()
                         .transform_vector3(Vec3::Y.cross(facing))
                         .normalize();
-                    self.pose.rotations[chest] = (Quat::from_axis_angle(axis, chest_pitch)
-                        * self.pose.rotations[chest])
-                        .normalize();
-                    lean_changed = true;
+                    let turned =
+                        Quat::from_axis_angle(axis, chest_pitch) * body.pose().rotations[chest];
+                    body.set_rotation(chest, turned.normalize());
                 }
             }
         }
 
-        let mut rebuilt = false;
         if let Some(hooks) = hooks {
             let mut edit = PoseEdit {
                 rig: id,
@@ -406,28 +405,22 @@ impl Rig {
                 rig_dt,
                 world_dt,
                 skeleton,
-                pose: &mut self.pose,
+                pose: body.pose_mut(),
                 layers: &self.layers,
                 graph_layers: &graph.layers,
                 edited: false,
             };
             amper_client_core::heap_scope!(Game, hooks.edit_pose(&mut edit));
-            if edit.edited {
-                debug_assert!(
-                    self.pose.translations.iter().all(|t| t.is_finite())
-                        && self
-                            .pose
+            let (edited, pose) = (edit.edited, body.pose());
+            debug_assert!(
+                !edited
+                    || pose.translations.iter().all(|t| t.is_finite())
+                        && pose
                             .rotations
                             .iter()
                             .all(|q| q.is_finite() && q.is_normalized()),
-                    "PoseHooks::edit_pose wrote a non-finite translation or a non-unit rotation"
-                );
-                skeleton.globals(&self.pose, root, &mut self.global);
-                rebuilt = true;
-            }
-        }
-        if lean_changed && !rebuilt {
-            skeleton.globals(&self.pose, root, &mut self.global);
+                "PoseHooks::edit_pose wrote a non-finite translation or a non-unit rotation"
+            );
         }
 
         let ik = profiler.start();
@@ -482,7 +475,7 @@ impl Rig {
             let query = base_state.is_some_and(|state| state.terrain);
             for (side, (height, weight)) in self.terrain.iter_mut().enumerate() {
                 let sample = if query && let Some(hook) = hooks {
-                    let ball = point(self.global[feet.legs[side].toe]);
+                    let ball = point(body.global(feet.legs[side].toe));
                     amper_client_core::heap_scope!(Game, hook.ground_height(id, ball))
                 } else {
                     None
@@ -504,9 +497,7 @@ impl Rig {
             }
             self.locks.apply(
                 feet,
-                skeleton,
-                &mut self.pose,
-                &mut self.global,
+                &mut body,
                 Step {
                     root,
                     yaw,
@@ -545,17 +536,14 @@ impl Rig {
                 }
             }
         }
-        let mut update_globals = !self.springs.is_empty();
-        for spring in &mut self.springs {
-            spring.apply(&mut self.pose, fwd * acceleration, rig_dt);
-        }
+        self.look_axes.clear();
         if self.use_look
             && let Some(&(head, _)) = graph.look.last()
         {
             let (target, weight) = aim;
             let desired = target
                 .filter(|_| weight > 0. && facing != Vec3::ZERO)
-                .map(|target| (target - point(self.global[head])).normalize_or_zero())
+                .map(|target| (target - point(body.global(head))).normalize_or_zero())
                 .filter(|direction| *direction != Vec3::ZERO)
                 .map(|direction| {
                     Quat::from_rotation_arc(facing, direction)
@@ -574,27 +562,21 @@ impl Rig {
                 desired
             };
             if let Some(turn) = turn {
-                procedural::aim(
-                    skeleton,
-                    &mut self.pose,
-                    &self.global,
-                    root,
-                    &graph.look,
-                    turn,
-                );
-                update_globals = true;
+                procedural::aim_axes(&mut body, &graph.look, turn, &mut self.look_axes);
             }
         }
-        if update_globals {
-            skeleton.globals(&self.pose, root, &mut self.global);
+        for spring in &mut self.springs {
+            spring.drive(&mut body, fwd * acceleration, rig_dt);
         }
+        procedural::aim(&mut body, &graph.look, &self.look_axes);
+        body.finish();
         AnimProfiler::record(&mut profiler.stats.ik_ms, ik);
         let (bone, bone_step_degrees) = if self.initialized {
             let mut smallest = 1.0_f32;
             let mut bone = 0;
             for joint in &skeleton.skin.joints {
                 let index = joint.bone as usize;
-                let dot = self.pose.rotations[index]
+                let dot = self.body.pose().rotations[index]
                     .dot(self.previous.rotations[index])
                     .abs();
                 if dot < smallest {
@@ -609,7 +591,7 @@ impl Rig {
         let hip = self
             .feet
             .as_ref()
-            .map_or(position, |feet| point(self.global[feet.pelvis]));
+            .map_or(position, |feet| point(self.body.globals()[feet.pelvis]));
         self.motion = Motion {
             rig: id,
             root: position,
@@ -619,8 +601,9 @@ impl Rig {
             clip_seconds: base.at,
             speed,
             feet: self.feet.as_ref().map_or([[position; 2]; 2], |feet| {
+                let globals = self.body.globals();
                 feet.legs
-                    .map(|leg| [point(self.global[leg.ankle]), point(self.global[leg.toe])])
+                    .map(|leg| [point(globals[leg.ankle]), point(globals[leg.toe])])
             }),
             lock_weights: self.locks.weights(),
             bone,
@@ -632,7 +615,7 @@ impl Rig {
             },
             strike: self.layers.iter().any(|layer| layer.strike),
         };
-        self.previous.copy_from(&self.pose);
+        self.previous.copy_from(self.body.pose());
         self.initialized = true;
     }
 }
@@ -686,4 +669,94 @@ fn animation_layer_scales_rig_delta() {
         }
     ));
     assert_eq!(dt(&clocks, rig, frame), frame.dt * 0.25);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Anim, figure};
+    use amper_assets::ModelId;
+    use amper_client_core::{DataPath, PaletteArena};
+
+    const MODEL: ModelId = ModelId(0);
+
+    struct Nod;
+
+    impl PoseHooks for Nod {
+        fn ground_height(&mut self, _: RigId, _: Vec3) -> Option<f32> {
+            Some(0.02)
+        }
+        fn edit_pose(&mut self, edit: &mut PoseEdit<'_>) {
+            edit.rotations_mut()[4] = Quat::from_rotation_x(0.1);
+        }
+    }
+
+    /// The most transforms one rig works out in a frame of standing, turning, running and stopping,
+    /// and the bones it has.
+    fn most(parts: u32, config: &RigConfig, hook: bool) -> Result<(usize, usize), Error> {
+        let mut anim = Anim::with_capacity(1);
+        anim.register_model(MODEL, &figure::figure(0.0))?;
+        let graph = anim.load_graph(
+            &DataPath::from_bytes("figure.json", figure::graph(parts).into_bytes(), 0),
+            &Default::default(),
+        )?;
+        let rig = anim.add_rig(MODEL, graph, config);
+        assert_eq!(anim.binding_error(MODEL, graph), None);
+        let params =
+            ["speed", "accel", "move_angle", "turn_angle"].map(|name| anim.param(graph, name));
+        let bones = anim.pose(rig).expect("a bound rig").rotations.len();
+        let mut clocks = Timelines::new(1);
+        let mut palettes = PaletteArena::new(1, bones);
+        let mut nod = Nod;
+        let mut most = 0;
+        let mut z = 0.0;
+        for frame in 0..160_u32 {
+            let [speed, turn] =
+                [[0.0, 0.0], [0.0, 80.0], [4.0, 0.0], [0.0, 0.0]][frame as usize / 40];
+            for (param, value) in params.into_iter().zip([speed, 10.0, 50.0, turn]) {
+                anim.rig(rig).set_param(param, value);
+            }
+            z += speed / 60.0;
+            anim.rig(rig)
+                .set_root(Affine3A::from_translation(Vec3::Z * z));
+            anim.rig(rig).look_at(Some(Vec3::new(3.0, 1.0, z)), 1.0);
+            let time = FrameTime {
+                index: frame.into(),
+                now: f64::from(frame) / 60.0,
+                dt: 1.0 / 60.0,
+                real_dt: 1.0 / 60.0,
+                fixed: true,
+            };
+            clocks.begin(time);
+            let hooks = hook.then_some(&mut nod as &mut dyn PoseHooks);
+            anim.update_with_hooks(time, &clocks, &mut palettes, hooks);
+            clocks.end_frame();
+            let unit = anim.unit(rig).expect("a rig");
+            most = most.max(unit.rig.as_ref().expect("a bound rig").body.count());
+        }
+        Ok((most, bones))
+    }
+
+    #[test]
+    fn a_rig_works_out_its_transforms_about_once_a_frame() -> Result<(), Error> {
+        let plain = RigConfig::default();
+        let full = RigConfig {
+            springs: Some("tail".into()),
+            lean: Some("lean".into()),
+            look: true,
+            ..Default::default()
+        };
+        // Without foot placement and without edits, exactly one pass.
+        let (count, bones) = most(0b10000, &plain, false)?;
+        assert_eq!(count, bones);
+        // Two passes before: the feet read the pelvis and the legs, then move them.
+        let (count, bones) = most(0, &plain, false)?;
+        assert!(count <= bones + 9, "{count} for {bones} bones");
+        // Five passes before: lean, hook, a turned pelvis, feet, and springs with look. What is
+        // worked out again is the pelvis and torso for the lean, the root for the hook, the pelvis,
+        // torso and legs for the turn, the legs for the feet and the spine for the look.
+        let (count, bones) = most(0b1101, &full, true)?;
+        assert!(count <= bones + 26, "{count} for {bones} bones");
+        Ok(())
+    }
 }
