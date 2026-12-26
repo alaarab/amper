@@ -29,6 +29,9 @@ if [[ -z $driver ]]; then
   exit 1
 fi
 export VK_DRIVER_FILES="$driver" VK_ICD_FILENAMES="$driver" WGPU_BACKEND=vulkan
+# glibc raises its limit for returning memory after the first large free, and then keeps what the
+# program gave back. Fixed limits return large blocks at once, as the phones' allocators do.
+export MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072 MALLOC_ARENA_MAX=2
 export LP_NUM_THREADS=4 AMPER_PIPELINE_THREADS=4 RAYON_NUM_THREADS=4
 
 timed() {
@@ -71,6 +74,16 @@ echo "Pack size $(stat -c %s "$pack") bytes" >&2
 
 csv=$out/load-peak.csv
 echo "round,build,case,vmhwm_kib,vmrss_end_kib,vmrss_before_kib,frames,longest_ms" > "$csv"
+# The first runs fill shader caches, so they do not count. They also show what each build holds.
+for label in before after; do
+  for scenario in empty budget; do
+    [[ $scenario == empty ]] && args=(--empty) || args=("$pack")
+    for turn in 1 2; do
+      echo "== $label $scenario, warm-up $turn" >&2
+      LOAD_PEAK_DETAIL=1 timed 3m "warm-up" "$out/target-$label/release/examples/load_peak" "${args[@]}" >&2
+    done
+  done
+done
 for round in $(seq 1 5); do
   for scenario in empty budget whole; do
     case $scenario in

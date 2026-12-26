@@ -142,6 +142,39 @@ mod bench {
         Ok((kib("VmHWM:")?, kib("VmRSS:")?))
     }
 
+    /// The largest resident mappings by name, to see what the process holds.
+    fn detail() -> Result<(), Error> {
+        let maps = fs::read_to_string("/proc/self/smaps")?;
+        let mut sums = std::collections::BTreeMap::<String, u64>::new();
+        let mut name = String::new();
+        for line in maps.lines() {
+            let mut words = line.split_whitespace();
+            let first = words.next().unwrap_or_default();
+            if !first.ends_with(':') {
+                // Range, rights, offset, device and inode stand before the name.
+                let rights = words.next().unwrap_or_default();
+                let path = line
+                    .split_whitespace()
+                    .skip(5)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                name = format!(
+                    "{rights} {}",
+                    if path.is_empty() { "anonymous" } else { &path }
+                );
+            } else if first == "Rss:" {
+                let kib: u64 = words.next().unwrap_or("0").parse()?;
+                *sums.entry(name.clone()).or_default() += kib;
+            }
+        }
+        let mut sums: Vec<_> = sums.into_iter().collect();
+        sums.sort_by_key(|(_, kib)| std::cmp::Reverse(*kib));
+        for (name, kib) in sums.iter().take(14) {
+            eprintln!("{kib:>9} KiB {name}");
+        }
+        Ok(())
+    }
+
     fn measure(case: &str, path: Option<&str>) -> Result<(), Error> {
         let mut client = Headless::new(
             HeadlessConfig {
@@ -202,6 +235,10 @@ mod bench {
             let (peak, end) = memory()?;
             let ms = longest.as_secs_f64() * 1000.;
             println!("{case},{peak},{end},{before},{frames},{ms:.3}");
+            if std::env::var_os("LOAD_PEAK_DETAIL").is_some() {
+                detail()?;
+                eprintln!("{:#?}", render.pipeline_stats());
+            }
             return Ok(());
         }
         Err("timed out after 3600 frames, model was never uploaded".into())
