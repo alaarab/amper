@@ -4,6 +4,9 @@ Amper's UI is retained: a screen is a tree of nodes loaded from JSON, laid out b
 The game writes values into a model every frame and the UI draws the tree. There is also an immediate drawing path
 for custom widgets, and a separate world-space pass for health bars, numbers and markers over the 3D view.
 
+The UI skips quad uploads when the draw list is unchanged. It can upload up to eight separate
+ranges when changes are far apart, so updating two counters can leave the quads between them alone.
+
 ## A screen is JSON
 
 The smallest program in the engine loads this screen:
