@@ -4,30 +4,32 @@ permissions:
   contents: read
 jobs:
   quick:
-    # A test branch only: do three commits pose alike to the last bit? Never merged.
+    # A test branch only: do the versions of the animation code pose alike to the last bit? Never merged.
+    # The tests stay the same, only the source under them changes.
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Record the poses of the old code
+      - name: Record the old code, then compare each step
         run: |
-          git checkout -q ffe221c
-          AMPER_POSE_RECORD="$RUNNER_TEMP/poses" cargo test --locked -p amper_anim --test same_pose
-          wc -l "$RUNNER_TEMP/poses"
-      - name: Compare transforms worked out once
+          export AMPER_POSE_RECORD="$RUNNER_TEMP/poses"
+          for commit in ffe221c 4da2471 19cdaca 216d14c; do
+            echo "== $commit"
+            git rm -rq --cached crates/amper_anim/src && rm -r crates/amper_anim/src
+            git checkout -q "$commit" -- crates/amper_anim/src
+            cargo test --locked -p amper_anim --test same_pose
+            wc -l "$AMPER_POSE_RECORD"
+          done
+      - name: Compare the newest state and run all tests
         run: |
-          git checkout -q 4da2471
-          AMPER_POSE_RECORD="$RUNNER_TEMP/poses" cargo test --locked -p amper_anim
-      - name: Compare masked bones left out
-        run: |
-          git checkout -q b734edd
+          git reset -q --hard "$GITHUB_SHA"
           AMPER_POSE_RECORD="$RUNNER_TEMP/poses" cargo test --locked -p amper_anim
       - name: Lint the newest state
         if: always()
         run: |
-          git checkout -q "$GITHUB_SHA"
+          git reset -q --hard "$GITHUB_SHA"
           cargo clippy --locked -p amper_anim --all-targets -- -D warnings
