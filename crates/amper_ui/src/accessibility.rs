@@ -38,6 +38,110 @@ fn aria_live(live: accesskit::Live) -> &'static str {
     }
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
+struct BrowserTree {
+    inputs: Option<u64>,
+    tree: TreeUpdate,
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+impl Ui {
+    // Read the composed text (including translations) and the final focusability
+    // after queued input. Layout alone misses edits and changes of focus.
+    fn browser_inputs(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        #[cfg(feature = "dev")]
+        {
+            let editor = &self.editor_access;
+            if editor.dialog.is_some()
+                || editor.focus.is_some()
+                || !editor.scene.is_empty()
+                || !editor.fields.is_empty()
+                || !editor.labels.is_empty()
+            {
+                return None;
+            }
+        }
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        self.focused().map(|p| self.instance(p).id).hash(&mut hash);
+        let screen = self.focus_screen();
+        for &p in &self.placed {
+            if !self.in_scope(p.screen) || p.opacity <= 0. {
+                continue;
+            }
+            let spec = self.spec(p);
+            // A custom widget can read arbitrary model or private state.
+            if spec.widget.is_some() {
+                return None;
+            }
+            let inst = self.instance(p);
+            (
+                p.screen,
+                p.i,
+                inst.id,
+                inst.parent,
+                p.enabled,
+                self.focusable(p) && screen == Some(p.screen),
+            )
+                .hash(&mut hash);
+            (
+                std::mem::discriminant(&spec.kind),
+                spec.password,
+                spec.interactive,
+                &spec.name,
+                &spec.accessible_name,
+                &spec.accessible_description,
+                spec.state.is_some(),
+                spec.tab.is_some(),
+                &spec.options,
+            )
+                .hash(&mut hash);
+            (
+                &inst.run.text,
+                inst.selected,
+                inst.value.to_bits(),
+                inst.scroll.to_bits(),
+            )
+                .hash(&mut hash);
+            if spec.kind == WidgetKind::TextInput && !spec.password {
+                inst.edit.as_ref().map(|edit| &edit.value).hash(&mut hash);
+            }
+        }
+        Some(hash.finish())
+    }
+
+    fn browser_update(&self, previous: Option<&mut BrowserTree>) -> Option<BrowserTree> {
+        let inputs = self.browser_inputs();
+        if inputs.is_some() && previous.as_ref().is_some_and(|last| last.inputs == inputs) {
+            return None;
+        }
+        let tree = self.browser_tree();
+        if let Some(last) = previous
+            && last.tree == tree
+        {
+            last.inputs = inputs;
+            return None;
+        }
+        Some(BrowserTree { inputs, tree })
+    }
+}
+
+// A field being edited belongs to the page until focus leaves it.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn sync_browser_field(
+    node: &Node,
+    active: bool,
+    read: impl FnOnce() -> String,
+    write: impl FnOnce(&str),
+) {
+    if !active
+        && let Some(value) = node.value()
+        && read() != value
+    {
+        write(value);
+    }
+}
+
 impl Ui {
     /// Dispatch after clearing last frame's actions. MenuActions does this automatically.
     pub fn dispatch_accessibility(&mut self) -> bool {
@@ -992,6 +1096,9 @@ mod tests {
         let spec = &mut ui.screen_mut(p.screen).doc.nodes[def];
         spec.kind = WidgetKind::Custom;
         spec.widget = Some(0);
+        let mut mirror = ui.browser_update(None).unwrap();
+        assert!(mirror.inputs.is_none());
+        assert!(ui.browser_update(Some(&mut mirror)).is_none());
         for (action, result) in [(Action::Decrement, false), (Action::Increment, true)] {
             assert_eq!(
                 ui.accessibility_action(ActionRequest {
@@ -1006,6 +1113,10 @@ mod tests {
         let tree = ui.accessibility_tree();
         let n = &tree.nodes.iter().find(|(k, _)| *k == key).unwrap().1;
         assert_eq!(n.numeric_value(), Some(1.));
+        assert_eq!(
+            ui.browser_update(Some(&mut mirror)).unwrap().tree,
+            ui.browser_tree()
+        );
     }
 
     #[cfg(feature = "dev")]
@@ -1160,6 +1271,69 @@ mod tests {
         assert_ne!(ui.accessibility_tree(), before);
         assert_eq!(ui.browser_tree(), mirror);
     }
+    #[test]
+    fn browser_updates_follow_text_order_state_and_focus() {
+        let mut ui = dialog();
+        let mut mirror = ui.browser_update(None).unwrap();
+        assert!(mirror.inputs.is_some());
+        ui.layout([1920, 1080]);
+        assert!(ui.browser_update(Some(&mut mirror)).is_none());
+
+        // Each change on its own must deliver the full current tree.
+        let mut changed = |ui: &Ui| {
+            mirror = ui.browser_update(Some(&mut mirror)).unwrap();
+            assert_eq!(mirror.tree, ui.browser_tree());
+        };
+        let cancel = ui.focused().unwrap();
+        let screen = ui.screen_mut(cancel.screen);
+        screen.dom.instances[cancel.i].run.text = "Back".into();
+        changed(&ui);
+
+        let title = ui
+            .placed
+            .iter()
+            .copied()
+            .find(|&p| ui.spec(p).kind == WidgetKind::Text)
+            .unwrap();
+        let def = ui.instance(title).def;
+        ui.screen_mut(title.screen).dom.instances[title.i].run.text = "Continue?".into();
+        changed(&ui);
+        ui.screen_mut(title.screen).doc.nodes[def].name = "subtitles".into();
+        changed(&ui);
+
+        assert!(ui.input(UiInput::Tab { backwards: true }));
+        changed(&ui);
+        let buttons: Vec<_> = ui
+            .placed
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &p)| (ui.spec(p).kind == WidgetKind::Button).then_some(i))
+            .collect();
+        ui.placed.swap(buttons[0], buttons[1]);
+        changed(&ui);
+        ui.placed[buttons[0]].enabled = false;
+        changed(&ui);
+        ui.pop(crate::LayerName::Modal);
+        changed(&ui);
+    }
+
+    #[test]
+    fn the_browser_repairs_a_changed_field_only_after_editing() {
+        let mut node = Node::new(Role::TextInput);
+        node.set_value("saved");
+        let mut writes = Vec::new();
+        for (active, page) in [(true, "draft"), (false, "draft"), (false, "saved")] {
+            sync_browser_field(
+                &node,
+                active,
+                || page.to_owned(),
+                |s| writes.push(s.to_owned()),
+            );
+            assert_eq!(writes.len(), usize::from(!active));
+        }
+        assert_eq!(writes, ["saved"]);
+    }
+
     #[test]
     fn focus_order_and_activation() {
         let mut ui = dialog();

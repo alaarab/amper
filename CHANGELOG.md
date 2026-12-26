@@ -10,6 +10,7 @@ change a JSON key.
 ### Fixed
 
 - Moving a control no longer rewrites its accessibility attributes in the browser.
+- The browser now reuses unchanged accessibility information while still handling focus and text edits from the page.
 
 ## [0.3.25] - 2026-12-26
 
