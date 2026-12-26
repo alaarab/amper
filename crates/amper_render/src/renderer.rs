@@ -5677,9 +5677,9 @@ impl Renderer {
             if static_batch && !each {
                 // The world's instances are already uploaded: a selector whose instances lie in
                 // a few runs draws those, and only a view that leaves many gaps copies its
-                // survivors into the frame's data. Keep a grouped shadow in one draw per
-                // winding. A shader that reads the instance index also needs one draw.
-                let one_draw = grouped == Some(true) || material.reads_instance_index;
+                // survivors into the frame's data. A shader that reads the instance index
+                // counts through one draw. No pass of a grouped shadow does.
+                let one_draw = grouped != Some(true) && material.reads_instance_index;
                 for index in 0..self.selectors.len() {
                     let selector = self.selectors[index];
                     let most = if one_draw { 1 } else { selector.most_runs() };

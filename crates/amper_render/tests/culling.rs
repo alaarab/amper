@@ -596,8 +596,8 @@ fn alternating_windings_share_shadow_draws_per_cascade() -> Result<(), Error> {
     // Off screen so every slab draw is a shadow draw.
     let place = at(-2., 0.);
     let mirror = Affine3A::from_scale(Vec3::new(-1., 1., 1.));
-    // The 32 plain copies would normally draw two runs from the uploaded
-    // world. An independent shadow needs just one draw for that winding.
+    // The mirrored copy splits the 32 plain ones into two runs of the
+    // uploaded world, which costs one draw more and no upload.
     let slabs = (0..33).map(|i| {
         let transform = if i == 16 { place * mirror } else { place };
         (transform, Look::default())
@@ -606,6 +606,7 @@ fn alternating_windings_share_shadow_draws_per_cascade() -> Result<(), Error> {
     let mut stage = Stage::new(&setup)?;
     let mut scene = Scene::default();
     scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    let bare = stage.shoot(&scene, Vec3::ZERO)?;
     let pair = |scene: &mut Scene| {
         scene.mesh(SLAB, place, &Look::default());
         scene.mesh(SLAB, place * mirror, &Look::default());
@@ -622,8 +623,13 @@ fn alternating_windings_share_shadow_draws_per_cascade() -> Result<(), Error> {
     assert_eq!(repeated.image, reference.image);
     let kept = stage.shoot(&cached, Vec3::ZERO)?;
     assert_eq!(kept.jobs, 34);
-    assert_eq!(kept.draws, reference.draws);
+    // One draw for each winding in every cascade that sees the slabs.
+    let cascades = (reference.draws - bare.draws) / 2;
+    assert!(cascades > 0);
+    assert_eq!(kept.draws, reference.draws + cascades);
     assert_eq!(kept.image, reference.image);
+    let again = stage.shoot(&cached, Vec3::ZERO)?;
+    assert_eq!(again.instance_bytes, 0, "the shadows need no copies");
 
     // The same material also draws colour. A third run must still win a tie.
     let mut visible = Scene::default();
@@ -1265,6 +1271,41 @@ fn a_static_world_draws_gaps_in_each_winding_run_from_the_first_upload() -> Resu
     assert_eq!(again.draws, reference.draws + 5);
     assert!(first.image == reference.image);
     assert!(again.image == reference.image);
+    Ok(())
+}
+
+#[test]
+fn one_mirrored_slab_does_not_upload_a_still_world_again() -> Result<(), Error> {
+    let mut slab = caster();
+    slab.passes[1].fragment = Some("tint");
+    slab.source = TINT_ONLY.into();
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.003));
+    setup.set_material_module(SLAB, slab);
+    // A row along the sun, so every view takes neighbours. All of them cast.
+    let slabs: Vec<_> = (0..200)
+        .map(|i| {
+            let place = at((i as f32 - 100.0) * 0.007, 0.0);
+            let side = if i == 100 { -1.0 } else { 1.0 };
+            let mirror = Affine3A::from_scale(Vec3::new(side, 1.0, 1.0));
+            (place * mirror, look([i as f32 / 200.0, 0.5, 0.2]))
+        })
+        .collect();
+    let world = setup.build_static_world(&world(slabs.iter().copied()));
+    let mut stage = Stage::new(&setup)?;
+    let first = stage.shoot(&scene_of(world), Vec3::ZERO)?;
+    assert!(first.instance_bytes > 0, "the world is uploaded once");
+    let again = stage.shoot(&scene_of(world), Vec3::ZERO)?;
+    assert_eq!((again.static_resolved, again.instance_bytes), (0, 0));
+
+    let mut submitted = Scene::default();
+    submitted.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    for (place, look) in &slabs {
+        submitted.mesh(SLAB, *place, look);
+    }
+    let submitted = stage.shoot(&submitted, Vec3::ZERO)?;
+    assert!(first.image == submitted.image);
+    assert!(again.image == submitted.image);
     Ok(())
 }
 

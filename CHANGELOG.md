@@ -118,9 +118,10 @@ change a JSON key.
 - One moving object with detail levels no longer sorts the detail history of every object each frame, and a frame in
   which nothing moved no longer copies that history. Scenes without detail levels keep none.
 - A static world seen only in part no longer copies and uploads its visible objects again for each view. Neighbouring
-  objects of one model now lie together, and a view draws a few runs of them from the first upload. Where two copies of
-  one model partly overlap at exactly the same depth, another one can show now. Copies in the same place, transparent
-  materials and materials with stencil keep their order.
+  objects of one model now lie together, and a view draws a few runs of them from the first upload. A few
+  mirrored objects in a large world do not change that, also for its shadows. Where two copies of one model partly
+  overlap at exactly the same depth, another one can show now. Copies in the same place, transparent materials and
+  materials with stencil keep their order.
 - Switching size classes keeps the current edit and password masking across copies of the same bound field.
 - A modal above a large screen stays visible with its tooltip and responds to clicks and Back.
 - Changing letter spacing reuses font metrics and keeps the font size of the current size class.
