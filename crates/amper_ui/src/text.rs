@@ -723,9 +723,13 @@ impl Text {
         if name.is_empty() {
             return Err(path.error("a font needs a name"));
         }
-        let mut face = self.load_face(path)?;
+        let (mut face, added) = self.load_face(path)?;
         self.name_face(&mut face);
-        self.aliases.insert(name.to_owned(), face);
+        let same = self.aliases.get(name).is_some_and(|old| old.id == face.id);
+        if added || !same {
+            self.aliases.insert(name.to_owned(), face);
+            self.fonts_changed();
+        }
         Ok(())
     }
 
@@ -740,7 +744,7 @@ impl Text {
             face.own = own.clone();
             return;
         }
-        // Every load raises the revision. The number of faces stays when a file is loaded again.
+        // A face that gets a name is new to its role, and that raises the revision.
         let own = format!("{}\0{}", face.family, self.revision);
         info.families.push((own.clone(), fontdb::Language::Unknown));
         db.remove_face(face.id);
@@ -749,7 +753,19 @@ impl Text {
     }
 
     pub(crate) fn load_font(&mut self, path: &DataPath) -> Result<(), Error> {
-        self.load_face(path).map(|_| ())
+        let (_, added) = self.load_face(path)?;
+        if added {
+            self.fonts_changed();
+        }
+        Ok(())
+    }
+
+    /// Has all text laid out again.
+    fn fonts_changed(&mut self) {
+        self.fast.clear();
+        self.warming.clear();
+        self.revision += 1;
+        self.sdf_family = None;
     }
 
     pub(crate) fn has_alias(&self, name: &str) -> bool {
@@ -760,7 +776,8 @@ impl Text {
         self.aliases.keys().cloned().collect()
     }
 
-    fn load_face(&mut self, path: &DataPath) -> Result<Face, Error> {
+    /// The first face of a font file, and whether the file was not loaded before.
+    fn load_face(&mut self, path: &DataPath) -> Result<(Face, bool), Error> {
         let bytes = path.read()?;
         // The database never lets go of a file, so one that is loaded again keeps its faces.
         let loaded = self
@@ -808,11 +825,7 @@ impl Text {
             // The first font loaded is the default face and the fallback for unknown names.
             db.set_sans_serif_family(face.family.clone());
         }
-        self.fast.clear();
-        self.warming.clear();
-        self.revision += 1;
-        self.sdf_family = None;
-        Ok(face)
+        Ok((face, loaded.is_none()))
     }
 
     #[cfg(feature = "dev")]
@@ -2528,6 +2541,37 @@ mod tests {
         install(&mut text, "body", "B");
         assert_eq!(text.imports.len(), 1, "the new atlas replaces the old");
         assert!(text.imports[&new].get(a).is_some() && text.imports[&new].get(b).is_some());
+    }
+
+    #[test]
+    fn loading_the_same_file_again_lays_out_no_text() {
+        let [first, second] = ["Inter-Regular.ttf", "NotoSansArabic.ttf"].map(crate::test_font);
+        let mut text = Text::default();
+        text.load_font_as("body", &first).unwrap();
+        text.load_font(&second).unwrap();
+        let style = FontStyle {
+            family: "body".into(),
+            ..Default::default()
+        };
+        let mut run = Run::default();
+        text.layout(0, &style, 1., None, "text", &mut run);
+        let laid_out = text.laid_out;
+        for _ in 0..3 {
+            text.load_font_as("body", &first).unwrap();
+            text.load_font(&first).unwrap();
+            text.load_font(&second).unwrap();
+            text.layout(0, &style, 1., None, "text", &mut run);
+        }
+        assert_eq!(text.laid_out, laid_out);
+        // A new name, and one that moves to a file loaded before, show in the text.
+        text.load_font_as("title", &second).unwrap();
+        text.layout(0, &style, 1., None, "text", &mut run);
+        assert_eq!(text.laid_out, laid_out + 1);
+        text.load_font_as("body", &second).unwrap();
+        text.layout(0, &style, 1., None, "text", &mut run);
+        assert_eq!(text.laid_out, laid_out + 2);
+        let id = text.aliases["body"].id;
+        assert_eq!(role_glyph(&mut text, "body", 400).font_id, id);
     }
 
     #[test]
