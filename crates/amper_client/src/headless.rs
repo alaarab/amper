@@ -3019,7 +3019,8 @@ mod tests {
                 let placement = Placement::new(transform, [1.; 4], [0.; 4]);
                 std::sync::Arc::new(MultiMesh::new([placement], 1., 1., 0.))
             }));
-            Ok(client)
+            // Three clients at once are too large for the stack of a test in a debug build.
+            Ok(Box::new(client))
         };
         let mut spread = grouped(false)?;
         spread.step(1);
