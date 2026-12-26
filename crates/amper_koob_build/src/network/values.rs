@@ -66,7 +66,9 @@ impl Network for Text {
 
 macro_rules! flat {
     ($name:ident, $inner:ty) => {
-        impl koob::Flat for $name {
+        // SAFETY: it has the parts and the memory of its only field.
+        #[allow(unsafe_code)]
+        unsafe impl koob::Flat for $name {
             fn parts(out: &mut Vec<koob::Part>) {
                 <$inner>::parts(out);
             }

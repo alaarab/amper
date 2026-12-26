@@ -7,7 +7,7 @@ use table::{Record, Table, Type};
 
 /// What the workspace uses of Koob: a commit, or a version once the pin is one. Another compiler
 /// or runtime can give other results for the same rules, so it is a part of `COMPATIBILITY`.
-const KOOB: &str = "f00b36b8881ab79f7f785a4bb590a441f93dd3ae";
+const KOOB: &str = "33085ccf76387022d2f2ba3d2c1d027d7982fa4b";
 
 /// Like [crate::code], also writing `FOLDER.network.rs` in OUT_DIR.
 /// Name the records and enums the game exchanges. Their field types come with them.
