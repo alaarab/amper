@@ -39,15 +39,26 @@ pub fn read_asset(app: &android_activity::AndroidApp, path: &str) -> io::Result<
 /// storage is full. An unfinished copy is deleted, and the next call starts again.
 #[cfg(target_os = "android")]
 pub fn unpack_asset(app: &android_activity::AndroidApp, path: &str) -> io::Result<PathBuf> {
-    let mut asset = open_asset(app, path)?;
     let files = app
         .internal_data_path()
         .ok_or_else(|| io::Error::other("the app has no private storage"))?;
     // What `Context.getNoBackupFilesDir` names.
     let dir = files.with_file_name("no_backup").join("amper-assets");
     let installed = package::installed(app).map_err(|error| io::Error::other(error.to_string()))?;
-    let len = asset.length() as u64;
-    copy_once(&dir, installed, path, len, &mut asset)
+    copy_or_again(|| {
+        let mut asset = open_asset(app, path)?;
+        let len = asset.length() as u64;
+        copy_once(&dir, installed, path, len, &mut asset)
+    })
+}
+
+/// A process that was suspended for long can find its unfinished copy deleted by another one. Then
+/// it copies once more, or finds that the other one is done.
+fn copy_or_again(mut copy: impl FnMut() -> io::Result<PathBuf>) -> io::Result<PathBuf> {
+    match copy() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => copy(),
+        done => done,
+    }
 }
 
 /// Where this process writes a file before it gets its name, apart from the finished ones, which
@@ -89,8 +100,12 @@ fn copy_once(
     // First, so that an update finds the room its copies take.
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let other = name.to_str().and_then(|name| name.parse::<i64>().ok());
-        if other.is_some_and(|other| other < version) {
+        // Only names as this function writes them. "001" is somebody else's.
+        let older = name.to_str().is_some_and(|name| {
+            let number = name.parse::<i64>();
+            number.is_ok_and(|number| number < version && number.to_string() == name)
+        });
+        if older {
             // A version that stays costs storage, not the game.
             let _ = fs::remove_dir_all(entry.path());
         }
@@ -514,16 +529,43 @@ mod copy_tests {
         assert!(!theirs.exists() && first.exists() && second.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_another_process_deleted_is_made_once_more() {
+        /// Deletes the unfinished copy while it is written, so often.
+        struct Suspended<'a>(&'a Dir, &'a mut usize);
+        impl Read for Suspended<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                if *self.1 > 0 {
+                    *self.1 -= 1;
+                    fs::remove_file(part_of(&self.0.0))?;
+                }
+                bytes.fill(5);
+                Ok(bytes.len())
+            }
+        }
+        let dir = Dir::new("copy-deleted");
+        for (mut deleted, works) in [(1, true), (2, false)] {
+            let _ = fs::remove_dir_all(&dir.0);
+            let copy =
+                copy_or_again(|| copy_once(&dir.0, 1, PATH, 4, &mut Suspended(&dir, &mut deleted)));
+            assert_eq!(copy.is_ok(), works);
+            assert_eq!(dir.files().len(), usize::from(works));
+        }
+    }
+
     #[test]
     fn only_older_versions_are_deleted() {
         let dir = Dir::new("copy-versions");
-        for name in ["1", "3", "downloads"] {
+        for name in ["1", "3", "001", "+1", "downloads"] {
             fs::create_dir_all(dir.0.join(name)).unwrap();
             fs::write(dir.0.join(name).join("file"), name).unwrap();
         }
         copy_once(&dir.0, 2, PATH, 1, &mut &[1u8][..]).unwrap();
         assert!(!dir.0.join("1").exists());
-        assert!(dir.0.join("3/file").exists() && dir.0.join("downloads/file").exists());
+        for name in ["3", "001", "+1", "downloads"] {
+            assert!(dir.0.join(name).join("file").exists(), "{name}");
+        }
     }
 
     #[test]
