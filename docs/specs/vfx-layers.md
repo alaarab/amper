@@ -101,9 +101,14 @@ presentation. The frame path reuses pre-sized storage.
 | `trail` | Up to 16 recent anchor samples contribute camera-facing ribbon sections. `width`, `texture`, `shader`, and `seconds` control appearance and the envelope (default 0.205 s). For authored stationary streaks, `length` or `reach` provides the fallback length. |
 | `beam` | A `Segment` supplies start, direction, and target length. `interpolate_seconds` (default 0.045) linearly interpolates length from the last displayed span using the layer's clock. `width`, `length`, `tile_meters`, `texture`, `shader` control the strip. A strip flipbook and a span-scaled mesh can follow the recipe-clock segment interpolation. |
 | `decal` | `shape` or `primitive`, `texture`, `width`, `length`, `size`, `height`, `projection_height`, `shader`, `opacity`. Reconstructs visible world position from opaque depth and accepts only pixels inside the projection footprint and vertical band. Set projection height to zero for a flat quad. |
-| `telegraph` | `shape` is `circle`, `ring`, `cone`, `line`, `dash` or `rect`. Radius, range, width, half-width, length and arc (JSON degrees, `Shape::Cone` radians) describe the inside edge of the threat footprint. `dimensions: "simulation_footprint"` prefers the radius or span supplied by the anchor. `outline`, `opacity` and `projection_height` control rendering. Fill comes from live progress. The presenter supplies the relation or accessibility color. |
+| `telegraph` | `shape` is `circle` (default), `ring`, `cone`, `line`, `dash` or `rect`. Unknown names prevent the file from loading. Radius, range, width, half-width, length and arc (JSON degrees, `Shape::Cone` radians) describe the inside edge of the threat footprint. `dimensions: "simulation_footprint"` prefers the radius or span supplied by the anchor. `outline`, `opacity` and `projection_height` control rendering. Fill comes from live progress. The presenter supplies the relation or accessibility color. |
 | `light` | A point light with `intensity`, `radius` (or `radius_meters`), `height`, `color` and optional `seconds`. Legacy light layers without intensity draw a billboard glow. Point lights affect the renderer's default material and opt-in game materials. |
 | `shake` | The loader accepts legacy camera trauma metadata. Camera kick remains presenter-owned. |
+
+Except with `alpha_over`, a mesh pixel darker than about `#2B2B2B` takes
+the layer tint. The shader checks the brightest channel after texture and
+vertex colour multiplication against 0.024 in linear RGB. If the tint is
+also below that threshold, the pixel turns orange.
 
 For smoke or a tinted shell, use a slot such as
 `{"blend":"alpha_over","color":[0.1,0.1,0.1],"opacity":0.5}`.
@@ -244,7 +249,9 @@ after extraction. UI already draws after grading. Mobile skips bloom.
 For recipe effects, call
 `vfx.set_overlap(Some((Overlap::for_preset(preset), projection * view)))`
 with the current camera before the effects update. Nearby projected anchors
-reduce ambient and minor RGB, including on Mobile. Major and critical recipes,
+reduce ambient and minor RGB, including on Mobile. The same gain applies to
+secondary colours, death bursts and flipbook accents. Alpha stays unchanged.
+Major and critical recipes,
 telegraphs and overlay layers keep their tint. The radius is in normalized
 device coordinates. It estimates coverage from centers, so tune it to the
 typical effect size in the shot. Pass `None` to restore all tints.

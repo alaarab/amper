@@ -115,6 +115,11 @@ change a JSON key.
 - In browsers, a model whose streamed data still waits for its turn is no longer downloaded a second time.
 - Outside browsers, textures that have to be decoded before their upload count with their decoded size in the upload
   budget, so fewer of them load in one frame.
+- Trails keep their full length at high frame rates and when their clock slows down.
+- Warm-up now builds GPU particle pipelines when a loaded recipe and the device support them.
+- Overlap dimming now also affects secondary particle colours, death bursts and flipbook accents.
+- Reloading an effect keeps its prepared mesh models and warns once if a change requires a restart.
+- Recipe files with an unknown telegraph shape no longer load, and the error names the shape.
 
 ## [0.3.25] - 2026-12-26
 

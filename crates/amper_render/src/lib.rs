@@ -2085,6 +2085,7 @@ impl RenderSetup {
     }
 
     /// Reserves the green channel of the capture mask for visible VFX.
+    /// Particles simulated on the GPU are absent from this mask.
     /// Red and blue remain available for model capture classes.
     pub fn enable_vfx_capture(&mut self) {
         self.capture_vfx = true;

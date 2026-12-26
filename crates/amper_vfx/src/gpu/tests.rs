@@ -74,11 +74,45 @@ fn fallback_and_priority() -> Result<(), Error> {
             serde_json::to_vec(&source)?,
             0,
         ))?;
+        assert!(!fx.recipes.values().any(needs_pipelines), "{source}");
         fx.compute.reset(Preset::High);
         fx.build_quads(&view, Preset::High);
         assert_eq!(fx.gpu_particle_slots(), 0, "{source}");
         assert_eq!(fx.batch.placed().count(), 64, "{source}");
     }
+    Ok(())
+}
+
+#[test]
+fn overlap_dims_secondary_death_and_accent_rgb_only() -> Result<(), Error> {
+    let mut fx = effect(2, false)?;
+    let json = br#"{"recipe":"mist","life":2,"anchor":"point","priority":"minor","clock":"world",
+        "layers":[
+            {"burst":{"count":2,"secondary":[1,0.5,0.25,0.5],
+                "gpu":{"death":{"count":1,"life":1,"speed":0,"size":1,"color":[0.5,1,0.25,0.5]}}}},
+            {"emitter":{"count":2,"volume":[0,0,0],"secondary":[1,0.5,0.25]}},
+            {"flipbook":{"atlas":"sheet","grid":[1,1],"fps":1}}
+        ]}"#;
+    fx.load_recipes(&DataPath::from_bytes("mist.json", &json[..], 0))?;
+    fx.register_texture("sheet", [1, 1], vec![255; 4])?;
+    let view = crate::batch::View::new(Mat4::IDENTITY, None);
+    fx.build_quads(&view, Preset::High);
+    let full: Vec<_> = fx.batch.placed().map(|(_, tint, _)| tint).collect();
+    assert_eq!(full.len(), 5);
+    fx.instances.get_mut(fx.active[0]).unwrap().overlap_gain = Some(0.25);
+    fx.build_quads(&view, Preset::High);
+    assert_eq!(fx.batch.placed().count(), full.len());
+    for ((_, tint, _), [r, g, b, a]) in fx.batch.placed().zip(full) {
+        assert_eq!(tint, [r * 0.25, g * 0.25, b * 0.25, a]);
+    }
+
+    fx.compute.enabled = true;
+    fx.compute.reset(Preset::High);
+    fx.build_quads(&view, Preset::High);
+    let data = &fx.compute.jobs[0].data;
+    assert_eq!(data[11], [0.25, 0.25, 0.25, 1.]);
+    assert_eq!(data[12], [0.25, 0.125, 0.0625, 0.5]);
+    assert_eq!(data[16], [0.125, 0.25, 0.0625, 0.5]);
     Ok(())
 }
 
@@ -157,6 +191,14 @@ fn render(counts: &[u32], alpha: bool, frames: u32) -> Result<(), Error> {
         let mut total = Duration::ZERO;
         let mut previous = None;
         let bench = frames > 2;
+        if !bench {
+            let before = gpu.collector.counts();
+            fx.warmup(&gpu, &mut renderer, format)?;
+            let warmed = gpu.collector.counts();
+            assert_eq!(warmed.compute, before.compute + 2);
+            assert!(fx.compute.resources.as_ref().unwrap().slots.is_empty());
+        }
+        let warmed = gpu.collector.counts();
         for iteration in 0..=frames {
             // wall-clock: real time for the ignored completed-frame benchmark only.
             let start = bench.then(Instant::now);
@@ -179,6 +221,10 @@ fn render(counts: &[u32], alpha: bool, frames: u32) -> Result<(), Error> {
                     ui: None,
                 },
             )?;
+            if !bench {
+                let after = gpu.collector.counts();
+                assert_eq!((after.compute, after.vfx), (warmed.compute, warmed.vfx));
+            }
             assert_eq!(fx.gpu_particle_slots(), count);
             assert!(fx.gpu_particle_bytes() < 56 * count.next_power_of_two() as u64 + 8192);
             let readback = (!bench).then(|| {

@@ -220,9 +220,9 @@ impl Draw<'_> {
             (Vec2::new(0.5 / image_size[0] as f32, 0.5 / image_size[1] as f32)).min(cell * 0.5);
         let min_inset = min + inset;
         let max_inset = min + cell - inset;
-        let accent = self.instance.spawn.accent[0];
+        let accent = Vec3::from_array(self.instance.spawn.accent[0]) * f.overlap_gain;
         let mut tint = Vec4::from_array(f.tint);
-        let rgb = tint.truncate().lerp(Vec3::from_array(accent), 0.66);
+        let rgb = tint.truncate().lerp(accent, 0.66);
         tint = rgb.extend(tint.w * f.release);
         let additive = layer.blend != Blend::Alpha;
         let q = Quad {
@@ -321,7 +321,7 @@ impl Draw<'_> {
 
     fn trail(&mut self, layer: &QuadLayer, f: LayerFrame, index: usize) {
         let mut q = self.quad(layer, f, RIBBON);
-        let envelope = layer.common.seconds.unwrap_or(0.205);
+        let envelope = layer.common.seconds.unwrap_or(crate::DEFAULT_TRAIL_SECONDS);
         let width = layer
             .width
             .or(layer.span)
@@ -454,7 +454,7 @@ impl Draw<'_> {
             if i % 2 == 1
                 && let Some(secondary) = layer.secondary
             {
-                q.tint = self.instance.color(secondary);
+                q.tint = crate::scale_rgb(self.instance.color(secondary), f.overlap_gain);
                 q.tint[3] *= template.tint[3];
             }
             q.tint[3] *= (1.0 - progress).sqrt();
@@ -503,7 +503,7 @@ impl Draw<'_> {
             if i % 2 == 1
                 && let Some(secondary) = layer.secondary
             {
-                q.tint = self.instance.color(secondary);
+                q.tint = crate::scale_rgb(self.instance.color(secondary), f.overlap_gain);
                 q.tint[3] *= template.tint[3];
             }
             q.tint[3] *= fade.clamp(0.0, 1.0);
