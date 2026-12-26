@@ -96,7 +96,8 @@ change a JSON key.
 
 - On Windows, macOS and Linux sound returns after the last sound device was unplugged or switched off, for example a
   monitor that slept, and after a device that another program held becomes free. The game stayed silent until it was
-  started again. Loops and music go on from their place, and one-shots asked for during the silence are skipped.
+  started again. Loops and music go on from their place, and one-shots asked for during the silence are skipped. A
+  change to another device also cuts the one-shots that play at that moment.
 - Sound also returns when it stopped without a word from the system, for example after the Windows audio service was
   restarted or a computer with Linux woke from sleep. A device that keeps failing is tried less often after a minute.
 - A game started on a computer without a sound device plays sound once there is one. `Audio::enable_output` succeeds

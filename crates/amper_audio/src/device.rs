@@ -56,6 +56,9 @@ pub(crate) trait Driver: Send {
 struct Shared {
     /// The number of the stream that plays, 0 for none.
     live: AtomicU32,
+    /// The number of the last stream the game knows of. Until then a stream is silent: the cues that the lost one left
+    /// in the mixer would sound late, and all at once.
+    known: AtomicU32,
     /// Counts the game's frames.
     beat: AtomicU32,
     stop: AtomicBool,
@@ -69,8 +72,9 @@ impl Shared {
     }
 }
 
-/// What a stream's callback has. It takes the renderer only once the stream plays, because the system's libraries can
-/// leak the callback of a stream that failed to open. Dropping it, on whichever thread, gives the renderer back.
+/// What a stream's callback has. It takes the renderer only once the stream plays and the game knows, because the
+/// system's libraries can leak the callback of a stream that failed to open. Dropping it, on whichever thread, gives
+/// the renderer back.
 pub(crate) struct Loan {
     renderer: Option<Renderer>,
     line: Line,
@@ -82,7 +86,7 @@ impl Loan {
         self.line.pulse.fetch_add(1, Ordering::Relaxed);
         let shared = &self.line.shared;
         if self.renderer.is_none()
-            && shared.live.load(Ordering::SeqCst) == self.line.number
+            && shared.known.load(Ordering::SeqCst) == self.line.number
             && let Ok(mut place) = shared.renderer.try_lock()
         {
             self.renderer = place.take();
@@ -293,6 +297,8 @@ impl Keeper {
 /// The output's end of the keeper.
 pub(crate) struct Speaker {
     shared: Arc<Shared>,
+    /// The stream that played at the last call of [`Speaker::running`].
+    seen: AtomicU32,
     rate: u32,
     driver: Option<Box<dyn Driver>>,
     #[cfg(not(test))]
@@ -308,6 +314,7 @@ impl Speaker {
         let rate = driver.find().map_or(RATE, |found| found.rate);
         let speaker = Self {
             shared: Arc::default(),
+            seen: AtomicU32::new(0),
             rate,
             driver: Some(driver),
             #[cfg(not(test))]
@@ -347,10 +354,20 @@ impl Speaker {
         Ok(())
     }
 
-    /// Whether a device plays. Call it once a frame: without frames nobody looks for a missing device.
+    /// Whether a device plays. Call it once a frame: without frames nobody looks for a missing device. False once for
+    /// a stream that replaced another between two calls. The caller then clears the mixer of what must not sound late,
+    /// and its next call lets the new stream play.
     pub fn running(&self) -> bool {
         self.shared.beat.fetch_add(1, Ordering::Relaxed);
-        self.shared.live.load(Ordering::SeqCst) != 0
+        let live = self.shared.live.load(Ordering::SeqCst);
+        let seen = self.seen.load(Ordering::Relaxed);
+        if live == 0 || (seen != 0 && seen != live) {
+            self.seen.store(0, Ordering::Relaxed);
+            return false;
+        }
+        self.seen.store(live, Ordering::Relaxed);
+        self.shared.known.store(live, Ordering::SeqCst);
+        true
     }
 
     #[cfg(test)]
@@ -599,6 +616,29 @@ mod tests {
     }
 
     #[test]
+    fn cues_do_not_sound_late_when_the_device_returns_before_the_next_frame() {
+        let fake = Fake::with("headset");
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        let alone = fake.hear().unwrap();
+        // One long frame.
+        for _ in 0..4 {
+            play(&mut audio, "shot", Emit::Ui);
+        }
+        fake.unplug();
+        fake.plug("headset", 48_000);
+        check(&mut audio);
+        assert_eq!(fake.hear().unwrap(), [0.0; 256]);
+        frame(&mut audio, 1.0);
+        assert!(!audio.has_output());
+        assert_eq!(fake.hear().unwrap(), [0.0; 256]);
+        frame(&mut audio, 1.1);
+        assert!(audio.has_output());
+        assert_eq!(audio.active_voices(Bus::Master), 1);
+        same(&fake.hear().unwrap(), &alone);
+    }
+
+    #[test]
     fn music_goes_on_where_the_device_left_it() {
         let blocks = |interrupted: bool| {
             let fake = Fake::with("headset");
@@ -758,7 +798,7 @@ mod tests {
         assert_eq!(fake.opens(), 1);
         checks(&mut audio, 1);
         assert_eq!(fake.opens(), 2);
-        checks(&mut audio, 1);
+        checks(&mut audio, 2);
         assert!(fake.hear().unwrap()[255] > 0.1);
     }
 
@@ -787,6 +827,7 @@ mod tests {
         check(&mut audio);
         old.broke();
         frame(&mut audio, 1.0);
+        frame(&mut audio, 1.1);
         assert!(audio.has_output());
     }
 }
