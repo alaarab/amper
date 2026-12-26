@@ -8,6 +8,7 @@ final class AutofillTests: XCTestCase {
     private let game = XCUIApplication(bundleIdentifier: "dev.amper.sign-in")
     private var out: String { environment["AUTOFILL_OUT"]! }
     private var state: String { out + "/state.txt" }
+    private var fields: String { out + "/fields.txt" }
     private let filled = [
         "username \"first@example.test\", password 15 characters",
         "username \"second.player@example.test\", password 17 characters",
@@ -70,11 +71,14 @@ final class AutofillTests: XCTestCase {
 
     private func fillTwice(password: Bool) {
         let name = password ? "password-first" : "username-first"
-        try? FileManager.default.removeItem(atPath: state)
+        for path in [state, fields] { try? FileManager.default.removeItem(atPath: path) }
         game.launchEnvironment["AMPER_SIGN_IN_STATE"] = state
+        game.launchEnvironment["AMPER_SIGN_IN_FIELDS"] = fields
+        XCUIDevice.shared.orientation = .portrait
         game.launch()
-        XCTAssertTrue(game.secureTextFields.firstMatch.waitForExistence(timeout: 30))
-        sleep(2)
+        sleep(4)
+        picture(name + "-start")
+        tree(name + "-start", [game])
         select(password: password)
         for round in 0..<3 {
             let edited = password != (round % 2 == 1)
@@ -120,9 +124,11 @@ final class AutofillTests: XCTestCase {
 
     /// Touches the game where it draws the field, as a player does.
     private func select(password: Bool) {
-        let field = password ? game.secureTextFields.firstMatch : game.textFields.firstMatch
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
-        field.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5)).tap()
+        let text = (try? String(contentsOfFile: fields, encoding: .utf8)) ?? ""
+        let place = text.split(separator: " ").compactMap { Double($0) }
+        guard place.count == 4 else { return XCTFail("no fields: \(text)") }
+        let first = password ? 2 : 0
+        game.coordinate(withNormalizedOffset: CGVector(dx: place[first], dy: place[first + 1])).tap()
         sleep(2)
     }
 
@@ -131,12 +137,18 @@ final class AutofillTests: XCTestCase {
         let keys = [game.keyboards.buttons, game.buttons, game.otherElements, springboard.buttons]
             .map { $0.matching(match) }
         picture(label + "-keyboard")
-        guard let key = keys.lazy.flatMap(\.allElementsBoundByIndex).first(where: \.isHittable) else {
-            tree(label, [game])
-            return XCTFail("\(label): no AutoFill key")
+        tree(label + "-keyboard", [game])
+        if let key = keys.lazy.flatMap(\.allElementsBoundByIndex).first(where: \.isHittable) {
+            note("\(label): key \(key.label)")
+            key.tap()
+        } else {
+            // The middle of the bar above the keys.
+            let keyboard = game.keyboards.firstMatch
+            let screen = game.frame
+            let top = keyboard.exists ? keyboard.frame.minY : screen.height - 347
+            note("\(label): no AutoFill key by name, touching the bar at \(top)")
+            game.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: (top + 22) / screen.height)).tap()
         }
-        note("\(label): key \(key.label)")
-        key.tap()
         let title = "Login \(login + 1)"
         let provider = XCUIApplication(bundleIdentifier: "dev.amper.vault.provider")
         for _ in 0..<20 {
@@ -151,7 +163,7 @@ final class AutofillTests: XCTestCase {
             sleep(1)
         }
         picture(label + "-no-sheet")
-        tree(label, [game, springboard])
+        tree(label + "-no-sheet", [game, springboard, provider])
         XCTFail("\(label): no password manager sheet")
     }
 

@@ -9,7 +9,7 @@
 use amper_client::{
     DataPath, Error,
     app::{self, AppConfig, Game, InitCx, PresentCx, SimCx, UiCx},
-    ui::{Kind, SlotId},
+    ui::{Kind, ScreenId, SlotId},
 };
 
 const FONT: &[u8] = include_bytes!("assets/Inter-Regular.ttf");
@@ -17,6 +17,7 @@ const FONT: &[u8] = include_bytes!("assets/Inter-Regular.ttf");
 const SCREEN: &[u8] = br#"{"screen":"sign_in","layer":"menu","default_focus":"password",
   "root":{"box":{"style":{"size":["100%","100%"],"flex":"column","align":"center","gap":16,"padding":48},
     "children":[
+      {"box":{"style":{"size":[480,300]}}},
       {"text":{"text":"Username","style":{"size":[480,40],"font_size":28}}},
       {"text_input":{"id":"username","bind":"username","autofill":"username",
         "style":{"size":[480,64],"font_size":30,"background":[0.16,0.2,0.26,1.0]}}},
@@ -43,6 +44,8 @@ struct SignIn {
     password: SlotId,
     status: SlotId,
     area: String,
+    screen: ScreenId,
+    fields: String,
 }
 
 impl SignIn {
@@ -64,6 +67,8 @@ impl SignIn {
             password,
             status,
             area: String::new(),
+            screen,
+            fields: String::new(),
         })
     }
 }
@@ -94,6 +99,23 @@ impl Game for SignIn {
                 let _ = std::fs::write(path, &area);
             }
             self.area = area;
+        }
+        // And the middle of each field, as parts of the view, to touch it there.
+        let fields: Vec<String> = ["username", "password"]
+            .iter()
+            .filter_map(|id| cx.ui.node_rect(cx.ui.node(self.screen, id)?))
+            .map(|rect| {
+                let x = (rect.min.x + rect.size.x / 2.0) / width as f32;
+                let y = (rect.min.y + rect.size.y / 2.0) / height as f32;
+                format!("{x} {y}")
+            })
+            .collect();
+        let fields = fields.join(" ");
+        if fields != self.fields {
+            if let Some(path) = std::env::var_os("AMPER_SIGN_IN_FIELDS") {
+                let _ = std::fs::write(path, &fields);
+            }
+            self.fields = fields;
         }
         let model = cx.ui.model();
         let user = model.text(self.username).unwrap_or_default().to_owned();
