@@ -225,7 +225,8 @@ pub(crate) struct CameraFrame {
 /// Whether a view narrows towards an eye. In an orthographic view nothing on screen changes with
 /// the camera's distance.
 pub(crate) fn is_perspective(view_projection: Mat4) -> bool {
-    view_projection.row(3).truncate().length_squared() > 1e-12
+    // Clip w varies with position at any nonzero scale of a perspective matrix.
+    view_projection.row(3).truncate() != Vec3::ZERO
 }
 
 impl CameraFrame {
@@ -2602,6 +2603,17 @@ mod scene_tests {
             placed.matrix3.y_axis.into(),
             placed.matrix3.z_axis.into(),
         ]
+    }
+
+    #[test]
+    fn projection_scale_does_not_change_the_camera_kind() {
+        let (view, _) = looking_down(Vec3::ZERO);
+        let perspective = perspective(1.0, 1.0, 0.1, 100.0) * view;
+        let ortho = orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 100.0) * view;
+        for scale in [1.0_f32, 1.0 / 1_048_576.0] {
+            assert!(is_perspective(perspective * scale));
+            assert!(!is_perspective(ortho * scale));
+        }
     }
 
     #[test]
