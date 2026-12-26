@@ -4334,7 +4334,7 @@ impl Renderer {
         self.post.environment(
             gpu.queue,
             frame.scene.environment,
-            self.environment.bloom_pending,
+            self.environment.bloom_pending || targets.bloom.is_none(),
         );
         self.post.update_grain(gpu.queue, frame.time.now);
         blit(

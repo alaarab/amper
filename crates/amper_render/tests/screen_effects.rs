@@ -528,6 +528,38 @@ fn environment_switches_auto_exposure() -> Result<(), Error> {
 }
 
 #[test]
+fn glow_leaves_linear_grey_unchanged_without_bloom() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0.25, 0.25, 0.25, 1.]);
+    setup.post.input = amper_render::PostInput::Linear;
+    let glow = Effects {
+        glow: 0.5,
+        ..Default::default()
+    };
+    glow.configure(&mut setup);
+    let quality = amper_render::RenderQuality {
+        shadow_size: 512,
+        soft_shadows: false,
+        point_lights: 0,
+        bloom: false,
+        ao: None,
+        ssgi: false,
+    };
+    for (preset, quality) in [(Preset::Mobile, None), (Preset::High, Some(quality))] {
+        let mut renderer = Renderer::new_with_quality(&gpu, FORMAT, preset, &setup, quality)?;
+        let mut scene = Scene::default();
+        Effects::default().apply(&mut scene, [0.; 3]);
+        let grey = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+        assert!((1..255).contains(&grey[0]));
+        glow.apply(&mut scene, [0.; 3]);
+        assert!(capture(&gpu, &mut renderer, &scene, SceneOverlays::default())? == grey);
+    }
+    Ok(())
+}
+
+#[test]
 fn environment_switches_bloom() -> Result<(), Error> {
     switch_environment(
         Effects::default(),
