@@ -1054,7 +1054,9 @@ mod tests {
     }
 
     use crate::{Anchor, SpawnParams};
-    use amper_client_core::{DataPath, RigId, SocketId, Sockets, Timelines};
+    use amper_client_core::{
+        DataPath, HitStop, HitStopLimits, RigId, SocketId, Sockets, TimelineId, Timelines,
+    };
     use glam::Affine3A;
 
     struct NoRigs;
@@ -1067,44 +1069,70 @@ mod tests {
         }
     }
 
+    /// The quads of trail `layers` whose anchor has moved along X at 1 m/s for `halves` half
+    /// seconds. `paused` stops the source clock for the last 0.4 s.
+    fn trail_quads(
+        layers: &str,
+        rate: u64,
+        halves: u64,
+        paused: bool,
+    ) -> Result<Vec<Vertex>, Error> {
+        let mut fx = Vfx::with_capacity(1);
+        let recipe = format!(
+            r#"{{"recipe":"trail","anchor":"event","clock":"world","life":10,"priority":"minor",
+            "layers":{layers}}}"#
+        );
+        fx.load_recipes(&DataPath::from_bytes("trail.json", recipe.into_bytes(), 0))?;
+        let rig = RigId(1);
+        let handle = fx.spawn(
+            fx.recipe("trail").unwrap(),
+            Anchor::Point(Vec3::ZERO),
+            &SpawnParams {
+                source: Some(rig),
+                ..Default::default()
+            },
+        );
+        let mut timelines = Timelines::new(1);
+        assert!(timelines.set_hit_stop_limits(HitStopLimits {
+            window: 1.,
+            max_held: 1.,
+        }));
+        let dt = 1. / rate as f32;
+        let last = rate * halves / 2;
+        for index in 0..=last {
+            let frame = crate::FrameTime {
+                index,
+                now: index as f64 / rate as f64,
+                dt,
+                real_dt: dt,
+                ..Default::default()
+            };
+            timelines.begin(frame);
+            if paused && index == last - rate * 2 / 5 {
+                assert!(timelines.hold(
+                    TimelineId::Rig(rig),
+                    HitStop {
+                        seconds: 1.,
+                        scale: 0.,
+                    },
+                ));
+            }
+            fx.keep(
+                handle,
+                Anchor::Point(Vec3::X * (index as f32 * dt)),
+                &crate::LiveParams::default(),
+            );
+            fx.update(frame, &timelines, &NoRigs);
+            timelines.end_frame();
+        }
+        fx.build_quads(&View::new(Mat4::IDENTITY, None), Preset::Medium);
+        Ok(fx.batch.unsorted.clone())
+    }
+
     #[test]
     fn trail_covers_its_envelope_at_low_and_high_frame_rates() -> Result<(), Error> {
-        for rate in [60_u64, 240] {
-            let mut fx = Vfx::with_capacity(1);
-            fx.load_recipes(&DataPath::from_bytes(
-                "trail.json",
-                &br#"{
-                "recipe":"trail","anchor":"event","clock":"world","life":1,"priority":"minor",
-                "layers":[{"trail":{}}]
-            }"#[..],
-                0,
-            ))?;
-            let handle = fx.spawn(
-                fx.recipe("trail").unwrap(),
-                Anchor::Point(Vec3::ZERO),
-                &SpawnParams::default(),
-            );
-            let mut timelines = Timelines::default();
-            let dt = 1. / rate as f32;
-            for index in 0..=rate / 2 {
-                let frame = crate::FrameTime {
-                    index,
-                    now: index as f64 / rate as f64,
-                    dt,
-                    real_dt: dt,
-                    ..Default::default()
-                };
-                timelines.begin(frame);
-                fx.keep(
-                    handle,
-                    Anchor::Point(Vec3::X * (index as f32 * dt)),
-                    &crate::LiveParams::default(),
-                );
-                fx.update(frame, &timelines, &NoRigs);
-                timelines.end_frame();
-            }
-            fx.build_quads(&View::new(Mat4::IDENTITY, None), Preset::Medium);
-            let quads = &fx.batch.unsorted;
+        for rate in [60, 240] {
+            let quads = trail_quads(r#"[{"trail":{}}]"#, rate, 1, false)?;
             let tail = quads.first().unwrap();
             assert!((0.5 - tail.origin[0] - 0.205).abs() < 0.205 / 14.);
             assert!(tail.tint[3] < 0.09);
@@ -1112,6 +1140,37 @@ mod tests {
             assert!((head.origin[0] + head.right[0] - 0.5).abs() < 1e-6);
             if rate == 60 {
                 assert_eq!(quads.len(), 13);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_trail_is_the_same_beside_a_long_one() -> Result<(), Error> {
+        let look = |quads: &[Vertex]| -> Vec<_> {
+            quads
+                .iter()
+                .map(|quad| [quad.origin, quad.right, quad.up, quad.tint])
+                .collect()
+        };
+        for rate in [60, 240] {
+            let alone = trail_quads(r#"[{"trail":{}}]"#, rate, 5, false)?;
+            assert!(alone.len() >= 12, "{} pieces", alone.len());
+            for (long, paused) in [
+                (r#"{"seconds":3}"#, false),
+                (r#"{"seconds":3,"clock":"source"}"#, true),
+                (r#"{"seconds":3,"time_scale":0.1}"#, false),
+            ] {
+                let layers = format!(r#"[{{"trail":{{}}}},{{"trail":{long}}}]"#);
+                let both = trail_quads(&layers, rate, 5, paused)?;
+                let (short, long) = both.split_at(alone.len());
+                assert_eq!(look(short), look(&alone), "{layers} at {rate}");
+                // The long trail still reaches back to where the effect started.
+                let tail = long.first().unwrap();
+                assert!((tail.origin[0] - tail.right[0]).abs() < 1e-6);
+                let head = long.last().unwrap();
+                let end = if paused { 2.1 } else { 2.5 };
+                assert!((head.origin[0] + head.right[0] - end).abs() < 1.5 / rate as f32);
             }
         }
         Ok(())

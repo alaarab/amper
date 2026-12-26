@@ -140,7 +140,7 @@ A failed update logs a warning and leaves the previous version available. Fix it
   a name from the file leaves its old definition available until restart.
   Timing edits keep prepared mesh models. If you change the mesh asset, boxes,
   material slots or draw queue, the old models stay visible and a warning
-  tells you to restart to see the change.
+  tells you to restart to see the change. A first mesh layer stays hidden until then.
 
 ## Time controls
 
