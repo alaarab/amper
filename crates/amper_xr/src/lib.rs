@@ -3,7 +3,8 @@ use amper_input::{ActionId, Input};
 use glam::{Mat4, Vec2};
 use std::num::NonZeroU32;
 
-#[cfg(not(target_arch = "wasm32"))]
+/// OpenXR on Vulkan. Browsers use `webxr.mjs` instead, and Apple systems have no Vulkan.
+#[cfg(not(any(target_arch = "wasm32", target_vendor = "apple")))]
 pub mod native;
 
 #[derive(Default, Clone, Copy)]
