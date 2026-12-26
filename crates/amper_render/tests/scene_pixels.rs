@@ -3679,7 +3679,7 @@ fn capture_classes_and_effects_share_the_scene_clip() -> Result<(), Error> {
 }
 
 #[test]
-fn debug_views_do_not_return_the_previous_capture_mask() -> Result<(), Error> {
+fn a_debug_view_returns_no_capture_mask() -> Result<(), Error> {
     use amper_render::DebugView;
 
     let (device, queue) = device()?;
