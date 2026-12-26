@@ -119,6 +119,8 @@ impl Loan {
         if shared.resuming.load(Ordering::SeqCst)
             && shared.live.load(Ordering::SeqCst) == self.line.number
         {
+            // A retained stream has the same pending stops and volume changes as a replacement.
+            self.mixed = 0;
             shared.resuming.store(false, Ordering::SeqCst);
         }
         if self.line.pulse.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -129,7 +131,9 @@ impl Loan {
                 Ordering::SeqCst,
             );
         }
-        if shared.known.load(Ordering::SeqCst) != self.line.number {
+        if shared.known.load(Ordering::SeqCst) != self.line.number
+            || shared.live.load(Ordering::SeqCst) != self.line.number
+        {
             samples.fill(0.0);
             return;
         }
@@ -835,6 +839,7 @@ mod tests {
         audio.music(audio.sound("theme"), 0.0);
         fake.loud().unwrap();
         fake.unplug();
+        assert_eq!(fake.hear().unwrap(), [0.0; 256]);
         frame(&mut audio, 1.0);
         audio.music(audio.sound("hum"), 0.0);
         fake.plug("speaker", 48_000);
@@ -1279,7 +1284,8 @@ mod tests {
         assert_eq!(fake.hear().unwrap(), [0.0; 256]);
         frame(&mut audio, 100.1);
         assert!(audio.has_output());
-        same(&fake.hear().unwrap(), &alone);
+        assert_eq!(fake.hear().unwrap(), [0.0; 256]);
+        same(&fake.loud().unwrap(), &alone);
         assert!(fake.loud().unwrap()[255] > 0.1);
     }
 
