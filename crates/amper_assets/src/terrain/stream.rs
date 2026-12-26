@@ -2,11 +2,11 @@
 use super::{CHUNK as N, Terrain};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::mpsc,
 };
 use web_time::{Duration, Instant};
 
@@ -321,13 +321,6 @@ impl<F: Fn(String, Box<dyn FnOnce(io::Result<Vec<u8>>)>) + Send> RegionSource fo
         Ok(())
     }
 }
-struct Selection {
-    focus: [f32; 2],
-    radius: usize,
-    ordered: Vec<Key>,
-    keys: BTreeSet<Key>,
-}
-
 /// Loads terrain pages on demand within a byte budget shared by pending and resident pages.
 pub struct Stream {
     /// Optional baked surface in terrain cell coordinates, floor height and layer mask.
@@ -339,7 +332,6 @@ pub struct Stream {
     pages: BTreeMap<Key, Page>,
     // Outside the selection, invisible to drawing, editing and collision.
     spare: BTreeMap<Key, Page>,
-    selection: Option<Arc<Selection>>,
     requests: Box<dyn RegionSource>,
     results: mpsc::Receiver<Reply>,
     pending: Vec<Key>,
@@ -429,7 +421,6 @@ impl Stream {
             navigation: None,
             pages: BTreeMap::new(),
             spare: BTreeMap::new(),
-            selection: None,
             requests,
             results,
             pending: Vec::new(),
@@ -470,16 +461,36 @@ impl Stream {
             return Err(invalid());
         }
         let position = focus.map(|v| sample_coordinate(v, self.spacing()) / N as f32);
-        // Even within one chunk, a small move can change which pages fit.
-        if self
-            .selection
-            .as_ref()
-            .is_none_or(|s| s.focus != focus || s.radius != radius)
+        let [cx, cz] = [0, 1].map(|axis| {
+            let n = self.index.chunks[axis];
+            let cell = position[axis].floor() as i64;
+            if focus[axis] <= (n * N) as f32 * self.spacing() {
+                cell.min(n as i64 - 1)
+            } else {
+                cell
+            }
+        });
+        let r = radius as i64;
+        let mut wanted = Vec::new();
+        for z in
+            cz.saturating_sub(r).max(0)..=cz.saturating_add(r).min(self.index.chunks[1] as i64 - 1)
         {
-            self.selection = Some(Arc::new(self.select(focus, position, radius)));
+            for x in cx.saturating_sub(r).max(0)
+                ..=cx.saturating_add(r).min(self.index.chunks[0] as i64 - 1)
+            {
+                let dx = x as f32 + 0.5 - position[0];
+                let dz = z as f32 + 0.5 - position[1];
+                // Use distance to actual focus so four slots cover a shared corner.
+                let distance = (dx * dx + dz * dz).to_bits();
+                wanted.push((
+                    (distance, (x - cx).abs() + (z - cz).abs()),
+                    [x as usize, z as usize],
+                ));
+            }
         }
-        let selection = Arc::clone(self.selection.as_ref().unwrap());
-        let keys = &selection.keys;
+        wanted.sort_unstable();
+        wanted.truncate(self.capacity);
+        let keys: std::collections::BTreeSet<_> = wanted.iter().map(|v| v.1).collect();
         let pinned = self
             .pages
             .iter()
@@ -492,7 +503,7 @@ impl Stream {
             self.pages
                 .extract_if(.., |k, p| !p.dirty && !keys.contains(k)),
         );
-        for &key in keys {
+        for &key in &keys {
             if self.spare.is_empty() {
                 break;
             }
@@ -528,7 +539,7 @@ impl Stream {
                 }
             }
         }
-        for &key in &selection.ordered {
+        for (_, key) in wanted {
             if self.pending.len() >= 4 || self.pages.len() + self.pending.len() >= self.capacity {
                 break;
             }
@@ -557,49 +568,6 @@ impl Stream {
             return Err(error);
         }
         Ok(!keys.is_empty() && self.pages.len() == keys.len() + pinned)
-    }
-
-    fn select(&self, focus: [f32; 2], position: [f32; 2], radius: usize) -> Selection {
-        let [cx, cz] = [0, 1].map(|axis| {
-            let n = self.index.chunks[axis];
-            let cell = position[axis].floor() as i64;
-            if focus[axis] <= (n * N) as f32 * self.spacing() {
-                cell.min(n as i64 - 1)
-            } else {
-                cell
-            }
-        });
-        let r = radius as i64;
-        let mut wanted = Vec::new();
-        for z in
-            cz.saturating_sub(r).max(0)..=cz.saturating_add(r).min(self.index.chunks[1] as i64 - 1)
-        {
-            for x in cx.saturating_sub(r).max(0)
-                ..=cx.saturating_add(r).min(self.index.chunks[0] as i64 - 1)
-            {
-                let dx = x as f32 + 0.5 - position[0];
-                let dz = z as f32 + 0.5 - position[1];
-                // Use distance to actual focus so four slots cover a shared corner.
-                let distance = (dx * dx + dz * dz).to_bits();
-                wanted.push((
-                    (distance, (x - cx).abs() + (z - cz).abs()),
-                    [x as usize, z as usize],
-                ));
-            }
-        }
-        if wanted.len() > self.capacity {
-            wanted.select_nth_unstable(self.capacity);
-            wanted.truncate(self.capacity);
-        }
-        wanted.sort_unstable();
-        let ordered: Vec<_> = wanted.iter().map(|&(_, key)| key).collect();
-        let keys = ordered.iter().copied().collect();
-        Selection {
-            focus,
-            radius,
-            ordered,
-            keys,
-        }
     }
 
     fn insert_page(&mut self, key: Key, mut page: Page) -> io::Result<()> {
@@ -799,34 +767,6 @@ fn failed_sync_keeps_edits_pinned_and_the_previous_page_intact() {
     assert_eq!(load(original, 1.).unwrap().sample(1, 1), 2.);
     assert!(!stream.pages[&key].dirty);
     fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn page_priority_is_cached_only_for_the_same_focus_and_radius() {
-    let (requests, _rx) = mpsc::channel();
-    let (_tx, results) = mpsc::channel();
-    let mut s = Stream::new(
-        None,
-        Index {
-            version: 1,
-            chunks: [3, 3],
-            spacing: 1.,
-        },
-        2 * PAGE_BYTES,
-        1.,
-        Box::new(Files(requests)),
-        results,
-    )
-    .unwrap();
-    s.update([33., 48.], 1).unwrap();
-    let first = s.selection.clone().unwrap();
-    assert_eq!(first.ordered, [[1, 1], [0, 1]]);
-    s.update([33., 48.], 1).unwrap();
-    assert!(Arc::ptr_eq(&first, s.selection.as_ref().unwrap()));
-    s.update([63., 48.], 1).unwrap();
-    assert_eq!(s.selection.as_ref().unwrap().ordered, [[1, 1], [2, 1]]);
-    s.update([63., 48.], 0).unwrap();
-    assert_eq!(s.selection.as_ref().unwrap().ordered, [[1, 1]]);
 }
 
 #[test]
