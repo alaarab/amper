@@ -5,6 +5,16 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Fixed
+
+- iPhone and iPad: a field for a new password had no keyboard after the player left the game and came back, and a tap on
+  the field didn't bring it. The engine now closes that keyboard when the game goes to the background, and the first tap
+  on the field opens it again. The text stays, and other fields keep their keyboard, as before.
+- iPhone and iPad: if the system refuses the keyboard for a field, the field asks again for one second. If that doesn't
+  help, the editing ends, so that the next tap starts it again.
+
 ## [0.3.27] - 2026-12-26
 
 Many fixes for drawing, the interface, effects, animation and loading, and less work for phones in menus.

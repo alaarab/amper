@@ -1990,6 +1990,12 @@ impl<G: Game> Runtime<G> {
         self.ios_text.begin_frame(&mut self.ui, &mut self.input);
     }
 
+    /// The app is in the background now.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn leave_ios_input(&mut self) {
+        self.ios_text.leave(&mut self.ui, &mut self.input);
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn begin_web_input(&mut self, ime: &mut crate::ui::WebIme) {
         ime.begin_frame(&mut self.ui, &mut self.input);

@@ -150,10 +150,17 @@ pub struct TextFields {
     took_keyboard: bool,
     /// Until when a missing keyboard is not the player's doing.
     away_until: Option<Instant>,
+    /// How often the edited field asked for the keyboard in vain, and when it asked last.
+    refused: Option<(u32, Instant)>,
 }
 
 /// How long the keyboard may take to come back after a sheet.
 const RETURN_TIME: Duration = Duration::from_secs(1);
+
+/// UIKit can refuse the keyboard for a moment. The field asks again this often, with this
+/// much time between, before the editing ends and a new tap starts it again.
+const ASKS: u32 = 4;
+const ASK_AGAIN: Duration = Duration::from_millis(250);
 
 impl TextFields {
     /// Adds two hidden fields above `window`'s view. `None` off the main thread or for a
@@ -181,6 +188,7 @@ impl TextFields {
                 frames: [None; 2],
                 took_keyboard: false,
                 away_until: None,
+                refused: None,
             })
         }
     }
@@ -199,6 +207,7 @@ impl TextFields {
     /// to them.
     pub fn focus(&mut self, field: &Field<'_>, partner: Option<&Field<'_>>) {
         RETURNS.set(false);
+        self.refused = None;
         self.away_until = None;
         // SAFETY: the view and the delegate are live, and this is the main thread.
         let made = unsafe {
@@ -225,7 +234,7 @@ impl TextFields {
         // SAFETY: as above. The new field takes the keyboard before the old ones go, so that
         // it stays up.
         unsafe {
-            self.took_keyboard = msg_send![self.edited(), becomeFirstResponder];
+            self.ask();
             old.iter().for_each(|field| remove(field));
         }
     }
@@ -235,6 +244,7 @@ impl TextFields {
     /// edited now.
     pub fn switch(&mut self, label: &str) {
         RETURNS.set(false);
+        self.refused = None;
         let label = NSString::from_str(label);
         // SAFETY: live UITextFields on the main thread.
         unsafe {
@@ -242,8 +252,18 @@ impl TextFields {
             self.edited = self.index(true);
             let _: () = msg_send![self.edited(), setAccessibilityLabel: &*label];
             let _: () = msg_send![self.edited(), setUserInteractionEnabled: true];
-            self.took_keyboard = msg_send![self.edited(), becomeFirstResponder];
         }
+        self.ask();
+    }
+
+    /// Asks for the keyboard for the edited field, and remembers a refusal.
+    fn ask(&mut self) {
+        // SAFETY: a UIResponder call on a live UITextField on the main thread.
+        self.took_keyboard = unsafe { msg_send![self.edited(), becomeFirstResponder] };
+        self.refused = (!self.took_keyboard).then(|| {
+            let before = self.refused.map_or(0, |(times, _)| times);
+            (before + 1, Instant::now())
+        });
     }
 
     /// Whether the partner has the keyboard, which only the platform gives it.
@@ -271,6 +291,7 @@ impl TextFields {
     /// UIKit may refuse; `holds_keyboard` tells.
     pub fn blur(&mut self) {
         self.took_keyboard = false;
+        self.refused = None;
         // SAFETY: live views on the main thread.
         unsafe {
             for view in self.responders() {
@@ -413,7 +434,8 @@ impl TextFields {
 
     /// Whether the player closed the keyboard since `focus`, such as with iPad's hide key.
     /// A sheet over the game, such as a password manager's, takes the keyboard too. That does
-    /// not count, nor does the time the keyboard needs to come back.
+    /// not count, nor does the time the keyboard needs to come back. A keyboard that UIKit
+    /// keeps refusing counts as closed.
     pub fn dismissed(&mut self) -> bool {
         // SAFETY: a UIResponder call on a live UITextField on the main thread.
         let has_it: bool = unsafe { msg_send![self.edited(), isFirstResponder] };
@@ -426,6 +448,19 @@ impl TextFields {
         } else if self.away_until.is_some_and(|until| Instant::now() < until)
             && !self.partner_has_keyboard()
         {
+            return false;
+        }
+        if has_it || self.partner_has_keyboard() {
+            self.refused = None;
+        } else if let Some((times, last)) = self.refused {
+            if last.elapsed() < ASK_AGAIN {
+                return false;
+            }
+            if times >= ASKS {
+                self.refused = None;
+                return true;
+            }
+            self.ask();
             return false;
         }
         // The keyboard may also come up after `focus` was told no.

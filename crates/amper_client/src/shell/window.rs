@@ -3067,6 +3067,14 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         if let Some(a) = &mut self.accessibility {
             a.event(&window, &event);
         }
+        // This event comes when the app is already suspended, so it has to be read before the
+        // check below. Suspending alone is too early: a password manager's sheet does it too.
+        #[cfg(target_os = "ios")]
+        if matches!(event, WindowEvent::Occluded(true))
+            && let Some(live) = &mut self.live
+        {
+            live.runtime.leave_ios_input();
+        }
         // A backgrounded app has no surface to resize or draw into; the resume reads the window
         // size back. A close asked for while suspended still ends the app.
         if self.lifecycle.is_suspended() && !matches!(event, WindowEvent::CloseRequested) {
