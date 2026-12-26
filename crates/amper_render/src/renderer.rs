@@ -337,6 +337,7 @@ pub struct Renderer {
     occlusion: crate::occlusion::DepthBuffer,
     world_jobs: WorldJobs,
     scatter: Vec<scatter::Cached>,
+    scatter_ranges: Vec<(std::ops::Range<u32>, usize)>,
     jobs: Vec<Job>,
     selectors: Vec<Selector>,
     picks: Vec<Pick>,
@@ -1685,6 +1686,7 @@ impl Renderer {
             occlusion: Default::default(),
             world_jobs: WorldJobs::default(),
             scatter: Vec::new(),
+            scatter_ranges: Vec::new(),
             jobs: Vec::with_capacity(4096),
             selectors: Vec::with_capacity(16),
             picks: Vec::with_capacity(4096),
@@ -2447,7 +2449,8 @@ impl Renderer {
                     self.custom.get(&id.0).copied().unwrap_or_default(),
                     &self.programs,
                     &self.defaults,
-                );
+                )
+                .map_err(|error| format!("model {} geometry: {error}", id.0))?;
                 self.models.insert(id.0, revision, model);
             }
             AssetEvent::MipReady {
@@ -4796,6 +4799,7 @@ impl Renderer {
             + self.lod_history.heap_bytes()
             + vec_bytes(&self.world_lod_history)
             + vec_bytes(&self.job_scratch)
+            + vec_bytes(&self.scatter_ranges)
             + vec_bytes(&self.pose_spheres)
             + vec_bytes(&self.world_jobs.models)
             + vec_bytes(&self.world_jobs.slots)

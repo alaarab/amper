@@ -48,6 +48,10 @@ change a JSON key.
   The renderer started their compilation again in every frame, so they could stay off for good and slow the game down.
 - A `SceneBatch` of water keeps its graphics pipeline when the window size changes, and the pipeline statistics count
   it.
+- Registered instance groups now share the main view’s model upload budget.
+- The renderer reuses one list of visible ranges across instance groups and frames.
+- Instance groups keep finer detail when horizontal or depth changes would move points too far on screen.
+- A model upload now returns an error if a mesh buffer exceeds the device limit.
 
 ## [0.3.26] - 2026-12-26
 
