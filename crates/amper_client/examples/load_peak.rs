@@ -41,9 +41,9 @@ mod bench {
             let edge = EDGE >> level;
             let mut bytes = vec![0; format.byte_len(edge, edge)?];
             // Four noisy strips to one flat strip leave about 90 MB of packed maps.
-            for (i, block) in bytes.chunks_exact_mut(16).enumerate() {
+            for (i, block) in bytes.as_chunks_mut::<16>().0.iter_mut().enumerate() {
                 if i / 64 % 5 != 4 {
-                    for word in block.chunks_exact_mut(8) {
+                    for word in block.as_chunks_mut::<8>().0 {
                         seed ^= seed << 13;
                         seed ^= seed >> 7;
                         seed ^= seed << 17;

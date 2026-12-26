@@ -25,10 +25,10 @@ jobs:
             "mesa-vulkan-drivers=$mesa" "libgl1-mesa-dri=$mesa" "mesa-libgallium=$mesa" "libgbm1=$mesa" "libglx-mesa0=$mesa" "libegl-mesa0=$mesa"
           dpkg-query -W mesa-vulkan-drivers libgl1-mesa-dri
           rustup show active-toolchain
-      - run: cargo clippy --locked -p amper_client --example load_peak -- -D warnings
       - name: Measure both states
         run: |
           git worktree add -q "$RUNNER_TEMP/before" 396169b
           git worktree add -q "$RUNNER_TEMP/after" 0488464
           scripts/load-peak.sh "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" "$RUNNER_TEMP/out"
           cat "$RUNNER_TEMP/out/load-peak.csv"
+      - run: cargo clippy --locked -p amper_client --example load_peak -- -D warnings
