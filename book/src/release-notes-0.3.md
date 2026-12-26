@@ -214,6 +214,9 @@ Check these in your game:
   largest one, and set `RenderSetup::draw_distance` if you want a limit.
 - **Quality settings.** A new quality, and with it the question whether to keep it, comes a quarter of a second later.
 - **Skinned models.** A part that needs more joints than its pose has is left out. The log says "palette has".
+- **Little graphics memory in a browser.** When the memory runs out on WebGPU, the game stops and asks the player to
+  close other tabs and reload. Before, it went on with parts of the picture missing, so some players see this message
+  for the first time.
 - **A web page of your own.** The reload after the browser stopped the graphics is part of Amper's launcher page. A
   page of your own has to answer the `device-lost` reason itself.
 

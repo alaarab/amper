@@ -346,6 +346,9 @@ impl DisplayHost for Driver<'_> {
     fn video_submission(&self, d: &DisplaySettings) -> bool {
         self.runtime.video_pending.as_ref() == Some(d)
     }
+    fn drew(&self) -> bool {
+        self.host.drew()
+    }
     fn begin_revert(&mut self) -> bool {
         self.host.reverting = self.runtime.video_owned();
         self.host.reverting

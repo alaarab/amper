@@ -26,6 +26,8 @@ pub(crate) trait DisplayHost {
     fn preview_ready_at(&self, started: Instant) -> Instant {
         started
     }
+    /// Whether the applied display has been on screen and the device still works.
+    fn drew(&self) -> bool;
     /// Called only when the state machine chose rollback. True for an exact snapshot.
     fn begin_revert(&mut self) -> bool {
         false
@@ -90,6 +92,11 @@ pub(crate) struct DisplayConfirm {
     until: Option<Instant>,
     /// The player kept `confirmed` while it was still deferred, so it has not been applied.
     kept_deferred: bool,
+    /// The player kept this change while it waited to stand still. It counts once the change has
+    /// been on screen, because a quality can take the device down.
+    kept_early: Option<DisplaySettings>,
+    /// The applied change was kept before it applied. A picture drawn with it confirms it.
+    kept_trial: bool,
     /// A deferred change the player has not kept yet. Its deadline starts when it applies.
     waiting: bool,
     recovering: bool,
@@ -173,6 +180,9 @@ impl DisplayConfirm {
 
     /// Time left to keep the pending change. A deferred change holds the full time until it applies.
     pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        if self.kept_early.is_some() || self.kept_trial {
+            return None;
+        }
         match self.until {
             Some(deadline) => Some(
                 deadline
@@ -357,6 +367,7 @@ impl DisplayConfirm {
     // deadline and never changes confirmed preferences, even on a later save.
     fn restore(&mut self, host: &mut impl DisplayHost) {
         self.until = None;
+        self.kept_trial = false;
         self.waiting = false;
         host.clear_deferred();
         let mut visible = self.baseline().clone();
@@ -462,7 +473,17 @@ impl DisplayConfirm {
             && self.missing_since.is_some_and(|since| {
                 now.saturating_duration_since(since) >= Duration::from_secs(1)
             });
-        let reverting = revert || expired || lost;
+        let kept_early = self.kept_early.take();
+        let kept_trial =
+            std::mem::take(&mut self.kept_trial) && self.until.is_some() && !revert && !lost;
+        let drew = kept_trial && host.drew();
+        self.kept_trial = kept_trial && !drew && !expired;
+        if drew {
+            self.confirmed.clone_from(&self.applied);
+            self.fallback = None;
+            self.until = None;
+        }
+        let reverting = revert || lost || expired && !drew;
         let pending = self.moving.take();
         let exact = reverting && host.begin_revert();
         if exact && (self.until.is_some() || self.recovering) {
@@ -487,8 +508,10 @@ impl DisplayConfirm {
         {
             requested.set_preset(requested.preset);
         }
-        let mut save = false;
+        let mut save = drew;
         let mut deferred = false;
+        // Kept, but not on screen yet. Nothing is saved until it is.
+        let mut untried = self.kept_trial;
         self.waiting = false;
         if *requested == self.applied {
             // A change reverted before handoff must not be applied later.
@@ -511,6 +534,11 @@ impl DisplayConfirm {
                 || display.same_renderer(&self.applied)
                 || now.saturating_duration_since(since) >= host.rebuild_settle();
             if warm && still {
+                let waited = game
+                    && !reverting
+                    && pending.is_some()
+                    && !display.same_renderer(&self.applied);
+                let kept = confirm || kept_early.as_ref() == Some(&display);
                 let applied = self.apply(host, display, now);
                 if !applied.ok && previous_fallback.is_some() {
                     // A rejected takeover leaves the private window on screen.
@@ -518,7 +546,11 @@ impl DisplayConfirm {
                     self.fallback = previous_fallback;
                     return false;
                 }
-                save = applied.save;
+                save |= applied.save;
+                if waited && (!applied.ok || self.until.is_some()) {
+                    untried = true;
+                    self.kept_trial = applied.ok && kept;
+                }
                 // The rollback target was fitted to the current outputs. Keep that as confirmed.
                 if applied.ok
                     && reverting
@@ -538,12 +570,20 @@ impl DisplayConfirm {
                 host.clear_deferred();
                 self.reject(host, &error);
             } else {
-                if confirm && !reverting {
-                    // The player kept a change that still waits to be applied.
+                self.waiting = display != *self.baseline();
+                if warm && self.waiting {
+                    untried = true;
+                    self.kept_early = if confirm {
+                        Some(display.clone())
+                    } else {
+                        kept_early.filter(|kept| *kept == display)
+                    };
+                } else if confirm && !reverting {
+                    // The player kept a change that waits for the first renderer.
                     self.confirmed.clone_from(&display);
                     self.kept_deferred = true;
+                    self.waiting = display != *self.baseline();
                 }
-                self.waiting = display != *self.baseline();
                 deferred = true;
                 if !warm {
                     host.defer(display.clone());
@@ -555,7 +595,7 @@ impl DisplayConfirm {
                 self.moving = Some((display, since));
             }
         }
-        if confirm && !reverting {
+        if confirm && !reverting && !untried {
             self.fallback = None;
             if !deferred {
                 self.confirmed.clone_from(&self.applied);
@@ -580,6 +620,7 @@ impl DisplayConfirm {
     ) -> Applied {
         self.moving = None;
         self.waiting = false;
+        self.kept_trial = false;
         let kept = self.kept_deferred && display == self.confirmed;
         let video = host.video_submission(&display);
         let fitted = display
@@ -697,6 +738,7 @@ mod tests {
         reject_game_rebuild: bool,
         rebuilds: u32,
         rebuild_time: Duration,
+        drew: bool,
         settle: Duration,
         warm: bool,
         outputs: Vec<DisplayOutput>,
@@ -708,6 +750,9 @@ mod tests {
     impl DisplayHost for Host {
         fn rebuild_settle(&self) -> Duration {
             self.settle
+        }
+        fn drew(&self) -> bool {
+            self.drew
         }
         fn preview_ready_at(&self, started: Instant) -> Instant {
             started + self.rebuild_time
@@ -1363,6 +1408,7 @@ mod tests {
             reject_game_rebuild: false,
             rebuilds: 0,
             rebuild_time: Duration::ZERO,
+            drew: true,
             settle: Duration::ZERO,
             warm,
             outputs: vec![output("DP-1", 0)],
@@ -1436,26 +1482,21 @@ mod tests {
     const FRAME: Duration = Duration::from_millis(16);
 
     #[test]
-    fn returning_to_the_visible_quality_still_needs_confirmation() {
+    fn returning_to_the_visible_quality_takes_a_kept_change_back() {
         let (mut confirm, mut host, now) = playing();
         let visible = host.requested.clone();
         host.requested.quality.bloom = !visible.quality.bloom;
-        let kept = host.requested.clone();
-        assert!(confirm.step(&mut host, true, false, now));
-        assert_eq!(confirm.confirmed(), &kept);
-        assert_eq!(confirm.applied(), &visible);
+        assert!(!confirm.step(&mut host, true, false, now));
+        assert_eq!(confirm.confirmed(), &visible);
 
-        host.requested = visible;
-        let trial = now + FRAME;
-        assert!(!confirm.step(&mut host, false, false, trial));
-        assert_eq!(confirm.remaining(trial), Some(DISPLAY_CONFIRMATION));
-        confirm.step(&mut host, false, false, trial + SECOND);
-        assert_eq!(confirm.remaining(trial + SECOND), Some(14 * SECOND));
+        host.requested = visible.clone();
+        for frame in 1..40 {
+            assert!(!confirm.step(&mut host, false, false, now + frame * FRAME));
+            assert_eq!(confirm.remaining(now + frame * FRAME), None);
+        }
         assert_eq!(host.rebuilds, 0);
-        assert!(!confirm.step(&mut host, false, false, trial + DISPLAY_CONFIRMATION));
-        assert_eq!(confirm.applied(), &kept);
-        assert_eq!(host.requested, kept);
-        assert_eq!(host.rebuilds, 1);
+        assert_eq!(confirm.applied(), &visible);
+        assert_eq!(confirm.confirmed(), &visible);
     }
 
     #[test]
@@ -1492,9 +1533,9 @@ mod tests {
             for shadow_size in 1000..1100 {
                 now += FRAME;
                 host.requested.quality.shadow_size = shadow_size;
-                // A game may keep every step of its slider.
-                assert_eq!(confirm.step(&mut host, keep, false, now), keep);
-                assert_eq!(confirm.confirmed().quality.shadow_size == shadow_size, keep);
+                // A game may keep every step of its slider. None was on screen yet.
+                assert!(!confirm.step(&mut host, keep, false, now));
+                assert_eq!(confirm.confirmed(), &DisplaySettings::default());
                 assert_eq!(confirm.remaining(now).is_some(), !keep);
             }
             let edited = now;
@@ -1514,28 +1555,105 @@ mod tests {
         }
     }
 
+    /// The display a new start of the game reads from its file, when `saved` was the last save.
+    fn next_start(saved: &DisplaySettings) -> DisplaySettings {
+        use crate::settings::Settings;
+        let file = serde_json::to_vec(&Settings {
+            display: saved.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        serde_json::from_slice::<Settings>(&file).unwrap().display
+    }
+
     #[test]
-    fn a_kept_quality_that_cannot_be_applied_goes_back_in_the_settings_file() {
+    fn a_kept_quality_that_cannot_be_applied_never_reaches_the_settings_file() {
         // A quality that takes the device down must not be the one the next start builds. So this
         // holds for every failure, a lost device included.
         for keep_again in [false, true] {
             let (mut confirm, mut host, now) = playing();
             let old = host.requested.clone();
+            let mut file = old.clone();
             host.requested.quality.shadow_size = 1000;
-            let kept = host.requested.clone();
-            assert!(confirm.step(&mut host, true, false, now));
-            assert_eq!(confirm.confirmed(), &kept);
-
             host.failures = 1;
             let applying = now + REBUILD_SETTLE;
-            assert!(confirm.step(&mut host, keep_again, false, applying));
+            for (keep, at) in [
+                (true, now),
+                (keep_again, applying),
+                (false, applying + FRAME),
+            ] {
+                if confirm.step(&mut host, keep, false, at) {
+                    file.clone_from(confirm.confirmed());
+                }
+                assert_eq!(next_start(&file), old);
+                assert_eq!(confirm.confirmed(), &old);
+            }
             assert_eq!(host.rebuilds, 1);
             assert!(host.error.is_some());
-            assert_eq!(confirm.confirmed(), &old);
             assert_eq!(confirm.applied(), &old);
             assert_eq!(host.requested, old);
             assert_eq!(confirm.remaining(applying), None);
         }
+    }
+
+    #[test]
+    fn a_kept_quality_is_saved_once_it_was_on_screen() {
+        // Some games keep every change as soon as they see the countdown, others keep once.
+        for always in [false, true] {
+            let (mut confirm, mut host, now) = playing();
+            let old = host.requested.clone();
+            host.requested.quality.shadow_size = 1000;
+            let new = host.requested.clone();
+            host.drew = false;
+            let mut at = now;
+            confirm.step(&mut host, false, false, at);
+            assert_eq!(confirm.remaining(at), Some(DISPLAY_CONFIRMATION));
+            let mut keep = true;
+            // The rebuild reports success, but the device may be gone: nothing was drawn.
+            while at < now + REBUILD_SETTLE + 10 * FRAME {
+                at += FRAME;
+                assert!(!confirm.step(&mut host, keep, false, at));
+                assert_eq!(next_start(confirm.confirmed()), old);
+                assert_eq!(confirm.remaining(at), None);
+                keep = always;
+            }
+            assert_eq!(host.rebuilds, 1);
+            assert_eq!(confirm.applied(), &new);
+            host.drew = true;
+            assert!(confirm.step(&mut host, false, false, at + FRAME));
+            assert_eq!(next_start(confirm.confirmed()), new);
+            assert_eq!(confirm.remaining(at + FRAME), None);
+            assert!(!confirm.step(&mut host, false, false, at + DISPLAY_CONFIRMATION * 2));
+            assert_eq!(confirm.applied(), &new);
+        }
+    }
+
+    #[test]
+    fn a_keep_in_the_frame_that_applies_the_quality_counts_after_a_picture() {
+        let (mut confirm, mut host, now) = playing();
+        let old = host.requested.clone();
+        host.requested.quality.shadow_size = 1000;
+        confirm.step(&mut host, false, false, now);
+        let applying = now + REBUILD_SETTLE;
+        assert!(!confirm.step(&mut host, true, false, applying));
+        assert_eq!(host.rebuilds, 1);
+        assert_eq!(confirm.confirmed(), &old);
+        assert!(confirm.step(&mut host, false, false, applying + FRAME));
+        assert_eq!(confirm.confirmed(), confirm.applied());
+    }
+
+    #[test]
+    fn a_kept_quality_that_never_draws_goes_back() {
+        let (mut confirm, mut host, now) = playing();
+        let old = host.requested.clone();
+        host.requested.quality.shadow_size = 1000;
+        host.drew = false;
+        confirm.step(&mut host, true, false, now);
+        let applying = now + REBUILD_SETTLE;
+        confirm.step(&mut host, true, false, applying);
+        assert!(!confirm.step(&mut host, false, false, applying + DISPLAY_CONFIRMATION));
+        assert_eq!(confirm.applied(), &old);
+        assert_eq!(confirm.confirmed(), &old);
     }
 
     #[test]

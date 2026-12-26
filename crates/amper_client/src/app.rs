@@ -1969,6 +1969,9 @@ impl<G: Game> Runtime<G> {
     pub fn settings_mut(&mut self) -> &mut Settings {
         &mut self.settings
     }
+    pub(crate) fn display(&self) -> &DisplayStatus {
+        &self.display
+    }
     pub(crate) fn display_mut(&mut self) -> &mut DisplayStatus {
         &mut self.display
     }

@@ -919,6 +919,11 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
         self.runtime.video_pending.as_ref() == Some(display)
     }
 
+    fn drew(&self) -> bool {
+        let applied = self.runtime.display().applied.as_ref();
+        applied.is_none_or(|applied| applied.presented) && self.surface.gpu.health.check().is_ok()
+    }
+
     fn begin_revert(&mut self) -> bool {
         self.reverting = self.runtime.video_owned();
         self.reverting

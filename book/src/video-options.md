@@ -151,11 +151,12 @@ renderer, and building it stops the picture for a moment. The shell waits until 
 values have not changed for a quarter of a second, so a slider that writes every frame
 causes one rebuild. All other fields of the same edit wait with them, including render scale.
 If you change the preset again during the wait, the shell uses the latest selection.
-If you confirm during the wait, the edit is saved at once and applied after it. Switching
-back to the visible quality then needs its own confirmation. The point light budget
-needs no new renderer and changes with the next frame.
+If you confirm during the wait, the countdown ends at once, and the edit is saved after a
+picture was drawn with it. A quality that the device cannot draw therefore never reaches
+the settings file. Another edit during the wait needs its own confirmation. The point
+light budget needs no new renderer and changes with the next frame.
 For a slider, send `confirm_display` when the player releases it, not for each step:
-each confirmation writes the settings file.
+each confirmation can write the settings file.
 
 Game requests can retain the confirmed manual scale and range while changing
 other fields. Only Video can submit a new scale or range above 100%.

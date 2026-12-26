@@ -92,7 +92,8 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 - When graphics memory runs out, drawing stops with a message that explains why, also if the game cannot start for it.
   Outside browsers this includes a driver that gives the device up, and memory for instance groups, morph poses and
   canvas quads, which used to panic. In browsers only the instance groups a game registered no longer panic. Browsers
-  with WebGPU also offer a reload. WebGL2 does not report it.
+  with WebGPU also offer a reload. They used to note it in the log and go on with parts of the picture missing. WebGL2
+  does not report it.
 - Changing the quality, vsync, the frame cap or another setting no longer moves, resizes or restores a window the player
   dragged or maximized. Only a new window mode, resolution or monitor does. After Escape leaves browser fullscreen, a
   changed setting no longer brings it back on the next click.
@@ -260,8 +261,9 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 - When two names play the same font file, `Ui::install_font_atlas` for the second one adds its glyphs. It dropped those
   of the first, which were then drawn during play.
 - Selecting presets in quick succession applies the quality of the last one, and the render scale stays as it is until
-  the new quality takes effect. Going back to the visible quality while a kept change waits asks for its own
-  confirmation, which can expire.
+  the new quality takes effect.
+- A quality that the player kept is saved once a picture was drawn with it. One that the device cannot draw stays out of
+  the settings file, so the next start uses the quality before it.
 - A field declared with `Ui::declare_item_field` wins in its list over a model slot of the same name, also in a list
   inside another list's rows. Every row showed the slot, also in the friends list of the online screens. A name with a
   dot still means the slot.
