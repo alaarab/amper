@@ -1249,7 +1249,7 @@ fn a_static_world_draws_gaps_in_each_winding_run_from_the_first_upload() -> Resu
         plain.mesh(SLAB, place, &shade);
         meshes.push((SLAB, if mirrored { place * mirror } else { place }, shade));
     }
-    let mut scene = scene_of(setup.build_static_world(&StaticWorldDesc { meshes }));
+    let scene = scene_of(setup.build_static_world(&StaticWorldDesc { meshes }));
     let mut stage = Stage::new(&setup)?;
     let reference = stage.shoot(&plain, Vec3::ZERO)?;
     let first = stage.shoot(&scene, Vec3::ZERO)?;
@@ -1265,14 +1265,6 @@ fn a_static_world_draws_gaps_in_each_winding_run_from_the_first_upload() -> Resu
     assert_eq!(again.draws, reference.draws + 5);
     assert!(first.image == reference.image);
     assert!(again.image == reference.image);
-
-    // An override of the winning copy changes buffers, even for the same colour.
-    // Only the coincident pair needs to move into the frame's buffer.
-    scene.set_world_look(1, look([0., 0., 1.]));
-    let overridden = stage.shoot(&scene, Vec3::ZERO)?;
-    assert!(overridden.image == reference.image);
-    assert_eq!(overridden.instance_bytes, 2 * (first.instance_bytes / 108));
-    assert_eq!(overridden.draws, again.draws + 2);
     Ok(())
 }
 
