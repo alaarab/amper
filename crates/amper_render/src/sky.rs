@@ -574,8 +574,8 @@ pub(crate) struct Pass {
     inv: Buffer,
     /// The view and parameters `inv` holds.
     sent: Option<[glam::Vec4; 10]>,
-    /// The last submitted gradient or physical sky, even between bakes.
-    previous: Option<Sky>,
+    /// The last submitted gradient or physical sky and its sun, even between bakes.
+    previous: Option<(Sky, Vec3)>,
     current: Option<Model>,
     pending: Option<Bake>,
     pub sh: [Vec3; 9],
@@ -734,7 +734,10 @@ impl Pass {
                 .write_buffer(&self.inv, 0, bytemuck::cast_slice(&view));
             self.sent = Some(view);
         }
-        self.previous = source.pixels.is_none().then_some(live.source.sky);
+        self.previous = source
+            .pixels
+            .is_none()
+            .then_some((live.source.sky, live.sun));
     }
     fn refresh(
         &mut self,
@@ -760,11 +763,10 @@ impl Pass {
         let baked = self.current.iter();
         let mut baked = baked.chain(self.pending.as_ref().map(|bake| &bake.model));
         let cut = source.pixels.is_none()
-            && (baked.any(|m| sun_cut(m.sun, sun) || sky_cut(&m.source.sky, &source.sky))
-                || self
-                    .previous
-                    .as_ref()
-                    .is_some_and(|sky| sky_cut(sky, &source.sky)));
+            && (baked.any(|m| sun_cut(m.sun, sun) || sky_cut(&m.source.sky, &source.sky, LAG))
+                || self.previous.as_ref().is_some_and(|(sky, before)| {
+                    sun_cut(*before, sun) || sky_cut(sky, &source.sky, JUMP)
+                }));
         if changed || cut {
             self.pending = None;
         }
@@ -839,14 +841,17 @@ fn sun_cut(baked: Vec3, sun: Vec3) -> bool {
     baked.dot(sun) < 0.9659
 }
 
-/// Whether a sky differs from a bake or the last frame by more than a fade does.
-///
-/// The lighting in use is up to twelve frames old, two bakes, in which a fade that lasts one
-/// second covers a fifth of its way at 60 frames per second. A quarter is a cut. It is a
-/// quarter of the brighter sky, or of 1 in a dark one, where a fade up from black would
-/// otherwise look like a cut in each frame.
-fn sky_cut(previous: &Sky, sky: &Sky) -> bool {
-    let far = |a: Vec3, b: Vec3, scale: f32| (a - b).abs().max_element() > 0.25 * scale.max(1.);
+/// How far a sky may move from one frame to the next before it counts as a cut.
+const JUMP: f32 = 0.25;
+/// How far it may move from the lighting in use, which is up to twelve frames old, two bakes.
+/// A fade that lasts one second covers over a third of its way in that time at 30 frames per
+/// second.
+const LAG: f32 = 0.5;
+
+/// Whether a sky differs from another by more than `limit`: this part of the brighter sky, or of
+/// 1 in a dark one, where a fade up from black would otherwise look like a cut in each frame.
+fn sky_cut(previous: &Sky, sky: &Sky, limit: f32) -> bool {
+    let far = |a: Vec3, b: Vec3, scale: f32| (a - b).abs().max_element() > limit * scale.max(1.);
     let number = |a: f32, b: f32| far(Vec3::splat(a), Vec3::splat(b), a.max(b));
     match (previous, sky) {
         (
@@ -915,18 +920,25 @@ mod tests {
             radius_degrees: 2.,
         };
         let air = |rayleigh| Sky::Physical { rayleigh, mie: 1. };
-        for end in [0.1, 1.] {
-            for frame in 0..=48 {
-                let at = |frame: i32| gray(end * frame as f32 / 60.);
-                assert!(!sky_cut(&at(frame), &at(frame + 12)), "{end} {frame}");
+        for (rate, end) in [(60, 0.1), (60, 1.), (30, 0.1), (30, 1.)] {
+            let at = |frame: i32| gray(end * frame as f32 / rate as f32);
+            for frame in 0..=rate - 12 {
+                assert!(
+                    !sky_cut(&at(frame), &at(frame + 1), JUMP),
+                    "{rate} {end} {frame}"
+                );
+                assert!(
+                    !sky_cut(&at(frame), &at(frame + 12), LAG),
+                    "{rate} {end} {frame}"
+                );
             }
         }
-        assert!(!sky_cut(&air(1.), &air(1.2)));
-        assert!(sky_cut(&gray(0.02), &gray(0.8)));
-        assert!(sky_cut(&gray(0.8), &gray(0.02)));
-        assert!(sky_cut(&gray(10.), &gray(20.)));
-        assert!(sky_cut(&air(1.), &air(4.)));
-        assert!(sky_cut(&air(1.), &gray(1.)));
+        assert!(!sky_cut(&air(1.), &air(1.2), JUMP));
+        assert!(sky_cut(&gray(0.02), &gray(0.8), JUMP));
+        assert!(sky_cut(&gray(0.8), &gray(0.02), JUMP));
+        assert!(sky_cut(&gray(10.), &gray(20.), JUMP));
+        assert!(sky_cut(&air(1.), &air(4.), JUMP));
+        assert!(sky_cut(&air(1.), &gray(1.), JUMP));
     }
     #[test]
     #[cfg(target_os = "linux")]
@@ -1068,6 +1080,11 @@ mod tests {
             let lit_for = if frame < 6 { 11.1 } else { 11.11 };
             update(11.1 + frame as f32 * 0.01, lit_for, "a moving sun");
         }
+        update(3., 3., "another hour");
+        update(3.33, 3., "a small step");
+        update(3.93, 3., "a small step while it is baked");
+        // 9 and 14 degrees from the two bakes, but 23 from the last frame.
+        update(2.4, 2.4, "a jump back close to both bakes");
         Ok(())
     }
     #[test]

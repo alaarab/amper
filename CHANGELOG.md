@@ -13,9 +13,8 @@ change a JSON key.
   behind the panels made the view too bright.
 - Render targets and the main view share the texture of the same sky panorama. Each converted and kept its own copy, up
   to 64 MiB on High.
-- As a gradient or physical sky fades, the background changes immediately while reflections, ambient light and the
-  sky’s contribution to fog colour update together every six frames.
-- A large colour jump between frames now updates sky lighting immediately even when a fade reverses.
+- A fading gradient or physical sky costs less per frame. The background still changes at once, but reflections, ambient
+  light and the sky's part of the fog colour follow together every six frames. Large jumps still show at once.
 
 ## [0.3.25] - 2026-12-26
 
