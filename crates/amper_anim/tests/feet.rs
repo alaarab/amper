@@ -77,6 +77,8 @@ fn legs() -> Model {
             still(7, Vec3::X * (-0.1 + x)),
         ]
     };
+    // One mark has a gap of a single frame at 60 Hz.
+    let gap = vec![[0.0, 1.02], [1.15, 2.0]];
     let mut sidecar = AnimSidecar {
         fps: 5,
         ..Default::default()
@@ -90,6 +92,19 @@ fn legs() -> Model {
             ..Default::default()
         },
     );
+    for (name, spans) in [("guard", vec![[0.0, 2.0]]), ("tap", gap)] {
+        sidecar.clips.insert(
+            name.into(),
+            ClipMarkers {
+                frames: 2,
+                looped: true,
+                contacts: ["foot_l", "foot_r"]
+                    .map(|foot| (foot.to_owned(), spans.clone()))
+                    .into(),
+                ..Default::default()
+            },
+        );
+    }
     Model {
         skin: Some(Skin {
             bones: vec![
@@ -121,6 +136,8 @@ fn legs() -> Model {
             clip("leap", vec![path(1, Vec3::Y, 0.3)]),
             clip("step", vec![path(3, Vec3::X * 0.1, 0.2)]),
             clip("marked", shifted(0.1)),
+            clip("guard", vec![]),
+            clip("tap", vec![]),
             clip(
                 "crouch",
                 vec![BoneTrack {
@@ -440,6 +457,77 @@ fn contact_marks_of_a_full_body_clip_choose_the_standing_foot() -> Result<(), Er
     let [left, right] = [0, 1].map(|side| after[side].x - before[side].x);
     assert!(left > 0.09, "the left foot goes along: {left}");
     assert!(right < 0.08, "the right foot stands: {right}");
+    Ok(())
+}
+
+#[test]
+fn marked_feet_let_go_when_the_body_moves_away() -> Result<(), Error> {
+    let mut stage = Stage::new(RUN)?;
+    let [still, pushed] = std::array::from_fn(|_| stage.add(RigConfig::default()));
+    for rig in [still, pushed] {
+        stage.play(rig, "guard");
+    }
+    stage.step(30);
+    let mut at = Vec3::ZERO;
+    for _ in 0..30 {
+        at.x += 1.0 / 30.0;
+        stage.place(pushed, at);
+        stage.step(1);
+    }
+    for (ball, home) in stage.balls(pushed).into_iter().zip(stage.balls(still)) {
+        assert!(
+            ball.distance(home + at) < 0.1,
+            "{ball} is left behind {home}"
+        );
+    }
+    stage.step(60);
+    stage.assert_stands_like(pushed, still, at);
+    Ok(())
+}
+
+#[test]
+fn a_mark_that_begins_again_at_once_does_not_pull_the_foot() -> Result<(), Error> {
+    let mut stage = Stage::new(RUN)?;
+    let [still, rig] = std::array::from_fn(|_| stage.add(RigConfig::default()));
+    stage.step(30);
+    stage.play_once(rig, "tap");
+    let mut at = Vec3::ZERO;
+    let mut last = 0.0;
+    let mut most = 0.0_f32;
+    // The clip lasts 24 frames. Its marks pause after 12.
+    for frame in 0..20 {
+        at.x += 1.5 * STEP;
+        stage.place(rig, at);
+        stage.step(1);
+        // How far the left foot stays behind the body.
+        let behind = (stage.balls(still)[0] + at - stage.balls(rig)[0]).x;
+        most = most.max(behind);
+        assert!(
+            last - behind < 0.15,
+            "frame {frame}: from {last} to {behind}"
+        );
+        last = behind;
+    }
+    assert!(most > 0.12, "the mark holds the foot: {most}");
+    Ok(())
+}
+
+#[test]
+fn a_marked_clip_that_replaces_a_leap_waits_for_the_ground() -> Result<(), Error> {
+    let mut stage = Stage::new(GRAPH)?;
+    let [still, rig] = std::array::from_fn(|_| stage.add(RigConfig::default()));
+    stage.step(30);
+    stage.play_once(rig, "leap");
+    stage.step(12);
+    assert!(stage.balls(rig)[0].y > 0.4, "both feet are in the air");
+    stage.play(rig, "guard");
+    stage.step(48);
+    for (ball, home) in stage.balls(rig).into_iter().zip(stage.balls(still)) {
+        assert!((ball.y - home.y).abs() < 0.02, "{ball} beside {home}");
+    }
+    stage.stop(rig);
+    stage.step(60);
+    stage.assert_stands_like(rig, still, Vec3::ZERO);
     Ok(())
 }
 

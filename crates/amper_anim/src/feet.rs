@@ -472,6 +472,8 @@ struct LegState {
     released: bool,
     /// It was planted where a clip on another layer had it.
     borrowed: bool,
+    /// The body moved too far away from it while a contact mark held it.
+    outrun: bool,
     ankle: Vec3,
     toe: Vec3,
     rotation: Quat,
@@ -747,11 +749,18 @@ impl FootLocks {
             let lifted = toe.y > step.clip_floor[side] + 0.08 * world_scale;
             let easing = state.lock.blend > 0.0;
             let away = easing && state.lock.anchor.distance(free) > 0.5 * reach;
+            let down = toe.y <= step.clip_floor[side] + 0.01 * world_scale;
+            // It stays free until the body stands or the mark ends. Planting it again at once
+            // would tug at the leg several times.
+            state.outrun = marked == Some(true) && (away || (state.outrun && moving));
             state.released = match marked {
-                Some(contact) => !contact,
+                // A mark may begin before the foot is down, when one clip replaces another, or
+                // while the foot is still on its way from the last place.
+                Some(contact) => {
+                    !contact || state.outrun || (!state.lock.planted && (easing || !down))
+                }
                 None if covered && (lifted || away) => true,
                 None if covered || moving => {
-                    let down = toe.y <= step.clip_floor[side] + 0.01 * world_scale;
                     was_released && (easing || (step.cover > 0.0 && !down))
                 }
                 None => (was_released || state.borrowed) && (easing || step.cover > 0.0),
