@@ -11,6 +11,7 @@ change a JSON key.
 
 - Rig hit-stop clocks now use binary search to avoid scanning every clock in a crowd.
 - When a model arrives after its rigs, asset sync now reports why binding failed once per model and graph.
+- After a model or graph reload, sockets now follow the rig's world position immediately, even out of sight.
 
 ## [0.3.25] - 2026-12-26
 

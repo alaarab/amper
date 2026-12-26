@@ -1486,6 +1486,34 @@ fn layer_view_requires_an_evaluated_frame() -> Result<(), Error> {
     Ok(())
 }
 
+#[test]
+fn unseen_socket_follows_the_world_root_immediately_after_model_reload() -> Result<(), Error> {
+    let mut anim = Anim::with_capacity(1);
+    let mut asset = model();
+    asset.skin.as_mut().unwrap().bones[2].rest.translation = Vec3::Y;
+    anim.register_model(MODEL, &asset)?;
+    let graph = anim.single_clip_graph("idle");
+    let rig = anim.add_rig(MODEL, graph, &RigConfig::default());
+    let hand = anim.socket_id("socket_hand").unwrap();
+    let root = Affine3A::from_translation(Vec3::X * 20.0);
+    let offset = Affine3A::from_translation(Vec3::Y);
+    anim.rig(rig).set_root(root);
+    let mut step = Stepper::one();
+    step.frame(&mut anim, 0.02, None);
+    assert_eq!(anim.socket(rig, hand), Some(root * offset));
+
+    anim.rig(rig).set_seen(false);
+    asset.sidecar.clips.get_mut("hit").unwrap().events[0].name = "strike".into();
+    anim.register_model(MODEL, &asset)?;
+    assert!(anim.marker("strike").is_some());
+    assert_eq!(anim.socket(rig, hand), Some(root * offset));
+    let moved = Affine3A::from_translation(Vec3::Z * 5.0);
+    anim.rig(rig).set_root(moved);
+    step.frame(&mut anim, 0.02, None);
+    assert_eq!(anim.socket(rig, hand), Some(moved * offset));
+    Ok(())
+}
+
 /// The renderer reloads a model to get back texture pixels it released. That reload carries
 /// the same skeleton and clips, so nothing that is playing may restart.
 #[test]
@@ -2031,6 +2059,8 @@ fn rejected_graph_edits_keep_the_rig_running_until_a_valid_save() -> Result<(), 
     let id = anim.load_graph(&DataPath::new(&path), &Default::default())?;
     let base = anim.layer(id, "base").unwrap();
     let rig = anim.add_rig(MODEL, id, &RigConfig::default());
+    let root = Affine3A::from_translation(Vec3::X * 20.0);
+    anim.rig(rig).set_root(root);
     let mut step = Stepper::one();
     step.frame(&mut anim, 0.01, None);
     for edit in [
@@ -2049,6 +2079,8 @@ fn rejected_graph_edits_keep_the_rig_running_until_a_valid_save() -> Result<(), 
     fs::write(&path, graph.replace("rest", "ready"))?;
     anim.reload_graphs(&path)?;
     fs::remove_file(path)?;
+    let hand = anim.socket_id("socket_hand").unwrap();
+    assert_eq!(anim.socket(rig, hand), Some(root));
     step.frame(&mut anim, 0.01, None);
     assert_eq!(
         anim.layer_view(rig, base).unwrap().state_name(),

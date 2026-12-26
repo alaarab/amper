@@ -307,6 +307,14 @@ struct Unit {
     rig: Option<Rig>,
 }
 
+impl Unit {
+    fn replace_rig(&mut self, rig: Rig) {
+        // A new rig's rest pose was computed under the identity root.
+        self.evaluated_root = Affine3A::IDENTITY;
+        self.rig = Some(rig);
+    }
+}
+
 /// What takes a pose evaluated at one root to where the root is now, when it has moved.
 fn carry(config: &RigConfig, root: Affine3A, evaluated: Affine3A) -> Option<Mat4> {
     (!config.model_space && root != evaluated).then(|| Mat4::from(root * evaluated.inverse()))
@@ -541,7 +549,7 @@ impl Anim {
                 entry.graphs.push((id, bound));
                 self.errors.shift_remove(&(model, id));
                 for (i, rig) in rigs {
-                    self.rigs[i].rig = Some(rig);
+                    self.rigs[i].replace_rig(rig);
                 }
             }
             for unit in self.rigs.iter_mut().filter(|u| u.graph == id) {
@@ -640,7 +648,7 @@ impl Anim {
             if !failures.contains_key(&graph) {
                 self.errors.shift_remove(&(id, graph));
             }
-            self.rigs[index].rig = Some(rig);
+            self.rigs[index].replace_rig(rig);
         }
         // Several rigs can share a graph, and only some configurations may fail.
         for (graph, error) in failures {

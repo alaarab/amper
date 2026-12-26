@@ -460,6 +460,9 @@ the instance only for a model-space rig, which is a `RigConfig::model_space` rig
 instances can share one pose. A world-space rig's palette is already in world space, so `skinned_at` ignores the
 root you pass and `RigMut::set_root` is what places it.
 
+When a model or graph reload rebuilds a world-space rig, its sockets follow the current root in the rest
+pose until the next evaluation. This also applies while the rig is out of sight.
+
 ## What to try
 
 Give the wave a second clip and a graph state that switches on a parameter, scale the rig root, or load a glTF
