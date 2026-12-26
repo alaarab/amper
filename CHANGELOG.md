@@ -108,9 +108,8 @@ change a JSON key.
 - Switching back to a fallback mode through direct saves no longer brings back an earlier fullscreen choice.
 - With hot reload, a screen saved while the time controls pause or slow the game appears at once. A cue file saved
   together with a new effect or impact preset that it names is loaded, and no longer refused until it is saved again.
-- Settings that a crash or power cut damaged are replaced by the save before them at the next start. A player who had
-  set a render scale by hand could not save anything after that. The damaged file stays next to it as
-  `settings.json.bad`.
+- A damaged settings file is kept as `settings.json.bad` when the previous save replaces it at startup.
+- A manual render scale recovered from a backup can be saved once storage is writable again.
 - The mouse wheel over a list with nothing to scroll moves the page around it. It did nothing there.
 - Each material of an effect mesh keeps only the textures it names. Every material held all textures of the model.
 - A field declared with `Ui::declare_item_field` wins in its list over a model slot of the same name. Every row showed

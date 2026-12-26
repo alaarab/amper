@@ -904,23 +904,9 @@ impl Settings {
         key: &str,
         migrate: impl FnOnce(&serde_json::Value, &mut Self),
     ) -> Result<Self, Error> {
-        let Some(data) = read(key)? else {
+        let Some(data) = read(key, true)? else {
             return Ok(Self::default());
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        if backup_suffix(&data) == "bad"
-            && let Ok(Some(backup)) = read_beside(key, "settings.json.bak")
-            && backup_suffix(&backup) == "bak"
-        {
-            // A power cut can leave the file empty or cut short. The save before it is whole.
-            log::warn!("settings are damaged, using the save before them");
-            // A later save looks for the Video page's mark in the file. This keeps the damaged one
-            // as `bad`.
-            if let Err(error) = write(key, &backup) {
-                log::warn!("could not replace the damaged settings: {error}");
-            }
-            return Self::parse_with(&backup, migrate);
-        }
         Self::parse_with(&data, migrate)
     }
 
@@ -1111,7 +1097,7 @@ impl Settings {
     ///
     /// Reports invalid settings, key, serialization or storage failures.
     pub fn save(&self, key: &str) -> Result<(), Error> {
-        let previous = read(key).ok().flatten();
+        let previous = read(key, false).ok().flatten();
         let marked = previous.as_deref().is_some_and(Self::video_marked);
         // An ordinary save can preserve an existing Video choice, but cannot
         // submit a different extended scale just because the key is marked.
@@ -1136,7 +1122,7 @@ impl Settings {
     // The shell already validated the confirmed scale, even if the file now differs.
     pub(crate) fn save_confirmed(&self, key: &str, video_kept: bool) -> Result<(), Error> {
         let marked = video_kept
-            || read(key)
+            || read(key, false)
                 .ok()
                 .flatten()
                 .as_deref()
@@ -1317,13 +1303,26 @@ pub fn data_local_dir() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read(key: &str) -> Result<Option<String>, Error> {
-    match std::fs::read(settings_path(key)?) {
-        // Damage can leave bytes that are no text. The caller sees then that it cannot parse them.
-        Ok(value) => Ok(Some(String::from_utf8_lossy(&value).into_owned())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+fn read(key: &str, repair: bool) -> Result<Option<String>, Error> {
+    let data = match std::fs::read(settings_path(key)?) {
+        Ok(value) => String::from_utf8_lossy(&value).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    // Save validation still needs the last valid Video profile if startup could not repair it.
+    if backup_suffix(&data) == "bad"
+        && let Ok(Some(backup)) = read_beside(key, "settings.json.bak")
+        && backup_suffix(&backup) == "bak"
+    {
+        if repair {
+            log::warn!("settings are damaged, using the save before them");
+            if let Err(error) = write(key, &backup) {
+                log::warn!("could not replace the damaged settings: {error}");
+            }
+        }
+        return Ok(Some(backup));
     }
+    Ok(Some(data))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1411,7 +1410,7 @@ fn storage() -> Result<web_sys::Storage, Error> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn read(key: &str) -> Result<Option<String>, Error> {
+fn read(key: &str, _repair: bool) -> Result<Option<String>, Error> {
     storage()?
         .get_item(valid_key(key)?)
         .map_err(|error| format!("reading localStorage: {error:?}").into())
@@ -1746,6 +1745,41 @@ mod tests {
         settings.audio.master = 0.25;
         settings.save_confirmed("game", false)?;
         assert_eq!(Settings::load("game")?, settings);
+        TEST_CONFIG.set(None);
+        fs::remove_dir_all(config)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_repair_still_allows_saving_the_recovered_scale() -> Result<(), Error> {
+        use std::fs;
+        let config = std::env::temp_dir().join(format!("settings-retry-{}", std::process::id()));
+        TEST_CONFIG.set(Some(config.clone()));
+        let mut settings = Settings::default();
+        settings.display.render_scale = Some(1.5);
+        settings.display.quality.scale_range = [0.5, 2.0];
+        for key in ["direct", "confirmed"] {
+            settings.save_confirmed(key, true)?;
+            let path = settings_path(key)?;
+            fs::copy(&path, path.with_extension("json.bak"))?;
+            fs::write(&path, "{")?;
+            let blocked = path.with_extension("json.bad");
+            fs::create_dir(&blocked)?;
+            let mut recovered = Settings::load(key)?;
+            assert_eq!(recovered, settings);
+            assert_eq!(fs::read_to_string(&path)?, "{");
+            fs::remove_dir(&blocked)?;
+            recovered.audio.master = 0.25;
+            if key == "direct" {
+                recovered.display.render_scale = Some(1.75);
+                assert!(recovered.save(key).is_err());
+                recovered.display.render_scale = Some(1.5);
+                recovered.save(key)?;
+            } else {
+                recovered.save_confirmed(key, false)?;
+            }
+            assert_eq!(Settings::load(key)?, recovered);
+        }
         TEST_CONFIG.set(None);
         fs::remove_dir_all(config)?;
         Ok(())
