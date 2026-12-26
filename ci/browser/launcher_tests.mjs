@@ -106,6 +106,23 @@ test("a game that loses its device later reloads on the same backend, once its t
   }
 });
 
+test("a restart leaves the rest of the address as it was", async () => {
+  const address = "http://localhost/game?sign=a%20b%2Fc+d&flag&empty=#a%20b";
+  const [before, hash] = address.split("#");
+  const page = await open(address);
+  page.draw();
+  page.lose();
+  assert.match(page.href, /&amper-resumed=\d+#a%20b$/);
+  assert.equal(page.href.replace(/&amper-resumed=\d+/, ""), address);
+
+  const again = await open(page.href);
+  assert.equal(again.href, address);
+  again.draw();
+  again.lose();
+  assert.equal(again.href.replace(/&amper-resumed=\d+/, ""), `${before}&amper-retry=device-lost#${hash}`);
+  assert.equal((await open(again.href)).href, address);
+});
+
 test("a page that reloaded and loses its device at once ends with a message", async () => {
   const first = await open("http://localhost/game?amper-resumed=1");
   assert.equal(first.href, "http://localhost/game", "a reload by hand starts afresh");

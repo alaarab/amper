@@ -46,7 +46,8 @@ change a JSON key.
   back. On WebGPU it stays there and no longer falls back to WebGL2 with fewer effects. On WebGL2 it stopped and blamed
   the hardware acceleration, and the page did not send `amper-restart`; now it does, with `detail.backend` naming the
   backend that comes next. If the graphics stop again within a minute while the player looks, or for the
-  fourth time in five minutes, WebGPU falls back and WebGL2 shows a message.
+  fourth time in five minutes, WebGPU falls back and WebGL2 shows a message. The rest of the page's address stays as it
+  was, also when a game falls back.
 - On iPhone and iPad, a game that stops on an error such as a lost graphics device now says so in an alert. Before, it
   tried again without end behind a frozen picture, used the whole processor and called `Game::shell_failed` each time.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.

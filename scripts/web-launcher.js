@@ -15,6 +15,14 @@ const waking = 5000;
 const failures = ["adapter-failed", "device-failed", "device-lost", "render-failed", "device-timeout"];
 let restarting = false;
 
+// Sets a value in the query of `address`, or removes it. `searchParams` would write the rest of the
+// query anew, with `+` for `%20`, and a store that signs its addresses could refuse the page.
+function mark(address, key, value) {
+    const query = address.search ? address.search.slice(1).split("&") : [];
+    const kept = query.filter(part => part.split("=")[0] !== key);
+    address.search = (value === undefined ? kept : [...kept, `${key}=${value}`]).join("&");
+}
+
 // Report capability limits, independent of which effects the scene requests.
 function report(backend, tier, reasons) {
     const disabled = {};
@@ -101,8 +109,8 @@ export default async function init() {
     const times = url.searchParams.get(resumedKey);
     const resumed = times !== null;
     const recent = () => (times ?? "").split(".").filter(time => Date.now() - time < within);
-    if (retried) url.searchParams.delete(retryKey);
-    if (resumed) url.searchParams.delete(resumedKey);
+    if (retried) mark(url, retryKey);
+    if (resumed) mark(url, resumedKey);
     // A reload by hand starts afresh.
     if (retried || resumed) history.replaceState(history.state, "", url);
     let reason = retry;
@@ -150,8 +158,8 @@ export default async function init() {
         announce(event, backend);
         whenVisible(() => {
             const next = new URL(location.href);
-            next.searchParams.set(resumedKey, [...recent(), Date.now()].join("."));
-            if (retried) next.searchParams.set(retryKey, retry);
+            mark(next, resumedKey, [...recent(), Date.now()].join("."));
+            if (retried) mark(next, retryKey, retry);
             history.replaceState(history.state, "", next);
             location.reload();
         });
@@ -181,8 +189,8 @@ export default async function init() {
             // A canvas cannot change context type. Tear down the old wasm event loop too.
             restarting = true;
             const next = new URL(location.href);
-            next.searchParams.set(retryKey, event);
-            if (resumed) next.searchParams.set(resumedKey, times);
+            mark(next, retryKey, event);
+            if (resumed) mark(next, resumedKey, times);
             announce(event, "webgl2");
             const leave = () => location.replace(next);
             if (event === "device-lost") whenVisible(leave);
