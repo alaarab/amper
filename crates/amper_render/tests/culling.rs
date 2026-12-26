@@ -464,6 +464,52 @@ fn the_presets_draw_distance_leaves_an_orthographic_camera_alone() -> Result<(),
 }
 
 #[test]
+fn a_secondary_room_alone_blocks_light_through_a_partition() -> Result<(), Error> {
+    use amper_render::gi::{DebugView, Solid, Volume};
+    let mut setup = setup();
+    let mut material = ground();
+    // Test a segment across the wall with the second grid's visibility data.
+    material.source = r"
+        @fragment fn lit(v: Fragment) -> @location(0) vec4f {
+            let p = vec3f(-0.5, 0., 0.);
+            let open = gi_visible(348u, p, vec3f(1., 0., 0.), vec3f(0., 1., 0.), 1u, p);
+            let blocked = frame.gi[3].y == 0. && frame.gi[423].y > 0. && !open;
+            return vec4f(vec3f(select(0., 1., blocked)), 1.);
+        }
+    "
+    .into();
+    setup.set_material_module(GROUND, material);
+    let mut stage = Stage::new(&setup)?;
+    let mut scene = Scene::default();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    scene.gi_volume = Some((
+        Volume {
+            spacing: 0.,
+            ..Default::default()
+        },
+        DebugView::Off,
+    ));
+    scene.gi_secondary = Some(Volume::default());
+    scene.gi_solids.push(Solid {
+        center: Vec3::ZERO,
+        half_extent: Vec3::new(0.01, 1., 1.),
+        albedo: Vec3::ONE,
+    });
+    let blocked = stage.shoot(&scene, Vec3::ZERO)?.brightness(0., 0.15);
+    assert!(
+        blocked > 240.,
+        "the partition blocks the segment: {blocked}"
+    );
+    scene.gi_solids[0].center.x = 2.;
+    let open = stage.shoot(&scene, Vec3::ZERO)?.brightness(0., 0.15);
+    assert!(
+        open < 16.,
+        "moving the partition clears the segment: {open}"
+    );
+    Ok(())
+}
+
+#[test]
 fn new_generated_geometry_shows_at_once_when_the_upload_budget_is_spent() -> Result<(), Error> {
     let mut assets = Assets::default();
     let [other, page] = [assets.reserve_terrain()?, assets.reserve_terrain()?];

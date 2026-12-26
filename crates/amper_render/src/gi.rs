@@ -264,14 +264,14 @@ impl Gi {
         e: &mut CommandEncoder,
         view: &View,
         lights: &[PointLight],
-        dst: &Buffer,
-        offset: u64,
-    ) {
+        (dst, offset): (&Buffer, u64),
+        primary_encoded: bool,
+    ) -> bool {
         let eye = view.eye;
         let v = self.volume;
         let count = 128;
         if v.budget_us == 0 || !eye.is_finite() {
-            return;
+            return false;
         }
         let timer = self.timer.as_ref().filter(|t| t.ready(&mut self.probe_us));
         let batch = (v.budget_us / self.probe_us).clamp(1, count);
@@ -348,13 +348,18 @@ impl Gi {
         if self.secondary {
             const HEADER: u64 = 4 * 16;
             const PROBES: u64 = HEADER + MAX_SOLIDS as u64 * 3 * 16;
-            e.copy_buffer_to_buffer(src, 0, dst, offset, HEADER);
-            e.copy_buffer_to_buffer(src, PROBES, dst, offset + HEADER, BYTES - PROBES);
+            if !primary_encoded && !self.solids.is_empty() {
+                e.copy_buffer_to_buffer(src, HEADER, dst, offset + HEADER, PROBES - HEADER);
+            }
+            let secondary = offset + BYTES;
+            e.copy_buffer_to_buffer(src, 0, dst, secondary, HEADER);
+            e.copy_buffer_to_buffer(src, PROBES, dst, secondary + HEADER, BYTES - PROBES);
         } else {
             e.copy_buffer_to_buffer(src, 0, dst, offset, BYTES);
         }
         self.side ^= 1;
         self.cursor = (self.cursor + batch) % count;
+        true
     }
 }
 fn valid(s: &Solid) -> bool {

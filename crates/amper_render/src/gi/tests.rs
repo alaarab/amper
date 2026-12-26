@@ -236,8 +236,8 @@ fn cornell() {
                     ..Default::default()
                 },
                 &[light],
-                &frame,
-                0,
+                (&frame, 0),
+                false,
             );
             q.submit([e.finish()]);
         }

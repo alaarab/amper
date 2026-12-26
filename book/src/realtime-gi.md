@@ -37,7 +37,8 @@
    volume. It controls debug display, sky and ray quality for both grids.
    Each volume has its own spacing, bounds, gain and budget.
    If a room volume is invalid, the previous room or automatic far pair
-   keeps its coverage and blends as before.
+   keeps its coverage and blends as before. Both volumes share the same
+   GI boxes, even when only the second volume runs.
 3. Profile a moving camera. The 32³ voxel grid has half a probe spacing
    per cell. Moving a rigid instance rebuilds its layer. Scrolling preserves overlapping cells and fills
    exposed strips. A changed terrain submission rebuilds its layer.

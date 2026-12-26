@@ -3721,14 +3721,11 @@ impl Renderer {
             instance_bytes: upload_instances(gpu, &mut self.instances, &self.instance_data),
         });
         let preset = self.preset();
+        let gi_offset = (self.uniforms.frame_offset(0) + std::mem::offset_of!(Uniforms, gi)) as u64;
         if (preset == Preset::Mobile || cfg!(all(target_arch = "wasm32", feature = "webgl2")))
             && let Some(bake) = &frame.scene.gi_bake
         {
-            bake.upload(
-                gpu.queue,
-                &self.uniforms.buffer,
-                (self.uniforms.frame_offset(0) + std::mem::offset_of!(Uniforms, gi)) as u64,
-            );
+            bake.upload(gpu.queue, &self.uniforms.buffer, gi_offset);
         }
         // Scene input the grids cannot use is left out. It must not end the frame.
         let grids = crate::gi::grids(frame.scene);
@@ -3741,6 +3738,7 @@ impl Renderer {
                 crate::gi::MAX_SOLIDS
             );
         }
+        let mut primary_encoded = false;
         for (slot, settings) in grids.into_iter().enumerate() {
             if let Some((wanted, debug)) = settings.filter(|(v, _)| v.budget_us > 0) {
                 let mut capture = frame.scene.gi_capture.as_ref().filter(|_| slot == 0);
@@ -3793,16 +3791,17 @@ impl Renderer {
                         *light = frame.scene.lights[self.local.selected[i]];
                         light.intensity *= self.local.strengths[i];
                     }
-                    gi.encode(
+                    let encoded = gi.encode(
                         gpu.queue,
                         encoder,
                         &gi_view,
                         &lights[..count],
-                        &self.uniforms.buffer,
-                        (self.uniforms.frame_offset(0)
-                            + std::mem::offset_of!(Uniforms, gi)
-                            + slot * crate::gi::WORDS * 16) as u64,
+                        (&self.uniforms.buffer, gi_offset),
+                        primary_encoded,
                     );
+                    if slot == 0 {
+                        primary_encoded = encoded;
+                    }
                     if let Some(request) = capture {
                         gi.capture(gpu.device, encoder, request.clone());
                     }
