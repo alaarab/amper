@@ -723,7 +723,7 @@ mod tests {
             Live::new(
                 &setup,
                 None,
-                Preset::High,
+                (Preset::High, wgpu::TextureFormat::Depth32Float),
                 device,
                 2,
                 Selection::default(),
@@ -822,7 +822,7 @@ mod tests {
             let live = Live::new(
                 &setup,
                 None,
-                Preset::High,
+                (Preset::High, wgpu::TextureFormat::Depth32Float),
                 &device,
                 1,
                 Selection::default(),
