@@ -15,7 +15,7 @@ use amper_render::{FrameGpu, GpuCx, PassContributor, PassId, TargetId, WorldUiDe
 use arrayvec::ArrayString;
 use glam::{Mat4, Vec2};
 use std::{fmt::Write, ops::Range, time::Duration};
-use taffy::prelude::*;
+use taffy::{MaybeResolve, prelude::*};
 use unicode_segmentation::UnicodeSegmentation;
 
 // The `dev` tools are children of this module, so they reach its private types, in files
@@ -1379,7 +1379,7 @@ impl Dom {
             let height_override = if stale || cx.resized {
                 let dimension = self.tree.style(node).unwrap().size.height;
                 if i == self.root && !spec.style.size.height.is_auto() {
-                    dimension.resolve_to_option(cx.viewport.y / cx.scale, |_, _| 0.0)
+                    dimension.maybe_resolve(Some(cx.viewport.y / cx.scale), |_, _| 0.0)
                 } else {
                     dimension.into_option()
                 }
