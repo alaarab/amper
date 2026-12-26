@@ -65,3 +65,7 @@ keyboard is open, Android offers Back to the keyboard first, which closes it.
 For an app that targets API 36, Android 16 no longer sends this key unless the
 manifest sets `android:enableOnBackInvokedCallback="false"` on the activity.
 The exporter and the starter script do. Add it to a manifest of your own.
+
+## Controllers
+
+There is no controller support on Android yet.
