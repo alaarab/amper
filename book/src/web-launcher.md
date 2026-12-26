@@ -45,7 +45,8 @@ window.addEventListener("amper-restart", ({detail}) => {
 });
 ```
 
-The page goes away when the listeners return, so finish the work there. `localStorage` and `sessionStorage` are safe.
+A visible page goes away when the listeners return, so finish the work there. A hidden one stays until the player
+comes back, and the event is not sent again. `localStorage` and `sessionStorage` are safe.
 A promise is not awaited. The game may be in the middle of a frame, so read data you already keep in JavaScript
 instead of calling into the wasm module.
 
