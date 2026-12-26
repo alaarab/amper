@@ -73,7 +73,10 @@ that order. Closing before the first scene leaves direct saves on disk.
    settings, so `resolution` still holds what the player chose, not what they dragged to.
    If a start has to use another monitor, a smaller window or borderless instead of exclusive,
    the page and `settings.display` show what is in use, and the file keeps the player's choice.
-   It is back when the monitor is.
+   The shell remembers the choice even if you replace `cx.settings` with a new value
+   containing the same display. A direct save from a callback using the same key
+   updates the choice for each window setting you change. A fresh `Settings::load`
+   reads the saved choice.
    Only a new window mode, resolution or monitor moves or resizes a window. Every other
    change leaves it as it is.
    A game does not have to save dragged sizes itself. On Wayland the window system controls placement and

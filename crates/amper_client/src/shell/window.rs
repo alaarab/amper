@@ -20,7 +20,7 @@ use crate::{
     clock::{Clock, Instant},
     input::CursorPresenter,
     platform::Platform,
-    settings::{DisplaySettings, Settings},
+    settings::{DisplaySettings, Settings, WindowSession},
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 #[cfg(target_arch = "wasm32")]
@@ -174,6 +174,7 @@ where
         #[cfg(target_arch = "wasm32")]
         present_proxy,
         settings: Some(settings),
+        window_session: None,
         saved_display,
         #[cfg(not(target_arch = "wasm32"))]
         opening_audio,
@@ -378,13 +379,10 @@ fn save_if_asked<G: Game>(runtime: &mut Runtime<G>, confirmed: &DisplaySettings,
 
 fn save_display<G: Game>(runtime: &mut Runtime<G>, key: &str, display: DisplaySettings) {
     runtime.video_save_failed = false;
-    let saved = display.clone();
     if let Err(error) = runtime.save_settings(key, display) {
         runtime.video_save_failed = true;
         warn(&format!("could not save settings: {error}"));
-        return;
     }
-    runtime.settings_mut().window_saved(&saved);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1028,7 +1026,9 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
             Some(applied),
         );
         let display = fitted.display.clone();
-        self.runtime.settings_mut().window_fitted(&asked, &display);
+        if let Some(window) = WindowSession::active() {
+            window.borrow_mut().confirmed.fitted(&asked, &display);
+        }
         // Asking for a size again would count the player's own as a refusal.
         #[cfg(not(target_arch = "wasm32"))]
         if change != display::WindowChange::Kept {
@@ -1322,6 +1322,7 @@ struct App<G, F> {
     #[cfg(target_arch = "wasm32")]
     present_proxy: EventLoopProxy<Wake>,
     settings: Option<Settings>,
+    window_session: Option<Rc<RefCell<WindowSession>>>,
     saved_display: bool,
     /// The audio device, opening since before the window. The game's runtime takes it.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2626,7 +2627,13 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             return;
         }
         let position = window.outer_position().ok().map(Into::into);
-        let chosen = live.runtime.settings_mut().chosen_display(display);
+        let chosen = self
+            .window_session
+            .as_ref()
+            .expect("open window")
+            .borrow()
+            .confirmed
+            .chosen_display(display);
         if placement.record(
             display,
             chosen.resolution.map(|mode| [mode.width, mode.height]),
@@ -2942,10 +2949,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         #[cfg(not(target_arch = "wasm32"))]
         let (fitted, placed) = fitted;
         let settings = self.settings.as_mut().expect("initial settings");
-        settings.window_opened(&requested, &fitted.display);
+        let session = WindowSession::open(self.config.settings_key, &requested, &fitted.display);
         settings.display = fitted.display.clone();
         // The file gets the name and index of the chosen output, but never a substitute for it.
-        let save_output = settings.chosen_display(&fitted.display) != requested;
+        let save_output = session.borrow().confirmed.chosen_display(&fitted.display) != requested;
+        self.window_session = Some(session);
         let settings = fitted.display.clone();
         #[cfg(not(target_arch = "wasm32"))]
         {

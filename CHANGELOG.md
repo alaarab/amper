@@ -99,10 +99,10 @@ change a JSON key.
 
 - A maximized window that moves to a monitor with another scale no longer replaces the resolution in `settings.display`
   or reports that its size was refused.
-- A start without the chosen monitor no longer changes the saved display settings. The same goes for a window that does
-  not fit the screen, a size the window system refuses and exclusive fullscreen where there is none. The choice is back
-  as soon as it is possible again. `settings.display` and the Video page show what is in use now, and a change the player
-  makes there is saved. A game that reads the settings anew with `Settings::load` gets the player's choice.
+- Starting with a missing monitor, a smaller window or unavailable fullscreen keeps the saved display choice.
+- Code that lists every field of `Settings` can still construct it.
+- Replacing `cx.settings` while keeping the live display now preserves the player's original choice.
+- Switching back to a fallback mode through direct saves no longer brings back an earlier fullscreen choice.
 - With hot reload, a screen saved while the time controls pause or slow the game appears at once. A cue file saved
   together with a new effect or impact preset that it names is loaded, and no longer refused until it is saved again.
 - Settings that a crash or power cut damaged are replaced by the save before them at the next start. A player who had

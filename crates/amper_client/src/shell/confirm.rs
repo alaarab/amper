@@ -237,7 +237,9 @@ impl DisplayConfirm {
         let save = given.is_some_and(|size| {
             let asked = self.applied.clone();
             let save = self.size_refused(runtime.requested_display(), size);
-            runtime.settings_mut().window_fitted(&asked, &self.applied);
+            if let Some(window) = crate::settings::WindowSession::active() {
+                window.borrow_mut().confirmed.fitted(&asked, &self.applied);
+            }
             save
         });
         #[cfg(target_arch = "wasm32")]
