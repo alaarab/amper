@@ -5907,6 +5907,7 @@ mod tests {
         impl Game for Empty {
             fn simulate(&mut self, _: &mut SimCx<'_>) {}
             fn present(&mut self, _: &mut PresentCx<'_>) {}
+            fn ui(&mut self, _: &mut UiCx<'_>) {}
         }
 
         let mut client = Headless::new(
