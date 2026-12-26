@@ -218,7 +218,6 @@ change a JSON key.
   backend that comes next. If the graphics stop again within a minute while the player looks, or for the
   fourth time in five minutes, WebGPU falls back and WebGL2 shows a message. The rest of the page's address stays as it
   was, also when a game falls back.
-- Loading a font file again, for example when the language changes, no longer keeps another copy of it in memory.
 
 ## [0.3.26] - 2026-12-26
 
