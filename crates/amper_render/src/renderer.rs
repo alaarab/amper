@@ -27,7 +27,7 @@ use crate::{
         AssetDefaults, AssetUploadBudget, AssetUploads, GeometryFormat, GpuModel, GpuPrimitive,
         Instance, InstanceFilter, Layouts, LazyPipeline, MaterialBuild, MaterialModule,
         MaterialPass, MaterialPhase, ModelStyle, Program, ProgramCache, SharedTextures,
-        TextureUpload, cull_slack, upload_view, view_entry,
+        TextureCaps, TextureUpload, cull_slack, upload_view, view_entry,
     },
     module_texture::{OwnedTexture, RetainedTexture, Step, TextureHold, upload_while},
     pipeline_stats::{FramePass, FrameStage, FrameStats, FrameUploads, PipelineCtx},
@@ -86,10 +86,20 @@ fn model_programs(
     }
 }
 
-/// Bytes a model uploads: everything it holds but its clips.
-fn upload_bytes(model: &amper_assets::Model) -> usize {
+/// Bytes a model uploads: everything it holds but its clips. Texture levels that are decoded on
+/// the CPU first count with their decoded size, except in browsers.
+fn upload_bytes(model: &amper_assets::Model, caps: TextureCaps) -> usize {
     let clips: usize = model.clips.iter().map(amper_assets::Clip::heap_bytes).sum();
-    model.heap_bytes() - clips
+    let mut bytes = model.heap_bytes() - clips;
+    if cfg!(not(target_arch = "wasm32")) {
+        for texture in &model.textures {
+            if let Some(decoded) = caps.decoded_bytes(texture) {
+                let packed: usize = texture.mips.iter().map(|mip| mip.bytes.capacity()).sum();
+                bytes = bytes - packed + decoded;
+            }
+        }
+    }
+    bytes
 }
 
 /// A posed bound: (model, LOD, palette base) and the sphere that holds every skinned vertex.
@@ -285,6 +295,7 @@ pub struct Renderer {
     /// materials sample. Before that the main view bakes into that cube itself.
     main_sky: Option<TextureView>,
     asset_upload_budget: AssetUploadBudget,
+    texture_caps: TextureCaps,
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     live_shaders: Vec<live::Shader>,
     programs: Vec<Program>,
@@ -1629,6 +1640,7 @@ impl Renderer {
             sky: None,
             main_sky: None,
             asset_upload_budget,
+            texture_caps: TextureCaps::new(device),
             stock_programs: default_modules.len(),
             staged_models: if staged {
                 setup.pack_pipelines.clone()
@@ -2293,6 +2305,10 @@ impl Renderer {
             return Ok(false);
         }
         if assets.pixels_released(id) {
+            // Its streamed data waits for a turn. A second download would only bring it again.
+            if self.stream_queued(id, revision) {
+                return Ok(false);
+            }
             // One request per released revision; a failure clears it so the model is retried.
             if self.requested_reloads.get(&id.0) == Some(&revision) {
                 return Ok(false);
@@ -2309,7 +2325,7 @@ impl Renderer {
             self.reload_requests.push(id);
             return Ok(false);
         }
-        let bytes = upload_bytes(model);
+        let bytes = upload_bytes(model, self.texture_caps);
         let started = Instant::now();
         let model = GpuModel::upload(
             &AssetUploads::new(gpu, &self.asset_upload_budget),
@@ -2391,7 +2407,7 @@ impl Renderer {
 
     fn over_upload_budget(&self, model: &amper_assets::Model, budget: usize) -> bool {
         let spent = self.model_upload_bytes;
-        spent > 0 && (spent >= budget || spent + upload_bytes(model) > budget)
+        spent > 0 && (spent >= budget || spent + upload_bytes(model, self.texture_caps) > budget)
     }
 
     /// Whether a draw of this model waits for a later frame to upload it.
@@ -2437,6 +2453,23 @@ impl Renderer {
         self.apply_asset_event(gpu, event)
     }
 
+    /// Whether the resident upload stays when the geometry of `revision` arrives.
+    fn keeps_upload(&self, id: ModelId, revision: u64) -> bool {
+        self.models
+            .get(&id.0)
+            .is_some_and(|(old, model)| *old >= revision || !model.is_streaming())
+    }
+
+    /// Whether an event that still waits in the queue begins the upload of this revision.
+    /// Every frame drains the queue, so the answer turns false even if that upload fails.
+    fn stream_queued(&self, id: ModelId, revision: u64) -> bool {
+        !self.keeps_upload(id, revision)
+            && self.stream_deferred.iter().any(|event| {
+                matches!(event, AssetEvent::GeometryReady { id: queued, revision: of, .. }
+                    if *queued == id && *of == revision)
+            })
+    }
+
     fn stream_budget_spent(&self) -> bool {
         self.stream_decoded >= self.stream_decode_budget
             || self.stream_uploaded >= STREAM_UPLOAD_BUDGET
@@ -2450,11 +2483,7 @@ impl Renderer {
                 revision,
                 model,
             } => {
-                if self
-                    .models
-                    .get(&id.0)
-                    .is_some_and(|(old, model)| *old >= revision || !model.is_streaming())
-                {
+                if self.keeps_upload(id, revision) {
                     return Ok(());
                 }
                 let model = GpuModel::begin_stream(

@@ -4438,31 +4438,78 @@ fn write_texture(
     })
 }
 
+/// What a device takes of a model's textures.
+#[derive(Clone, Copy)]
+pub(crate) struct TextureCaps {
+    features: Features,
+    max_edge: u32,
+}
+
+/// How a compressed texture is decoded on the CPU for a device that cannot take it.
+enum CpuDecode {
+    /// From its second level on, or its only level at half the size.
+    Half,
+    Full,
+}
+
+impl TextureCaps {
+    pub(crate) fn new(device: &Device) -> Self {
+        Self {
+            features: device.features(),
+            max_edge: crate::renderer::content_limit(device),
+        }
+    }
+
+    fn first_fitting(self, mips: &[amper_assets::Mip]) -> Option<usize> {
+        mips.iter()
+            .position(|mip| mip.width <= self.max_edge && mip.height <= self.max_edge)
+    }
+
+    fn decode(self, texture: &amper_assets::Texture) -> Option<CpuDecode> {
+        if !texture.format.is_block_compressed() {
+            return None;
+        }
+        let needed = gpu_texture_format(texture.format).required_features();
+        if !self.features.contains(needed) {
+            return Some(CpuDecode::Half);
+        }
+        // WebGPU requires the top-level dimensions of a compressed texture to be block-aligned.
+        let block = texture.format.block_edge();
+        let top = &texture.mips[self.first_fitting(&texture.mips)?];
+        (!top.width.is_multiple_of(block) || !top.height.is_multiple_of(block))
+            .then_some(CpuDecode::Full)
+    }
+
+    /// The RGBA8 bytes of the levels an upload decodes, or `None` for a texture that uploads as
+    /// it is.
+    pub fn decoded_bytes(self, texture: &amper_assets::Texture) -> Option<usize> {
+        let skipped = match self.decode(texture)? {
+            CpuDecode::Half => usize::from(texture.mips.len() > 1),
+            CpuDecode::Full => 0,
+        };
+        let levels = texture.mips.iter().skip(skipped);
+        Some(
+            levels
+                .map(|mip| mip.width as usize * mip.height as usize * 4)
+                .sum(),
+        )
+    }
+}
+
 /// The texture in a format `device` takes, with its first level that fits, once the whole chain
 /// below that level is valid.
 fn uploadable<'a>(
     device: &Device,
     mut source: Cow<'a, amper_assets::Texture>,
 ) -> Result<(Cow<'a, amper_assets::Texture>, usize), Error> {
-    let max = crate::renderer::content_limit(device);
-    let first_fitting = |mips: &[amper_assets::Mip]| {
-        mips.iter()
-            .position(|mip| mip.width <= max && mip.height <= max)
-    };
-    if source.format.is_block_compressed() {
-        let needed = gpu_texture_format(source.format).required_features();
-        let block = source.format.block_edge();
-        if !device.features().contains(needed) {
-            source = Cow::Owned(source.to_rgba8_half()?);
-        } else if first_fitting(&source.mips).is_some_and(|index| {
-            let mip = &source.mips[index];
-            !mip.width.is_multiple_of(block) || !mip.height.is_multiple_of(block)
-        }) {
-            // WebGPU requires the top-level dimensions of a compressed texture to be block-aligned.
-            source = Cow::Owned(source.to_rgba8_full()?);
-        }
+    let caps = TextureCaps::new(device);
+    match caps.decode(&source) {
+        Some(CpuDecode::Half) => source = Cow::Owned(source.to_rgba8_half()?),
+        Some(CpuDecode::Full) => source = Cow::Owned(source.to_rgba8_full()?),
+        None => {}
     }
-    let first = first_fitting(&source.mips)
+    let first = caps
+        .first_fitting(&source.mips)
         .ok_or_else(|| format!("{} has no mip that fits the adapter", source.name))?;
     let mips = &source.mips[first..];
     let base = &mips[0];
@@ -5599,6 +5646,49 @@ mod tests {
             .map(|(_, e)| e.is_some());
         assert_eq!(errors.collect::<Vec<_>>(), [false, true, false, false]);
         Ok(())
+    }
+
+    #[test]
+    fn decoded_levels_count_with_their_uncompressed_size() {
+        use amper_assets::TextureFormat::{Bc1, Rgba8};
+
+        let texture = |format, edges: &[u32]| amper_assets::Texture {
+            name: "map".into(),
+            usage: amper_assets::TextureUsage::Data,
+            format,
+            mips: edges
+                .iter()
+                .map(|&edge| amper_assets::Mip {
+                    width: edge,
+                    height: edge,
+                    bytes: Vec::new(),
+                })
+                .collect(),
+        };
+        let caps = |bc, max_edge| TextureCaps {
+            features: if bc {
+                Features::TEXTURE_COMPRESSION_BC
+            } else {
+                Features::empty()
+            },
+            max_edge,
+        };
+        let chain = texture(Bc1, &[16, 8, 4]);
+        assert_eq!(caps(true, 16).decoded_bytes(&chain), None);
+        assert_eq!(
+            caps(false, 16).decoded_bytes(&chain),
+            Some((64 + 16) * 4),
+            "the first level is left out"
+        );
+        assert_eq!(
+            caps(false, 16).decoded_bytes(&texture(Bc1, &[16])),
+            Some(256 * 4)
+        );
+        // Aligned at the top, but not at the first level that fits.
+        let odd = texture(Bc1, &[12, 6, 3]);
+        assert_eq!(caps(true, 16).decoded_bytes(&odd), None);
+        assert_eq!(caps(true, 8).decoded_bytes(&odd), Some((144 + 36 + 9) * 4));
+        assert_eq!(caps(false, 8).decoded_bytes(&texture(Rgba8, &[8])), None);
     }
 
     #[cfg(all(debug_assertions, feature = "dev"))]
