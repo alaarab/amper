@@ -765,6 +765,7 @@ impl crate::RenderSetup {
 impl StaticModel {
     /// Packages a model and shader module under an existing model ID. The module's own textures
     /// bind first, then the shared ones.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
     pub fn new(
         id: ModelId,
         model: amper_assets::Model,
@@ -7551,6 +7552,7 @@ struct FrameUniforms {
     uploaded: usize,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
 impl FrameUniforms {
     const FRAME_RANGES: usize = 5 + 12;
 
