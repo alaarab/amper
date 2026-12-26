@@ -41,6 +41,7 @@ change a JSON key.
 
 ### Fixed
 
+- Drawing a smaller world immediately after dropping a large one now frees the large world's buffers.
 - Scrollbars no longer show through a panel that covers their list.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
 - Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer

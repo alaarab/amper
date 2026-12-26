@@ -870,6 +870,17 @@ fn a_dropped_world_gives_its_memory_back_and_another_one_still_draws() -> Result
     let again = stage.shoot(&scene_of(second), Vec3::ZERO)?;
     assert_eq!(again.static_resolved, SLABS + 1);
     assert!(again.image == drawn.image);
+
+    // This time a smaller world takes its place without an empty frame in between.
+    assert!(worlds.drop(second));
+    let small = worlds.build(&world(far_slabs(9)));
+    stage.renderer.apply_worlds(&mut worlds);
+    let before = stage.renderer.presentation_copy_bytes();
+    let replacement = stage.shoot(&scene_of(small), Vec3::ZERO)?;
+    assert_eq!(replacement.static_resolved, 10);
+    assert!(replacement.image == drawn.image);
+    let freed = before.saturating_sub(stage.renderer.presentation_copy_bytes());
+    assert!(freed > SLABS * 100, "{freed} bytes");
     Ok(())
 }
 

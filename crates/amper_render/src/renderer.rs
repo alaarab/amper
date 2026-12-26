@@ -5163,9 +5163,8 @@ impl Renderer {
             }
             None => None,
         };
-        // The world this view drew was dropped and no other took its place.
-        if world.is_none()
-            && let Some(last) = self.world_jobs.world
+        // Release this view's buffers before a smaller world can inherit them.
+        if let Some(last) = self.world_jobs.world
             && self.worlds.get(last).is_none_or(Option::is_none)
         {
             self.world_jobs = WorldJobs::default();
