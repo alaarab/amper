@@ -11,6 +11,10 @@ Actions also runs the `amper_core` tests as a release `wasm32-wasip1` module in 
 instruction set of the WebGPU browser build. `crates/amper_core/tests/simd_parity.rs` pins loops the compiler
 vectorises to the bits of the native build. The WebGL2 browser build has no SIMD, so browsers without it can still play.
 
+Steps of their own lint what the workspace lint leaves out: the browser code of `amper_client` for WebGPU and for
+WebGL2, `capture` and `agent` of `amper_client`, and `golden` of `amper_tools`. They only compile. The golden tests
+themselves run in the heavy pipeline.
+
 ## Phones
 
 The Linux jobs never compile the code behind `target_os = "android"` or `"ios"`. Two GitHub Actions jobs run Clippy on
