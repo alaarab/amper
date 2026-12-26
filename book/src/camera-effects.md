@@ -48,6 +48,8 @@
 6. Read `renderer.camera_texture_bytes()` after a frame to check the extra
    texture budget. WebGL2 caps focus blur at six samples, skips motion blur
    and uses FXAA without jitter when you request TAA.
+   When more animated characters need a larger pose texture, the browser shell
+   frees the old texture after submitting the frame.
 
 ## Tune a shot
 
