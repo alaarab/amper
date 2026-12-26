@@ -490,7 +490,8 @@ impl Speaker {
             || self.shared.interrupted.load(Ordering::SeqCst)
             || self.shared.resuming.load(Ordering::SeqCst)
             || self.shared.starting.load(Ordering::SeqCst) != 0
-            || (seen != 0 && seen != live)
+            // A restart between observations can revoke the acknowledgement on the same line.
+            || (seen != 0 && (seen != live || self.shared.known.load(Ordering::SeqCst) != seen))
         {
             self.seen.store(0, Ordering::Relaxed);
             return false;
@@ -1287,6 +1288,16 @@ mod tests {
         assert_eq!(fake.hear().unwrap(), [0.0; 256]);
         same(&fake.loud().unwrap(), &alone);
         assert!(fake.loud().unwrap()[255] > 0.1);
+
+        // Both notices can reach audio before the next frame.
+        audio.set_interrupted(true);
+        audio.set_interrupted(false);
+        assert_eq!(fake.hear().unwrap(), [0.0; 256]);
+        frame(&mut audio, 101.0);
+        assert!(!audio.has_output());
+        frame(&mut audio, 101.1);
+        assert!(audio.has_output());
+        same(&fake.loud().unwrap(), &alone);
     }
 
     #[test]
