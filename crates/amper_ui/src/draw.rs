@@ -562,9 +562,8 @@ impl Shelf {
         [self.right, self.y + self.height]
     }
 
-    pub(crate) fn place(&mut self, width: u32, height: u32, side: u32) -> Option<[u32; 2]> {
-        let width = width.checked_add(2)?;
-        let height = height.checked_add(2)?;
+    /// The corner a padded area would get, and the height of the row it joins.
+    fn spot(&self, width: u32, height: u32, side: u32) -> Option<(u32, u32, u32)> {
         if width > side || height > side {
             return None;
         }
@@ -573,9 +572,17 @@ impl Shelf {
         } else {
             (self.x, self.y, self.height)
         };
-        if y + height > side {
-            return None;
-        }
+        (y + height <= side).then_some((x, y, previous_height))
+    }
+
+    pub(crate) fn fits(&self, width: u32, height: u32, side: u32) -> bool {
+        self.spot(width + 2, height + 2, side).is_some()
+    }
+
+    pub(crate) fn place(&mut self, width: u32, height: u32, side: u32) -> Option<[u32; 2]> {
+        let width = width.checked_add(2)?;
+        let height = height.checked_add(2)?;
+        let (x, y, previous_height) = self.spot(width, height, side)?;
         self.x = x + width;
         self.right = self.right.max(self.x);
         self.y = y;

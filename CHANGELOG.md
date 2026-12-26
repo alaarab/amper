@@ -126,6 +126,8 @@ change a JSON key.
 - Text with `overflow` no longer blinks or gains a `…` for single frames while its screen or widget changes size.
 - Damage numbers in a theme's `number_style` keep their digits while they pop and from frame to frame. Each size of the
   pop drew the whole alphabet, and numbers with `features` were shaped again in every frame.
+- New text no longer stays without letters while older text on screen keeps every letter page in use. It was most likely
+  with Chinese, Japanese or Korean names, several sizes, and in browsers, where the pages are smaller.
 - When the pages for letters are full, they are emptied in turn. It was always the first one, which holds the letters of
   the interface, while letters nobody shows stayed on the others. Letters prepared for a new size no longer push out
   letters on the screen.
