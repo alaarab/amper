@@ -978,9 +978,10 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
                 .prewarm_renderer_models(&self.surface.gpu, &mut renderer)
             {
                 self.renderer.take_models(&self.surface.gpu, &mut renderer);
+                renderer.retire(&self.surface.gpu);
                 return Err(error);
             }
-            *self.renderer = renderer;
+            std::mem::replace(self.renderer, renderer).retire(&self.surface.gpu);
             #[cfg(not(target_arch = "wasm32"))]
             self.runtime.report_materials(self.renderer);
         }

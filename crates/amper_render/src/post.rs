@@ -1018,6 +1018,10 @@ pub(crate) struct DiffusionPipelines {
 }
 
 impl Diffusion {
+    pub(crate) fn views(&self) -> [&TextureView; 2] {
+        [&self.temp, &self.view]
+    }
+
     /// Creates the High-tier diffuse lighting targets for a view of this size.
     pub fn new(device: &Device, size: [u32; 2], pipelines: &DiffusionPipelines) -> Self {
         let preset = Preset::High;

@@ -263,6 +263,9 @@ const STREAM_UPLOAD_BUDGET: usize = 4 << 20;
 /// Fixed-pass scene renderer. Browsers create material pipelines as the scene uses them.
 pub struct Renderer {
     manual_scale: Option<f32>,
+    /// Textures the renderer no longer uses, for [`destroy_replaced`](Self::destroy_replaced).
+    /// `None` leaves them to the last handle, as a native device frees them.
+    replaced: Option<Vec<Texture>>,
     gi: [Option<crate::gi::Gi>; 2],
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     live_textures: Vec<(std::path::PathBuf, crate::TextureSource, TextureView)>,
@@ -1006,6 +1009,73 @@ struct PendingWarmup {
 }
 
 impl Renderer {
+    /// Collects the view textures that a new size, quality or effect replaces, for a host that
+    /// calls [`destroy_replaced`](Self::destroy_replaced) after every submission.
+    ///
+    /// A browser needs this. Dropping a texture there frees nothing until the page's garbage is
+    /// collected, and its collector does not see how much graphics memory waits for it.
+    pub fn collect_replaced(&mut self) {
+        self.replaced.get_or_insert_default();
+    }
+
+    /// Frees the collected textures now. Call it with nothing recorded but not yet submitted:
+    /// submitted work still finishes with them, and no later one may use them.
+    pub fn destroy_replaced(&mut self) {
+        for texture in self
+            .replaced
+            .iter_mut()
+            .flat_map(|replaced| replaced.drain(..))
+        {
+            texture.destroy();
+        }
+    }
+
+    /// Frees the view textures and shadow atlases of a renderer that another one replaces.
+    /// The rules are those of [`destroy_replaced`](Self::destroy_replaced). Models and their
+    /// textures, which the other may have taken over, and the pictures of render targets stay.
+    pub fn retire(mut self, device: &Device) {
+        self.release_view_memory(device);
+        let shadow = self.shadow.texture().clone();
+        self.replace(|| vec![shadow]);
+        self.destroy_replaced();
+    }
+
+    /// [`RenderTarget::rest`], with the freed buffers among the
+    /// [collected](Self::collect_replaced) ones.
+    pub fn rest_target(&mut self, target: &mut RenderTarget) {
+        if let Some(work) = target.attachments.work.take() {
+            self.replace(|| work.textures());
+        }
+    }
+
+    fn replace(&mut self, textures: impl FnOnce() -> Vec<Texture>) {
+        if let Some(replaced) = &mut self.replaced {
+            replaced.extend(textures());
+        }
+    }
+
+    /// The main view's textures, if the host collects them.
+    fn view_textures(&self) -> Vec<Texture> {
+        self.replaced
+            .as_ref()
+            .and(self.targets.as_ref())
+            .map_or_else(Vec::new, Targets::textures)
+    }
+
+    /// Collects those of `before` that the main view no longer has.
+    fn replace_view(&mut self, before: Vec<Texture>) {
+        if before.is_empty() {
+            return;
+        }
+        let now = self.view_textures();
+        self.replace(|| {
+            before
+                .into_iter()
+                .filter(|texture| !now.contains(texture))
+                .collect()
+        });
+    }
+
     /// GPU texture bytes reserved for screen-space reflections, excluding shared
     /// color, depth, probe cubemaps and driver padding.
     pub fn ssr_texture_bytes(&self) -> u64 {
@@ -1592,6 +1662,7 @@ impl Renderer {
             }),
         };
         let mut renderer = Self {
+            replaced: None,
             environment: crate::environment::Live::new(
                 setup,
                 quality,
@@ -2811,9 +2882,13 @@ impl Renderer {
     /// makes the buffers again, and only effects that build up over frames, such as temporal
     /// anti-aliasing, start over. Records and submits nothing. Call it between frames.
     pub fn release_view_memory(&mut self, device: &Device) {
+        let before = self.view_textures();
         self.targets = None;
+        self.replace_view(before);
         if self.local_depth.texture().width() > 1 {
-            self.local_depth = local_shadow_atlas(device, [1; 2], self.format.shadow);
+            let empty = local_shadow_atlas(device, [1; 2], self.format.shadow);
+            let atlas = std::mem::replace(&mut self.local_depth, empty);
+            self.replace(|| vec![atlas.texture().clone()]);
         }
     }
 
@@ -3017,6 +3092,7 @@ impl Renderer {
         self.target_pass(target)?;
         validate_target_size(gpu.device, size)?;
         if target.size() != size {
+            self.rest_target(target);
             target.attachments = PreviewAttachments::new(gpu.device, self, size);
         }
         Ok(())
@@ -3451,6 +3527,7 @@ impl Renderer {
         if next == old {
             return;
         }
+        let before = self.view_textures();
         self.environment.active = next;
         if next.ao != old.ao || next.grid != old.grid {
             self.reset_camera_history();
@@ -3552,6 +3629,7 @@ impl Renderer {
             timings.active[9] = next.ao.is_some();
             timings.active[10] = next.ao.is_some();
         }
+        self.replace_view(before);
     }
 
     fn encode_main(
@@ -3601,7 +3679,9 @@ impl Renderer {
             if let Some(fog) = &mut self.fog {
                 fog.reset();
             }
+            let before = self.view_textures();
             self.targets = Some(Targets::new(gpu.device, self, size));
+            self.replace_view(before);
             self.ao_previous.2 = 0;
         }
 
@@ -3968,7 +4048,11 @@ impl Renderer {
             });
             targets.diffusion = Some(crate::post::Diffusion::new(ctx.device, size, pipelines));
         }
-        targets.diffusion.take_if(|sss| !sss.in_use(diffuse));
+        if let Some(idle) = targets.diffusion.take_if(|sss| !sss.in_use(diffuse))
+            && let Some(replaced) = &mut self.replaced
+        {
+            replaced.extend(idle.views().map(|view| view.texture().clone()));
+        }
         if diffuse
             && let Some(sss) = &mut targets.diffusion
             && sss.inputs.is_none()
@@ -4339,7 +4423,10 @@ impl Renderer {
         let mut lens = targets.lens.lock().unwrap();
         let camera_post = if active {
             if lens.as_ref().is_none_or(|l| l.output != frame.size) {
-                *lens = Some(velocity::Lens::new(self, gpu, targets, frame.size, effects));
+                let next = velocity::Lens::new(self, gpu, targets, frame.size, effects);
+                if let (Some(old), Some(replaced)) = (lens.replace(next), &mut self.replaced) {
+                    replaced.extend(old.textures());
+                }
             }
             let (group, draws) = lens
                 .as_mut()
@@ -7946,6 +8033,14 @@ impl PreviewAttachments {
 }
 
 impl PreviewWork {
+    fn textures(&self) -> Vec<Texture> {
+        [&self.scene_color, &self.depth]
+            .into_iter()
+            .chain(&self.msaa)
+            .map(|view| view.texture().clone())
+            .collect()
+    }
+
     fn new(device: &Device, renderer: &Renderer, size: [u32; 2]) -> Self {
         let preset = renderer.format.preset;
         let scene_color = target(
@@ -8162,6 +8257,25 @@ fn sample_groups(
 }
 
 impl Targets {
+    /// Every texture of the main view. Some may be in the list twice.
+    fn textures(&self) -> Vec<Texture> {
+        let lens = self.lens.lock().unwrap();
+        let mask = self.mask.iter().flat_map(|mask| [&mask.view, &mask.depth]);
+        [&self.color, &self.depth, &self.scene_depth]
+            .into_iter()
+            .chain(&self.msaa)
+            .chain(self.diffusion.iter().flat_map(|sss| sss.views()))
+            .chain(self.reflections.iter().flat_map(|inputs| inputs.views()))
+            .chain(self.fog.iter().flat_map(|inputs| inputs.views()))
+            .chain(self.bloom.iter().flat_map(|bloom| bloom.views()))
+            .chain(self.meter.iter().flat_map(|meter| meter.views()))
+            .chain(self.ssao.iter().flat_map(|ssao| ssao.views()))
+            .chain(mask)
+            .map(|view| view.texture().clone())
+            .chain(lens.iter().flat_map(|lens| lens.textures()))
+            .collect()
+    }
+
     fn new(device: &Device, renderer: &Renderer, size: [u32; 2]) -> Self {
         let preset = renderer.format.preset;
         let samples = preset.samples();
@@ -8585,11 +8699,20 @@ pub(crate) mod shared_texture_tests {
         renderer: &mut Renderer,
         scene: &crate::Scene,
     ) -> Result<(), Error> {
+        draw_sized_view(gpu, renderer, scene, [64; 2])
+    }
+
+    fn draw_sized_view(
+        gpu: &GpuCx<'_>,
+        renderer: &mut Renderer,
+        scene: &crate::Scene,
+        size: [u32; 2],
+    ) -> Result<(), Error> {
         use glam::camera::rh;
         let output = target(
             gpu.device,
             "test view",
-            [64; 2],
+            size,
             TextureFormat::Rgba8Unorm,
             1,
             TextureUsages::empty(),
@@ -8604,7 +8727,7 @@ pub(crate) mod shared_texture_tests {
             &output,
             &FrameGpu {
                 time: FrameTime::default(),
-                size: [64; 2],
+                size,
                 scene,
                 palettes: &PaletteArena::new(0, 0),
                 view_projection: projection * view,
@@ -8616,6 +8739,90 @@ pub(crate) mod shared_texture_tests {
             Default::default(),
         )?;
         gpu.queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// The bytes of all buffers and textures, once the device has finished its work.
+    fn allocated(device: &wgpu::Device) -> Result<u64, Error> {
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        Ok(device
+            .generate_allocator_report()
+            .expect("Vulkan reports its memory")
+            .total_allocated_bytes)
+    }
+
+    /// Small buffers come and go. One main view of these tests takes several times this.
+    const SLACK: u64 = 64 << 10;
+
+    fn blurred() -> crate::CameraEffects {
+        crate::CameraEffects {
+            shutter_angle: 180.,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn quality_changes_back_and_forth_keep_no_view_memory() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let (setup, scene) = (RenderSetup::default(), crate::Scene::default());
+        let build = |preset| -> Result<Renderer, Error> {
+            let mut renderer = Renderer::new(&gpu, TextureFormat::Rgba8Unorm, preset, &setup)?;
+            renderer.collect_replaced();
+            renderer.set_camera_effects(blurred());
+            Ok(renderer)
+        };
+        // A browser holds on to dropped handles until it collects garbage, as this does.
+        let mut held = Vec::new();
+        let mut used = Vec::new();
+        let mut renderer = build(Preset::High)?;
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        for _ in 0..4 {
+            for preset in [Preset::Medium, Preset::High] {
+                held.extend(renderer.view_textures());
+                held.push(renderer.shadow.texture().clone());
+                let old = std::mem::replace(&mut renderer, build(preset)?);
+                old.retire(&device);
+                draw_test_view(&gpu, &mut renderer, &scene)?;
+            }
+            used.push(allocated(&device)?);
+        }
+        assert!(used[3] < used[0] + SLACK, "{used:?}");
+        assert!(held.len() > 8 * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn new_sizes_and_effects_keep_no_view_memory() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let scene = crate::Scene::default();
+        let format = TextureFormat::Rgba8Unorm;
+        let mut renderer = Renderer::new(&gpu, format, Preset::High, &RenderSetup::default())?;
+        renderer.collect_replaced();
+        let mut target = renderer.create_target(&gpu, [64; 2])?;
+        let mut held = Vec::new();
+        let mut used = Vec::new();
+        for _ in 0..4 {
+            for (size, effects) in [
+                ([64, 64], blurred()),
+                ([64, 64], Default::default()),
+                ([96, 48], blurred()),
+            ] {
+                held.extend(renderer.view_textures());
+                if let Some(work) = &target.attachments.work {
+                    held.extend(work.textures());
+                }
+                renderer.set_camera_effects(effects);
+                renderer.resize_target(&gpu, &mut target, size)?;
+                draw_sized_view(&gpu, &mut renderer, &scene, size)?;
+                renderer.destroy_replaced();
+                // Nothing the next frame draws with was destroyed.
+                draw_sized_view(&gpu, &mut renderer, &scene, size)?;
+            }
+            used.push(allocated(&device)?);
+        }
+        assert!(used[3] < used[0] + SLACK, "{used:?}");
         Ok(())
     }
 

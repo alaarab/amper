@@ -198,6 +198,18 @@ pub(crate) struct SsaoTargets {
     composite: BindGroup,
 }
 
+impl SsaoTargets {
+    /// Without the scene depth, which the history only borrows.
+    pub(crate) fn views(&self) -> impl Iterator<Item = &TextureView> {
+        let prepass = self.prepass.iter().flat_map(|p| [&p.normals, &p.depth]);
+        let history = self
+            .history
+            .iter()
+            .flat_map(|h| [&h.previous, &h.depth].into_iter().chain(&h.opaque));
+        prepass.chain([&self.ao]).chain(history)
+    }
+}
+
 pub(crate) struct NormalsTargets {
     pub normals: TextureView,
     pub depth: TextureView,

@@ -67,6 +67,12 @@ pub(crate) struct MeterInputs {
     mip: Option<(TextureView, BindGroup)>,
 }
 
+impl MeterInputs {
+    pub(crate) fn views(&self) -> impl Iterator<Item = &TextureView> {
+        self.mip.iter().map(|(view, _)| view)
+    }
+}
+
 impl Exposure {
     /// Creates the exposure meter and its history textures.
     /// # Errors

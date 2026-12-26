@@ -17,6 +17,8 @@ change a JSON key.
 - Packs with ASTC textures need this version or a later one to load. All other packs stay as they are.
 - Recipe files with an unknown telegraph shape no longer load, and the error names the shape. Check the recipes of your
   effects.
+- In a browser, a view texture is destroyed as soon as another replaces it. A `PassContributor` must use
+  `SceneGpu::scene_depth` only in the frame that hands it over, and compare it before it reuses a bind group.
 
 ### Added
 
@@ -29,6 +31,8 @@ change a JSON key.
   same names.
 - `TextureFormat::is_astc` and `TextureFormat::block_edge`.
 - `PresentCx::render_target_waits` tells whether a render target's last submission is still to be drawn.
+- `Renderer::collect_replaced`, `destroy_replaced`, `rest_target` and `retire` let a host free replaced view textures at
+  once. The client shell does so in browsers.
 
 ### Changed
 
@@ -43,6 +47,8 @@ change a JSON key.
 
 - Changing the quality, vsync, the frame cap or another setting no longer moves, resizes or restores a window the player
   dragged or maximized. Only a new window mode, resolution or monitor does.
+- In a browser, a new quality, window size or effect frees the buffers it replaces at once. They stayed until the page
+  collected its garbage, so changing the quality a few times could use up a phone's memory.
 - Scrollbars no longer show through a panel that covers their list.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
 - Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer
