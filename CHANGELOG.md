@@ -41,6 +41,7 @@ change a JSON key.
 
 ### Fixed
 
+- Floating numbers stay visible when rounding a very large scale up to the next font size would overflow.
 - New letters get another chance to appear within a few frames when the text on a crowded screen changes.
 - Scrolling through more letters than fit on screen no longer keeps a growing list of missing letters in memory.
 - Drawing a smaller world immediately after dropping a large one now frees the large world's buffers.

@@ -208,7 +208,8 @@ const NUMBER_STEP: f32 = 1.25;
 fn number_step(scale: f32) -> f32 {
     let steps = scale.ln() / NUMBER_STEP.ln();
     // A step itself stays on its step in spite of rounding.
-    NUMBER_STEP.powi((steps - 0.001).ceil() as i32)
+    let step = NUMBER_STEP.powi((steps - 0.001).ceil() as i32);
+    if step.is_finite() { step } else { scale }
 }
 
 /// The runs of the themed numbers on screen, so that a number is laid out once and not in every
@@ -1198,6 +1199,20 @@ mod tests {
         // Five sizes with a face and a field for each of the two digits.
         let tiles = text.cached_tiles();
         assert!(tiles <= 20, "{tiles} tiles");
+    }
+
+    #[test]
+    fn the_largest_finite_number_scale_still_draws_at_the_font_limit() {
+        assert_eq!(number_step(f32::MAX), f32::MAX);
+        let (mut world, mut text) = themed(serde_json::json!({}));
+        world.theme_number.as_mut().unwrap().0.effects = LabelEffects::default();
+        let number = [(8, 0.5, None)];
+        let clamped = scaled_quads(&mut world, &mut text, &number, 16.);
+        assert_eq!(clamped.len(), 1);
+        assert_eq!(
+            scaled_quads(&mut world, &mut text, &number, f32::MAX),
+            clamped
+        );
     }
 
     #[test]
