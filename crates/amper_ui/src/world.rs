@@ -199,6 +199,18 @@ struct LabelText {
     run: Run,
 }
 
+/// Font sizes of themed numbers grow by this factor.
+const NUMBER_STEP: f32 = 1.25;
+
+/// The scale a themed number is laid out at: its own, or the next larger of a few steps, so that
+/// a game that scales numbers freely does not fill the atlas with a set of digits for each pixel
+/// size. The quads shrink by the rest, to four fifths at most.
+fn number_step(scale: f32) -> f32 {
+    let steps = scale.ln() / NUMBER_STEP.ln();
+    // A step itself stays on its step in spite of rounding.
+    NUMBER_STEP.powi((steps - 0.001).ceil() as i32)
+}
+
 /// The runs of the themed numbers on screen, so that a number is laid out once and not in every
 /// frame. Equal numbers share one.
 #[derive(Default)]
@@ -629,20 +641,25 @@ impl WorldUi {
                     if self.number_style.0 == 0
                         && let Some((style, index)) = &self.theme_number
                     {
-                        // The pop scales the quads, so that a number has one font size.
-                        let scale = scale * number.scale;
-                        if scale > 0. {
-                            let run = self.numbers.get(number.value, options.plus, scale);
-                            text.layout(usize::MAX - index, &style.font, scale, None, &value, run);
+                        let wanted = scale * number.scale;
+                        if wanted > 0. {
+                            let step = scale * number_step(number.scale);
+                            let pixels = |scale| f32::from(text.font_pixels(&style.font, scale));
+                            let shrink = pixels(wanted) / pixels(step);
+                            // The pop scales the quads too, so that a number has one font size.
+                            let pop = pop * shrink;
+                            let run = self.numbers.get(number.value, options.plus, step);
+                            text.layout(usize::MAX - index, &style.font, step, None, &value, run);
                             let origin = anchor
                                 - Vec2::new(run.size.x * 0.5 * pop, rise + run.baseline() * pop);
                             text.draw_label_effects(
                                 run,
                                 origin.round(),
-                                scale,
+                                wanted / shrink,
                                 pop,
                                 alpha(style.colour, opacity),
                                 style.effects,
+                                shrink != 1.0,
                                 paint,
                             );
                         }
@@ -776,7 +793,7 @@ fn draw_label(
 ) {
     text.layout(usize::MAX - style, font, scale, None, value, run);
     let origin = (anchor - Vec2::X * run.size.x * 0.5).round();
-    text.draw_label_effects(run, origin, scale, 1.0, colour, effects, paint);
+    text.draw_label_effects(run, origin, scale, 1.0, colour, effects, false, paint);
 }
 
 pub fn project(matrix: Mat4, viewport: Vec2, world: Vec3) -> Option<Vec2> {
@@ -1098,6 +1115,15 @@ mod tests {
         text: &mut Text,
         numbers: &[(i64, f32, Option<f32>)],
     ) -> Vec<Rect> {
+        scaled_quads(world, text, numbers, 1.0)
+    }
+
+    fn scaled_quads(
+        world: &mut WorldUi,
+        text: &mut Text,
+        numbers: &[(i64, f32, Option<f32>)],
+        scale: f32,
+    ) -> Vec<Rect> {
         let viewport = Vec2::splat(1000.0);
         let mut paint = Paint {
             clip: Rect::new(Vec2::ZERO, viewport),
@@ -1107,7 +1133,7 @@ mod tests {
             let number = Number {
                 value,
                 color: [1.0; 3],
-                scale: 1.0,
+                scale,
             };
             let options = NumberOptions {
                 age,
@@ -1151,6 +1177,39 @@ mod tests {
             }
         }
         assert_eq!(text.cached_tiles(), tiles);
+    }
+
+    #[test]
+    fn numbers_at_any_scale_share_the_digits_of_a_few_sizes() {
+        let (mut world, mut text) = themed(serde_json::json!({}));
+        let number = [(10, 0.5, None)];
+        // From one digit's outline to the next, free of the margin round each field.
+        let mut advance = |scale| {
+            let quads = scaled_quads(&mut world, &mut text, &number, scale);
+            assert_eq!(quads.len(), 4, "an outline and a face for each digit");
+            quads[1].min.x - quads[0].min.x
+        };
+        let one = advance(1.0);
+        for step in 1..=50 {
+            let scale = 1.0 + step as f32 / 50.0;
+            let ratio = advance(scale) / (one * scale);
+            assert!((ratio - 1.0).abs() < 0.12, "scale {scale}: {ratio}");
+        }
+        // Five sizes with a face and a field for each of the two digits.
+        let tiles = text.cached_tiles();
+        assert!(tiles <= 20, "{tiles} tiles");
+    }
+
+    #[test]
+    fn a_number_is_laid_out_at_most_a_quarter_larger_than_shown() {
+        for scale in [0.8, 1.0, 1.25, 1.5625] {
+            assert!((number_step(scale) / scale - 1.0).abs() < 1e-5, "{scale}");
+        }
+        for i in 1..1000 {
+            let scale = i as f32 / 100.0;
+            let shrink = scale / number_step(scale);
+            assert!((0.7999..1.001).contains(&shrink), "{scale}: {shrink}");
+        }
     }
 
     #[test]

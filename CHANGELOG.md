@@ -176,6 +176,20 @@ change a JSON key.
 - Text with `overflow` no longer blinks or gains a `…` for single frames while its screen or widget changes size.
 - Damage numbers in a theme's `number_style` keep their digits while they pop and from frame to frame. Each size of the
   pop drew the whole alphabet, and numbers with `features` were shaped again in every frame.
+- Damage numbers in a theme's `number_style` share the digits of a few sizes, whatever `Number::scale` a game gives
+  them. Each pixel size drew its own digits, which pushed other text out of memory again and again in a fight.
+- A static world that is on screen while its models still load shows new ones every 100 ms, and at once when the last
+  one is there. It was sorted and uploaded as a whole for each model that arrived. Captures and headless runs without
+  an upload budget still show each model in the next frame.
+- A static world that a game replaces again and again while its window is hidden is copied once when the window comes
+  back, not once for each change.
+- The main view and each render target free the memory of a dropped static world with the next picture they draw. They
+  kept it until they drew another world.
+- New text no longer stays without letters while older text on screen keeps every letter page in use. It was most likely
+  with Chinese, Japanese or Korean names, several sizes, and in browsers, where the pages are smaller.
+- When the pages for letters are full, they are emptied in turn. It was always the first one, which holds the letters of
+  the interface, while letters nobody shows stayed on the others. Letters prepared for a new size no longer push out
+  letters on the screen.
 - Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
 - At text quality Medium and High, a style with a `weight` and `[b]` in rich text draw a variable font at that weight.
   The letters had the spacing of the bold and the shape of the regular weight.

@@ -2382,12 +2382,7 @@ impl Renderer {
         }
         let commands = core::mem::take(&mut worlds.commands);
         for command in commands {
-            let id = match command {
-                crate::WorldCommand::Build(id)
-                | crate::WorldCommand::Replace(id)
-                | crate::WorldCommand::Drop(id) => id,
-            };
-            let index = id.0 as usize;
+            let index = command.id().0 as usize;
             if self.worlds.len() <= index {
                 self.worlds.resize_with(index + 1, || None);
                 self.world_revisions.resize(index + 1, 0);
@@ -2523,7 +2518,9 @@ impl Renderer {
     /// each frame. Without a limit, the default, a frame uploads everything it draws.
     ///
     /// Static worlds, render targets and new revisions of a model that is already drawn upload
-    /// at once: a target can be drawn a single time, and a drawn model must not vanish.
+    /// at once: a target can be drawn a single time, and a drawn model must not vanish. With a
+    /// limit, the main view shows the models that arrive for a static world every 100 ms, and at
+    /// once when none is missing any more.
     pub fn set_draw_upload_budget(&mut self, bytes: Option<usize>) {
         self.draw_upload_budget = bytes;
     }
@@ -5433,8 +5430,24 @@ impl Renderer {
             }
             None => None,
         };
+        // The world this view drew was dropped and no other took its place.
+        if world.is_none()
+            && let Some(last) = self.world_jobs.world
+            && self.worlds.get(last).is_none_or(Option::is_none)
+        {
+            self.world_jobs = WorldJobs::default();
+            self.world_instances = buffer(
+                gpu.device,
+                "world instances",
+                size_of::<Instance>() as u64,
+                BufferUsages::VERTEX,
+            );
+        }
         if let Some(world) = world {
-            self.resolve_world(gpu, assets, world, stats)?;
+            // A target can be drawn a single time, and a renderer without a budget draws everything
+            // it has: neither waits for more models.
+            let may_wait = target.is_none() && self.draw_upload_budget.is_some();
+            self.resolve_world(gpu, assets, world, may_wait, stats)?;
         }
         let mut dynamic = self
             .dynamic_order
@@ -5828,11 +5841,14 @@ impl Renderer {
     }
 
     /// Brings the kept world jobs up to date with the world, the uploaded models and the assets.
+    /// If it `may_wait`, models that arrive one after the other are shown together, see
+    /// [`WorldJobs::waits`].
     fn resolve_world(
         &mut self,
         gpu: &GpuCx<'_>,
         assets: &Assets,
         world: usize,
+        may_wait: bool,
         stats: &mut FrameStats,
     ) -> Result<(), Error> {
         let Some(revision) = self.world_revisions.get(world).copied() else {
@@ -5870,9 +5886,11 @@ impl Renderer {
             let now = self
                 .prepare_model(gpu, assets, model)?
                 .then(|| self.models[&model.0].1.world_generation);
-            stale |= now != previous;
+            stale |= previous.is_some() && now != previous;
+            self.world_jobs.arrived |= previous.is_none() && now.is_some();
             self.world_jobs.models[slot].1 = now;
         }
+        stale |= self.world_jobs.arrived && !(may_wait && self.world_jobs.waits(Instant::now()));
         if stale {
             let Some(desc) = self.worlds[world].as_ref() else {
                 return Ok(());
@@ -5942,6 +5960,8 @@ impl Renderer {
                 ..FrameUploads::default()
             });
             stats.static_resolved += kept.jobs.len();
+            kept.arrived = false;
+            kept.at = Some(Instant::now());
         }
         self.world_jobs.resolved = true;
         Ok(())
@@ -6667,6 +6687,38 @@ mod tests {
     }
 
     #[test]
+    fn a_world_waits_for_missing_models_only_while_it_shows_some() {
+        let at = Instant::now();
+        let job = || WorldJob {
+            key: (0, 0, 0, None, 0),
+            instance: Instance::new(
+                Mat4::IDENTITY,
+                None,
+                crate::Look::default().payload(),
+                [0; 3],
+            ),
+            mesh: 0,
+            center: Vec3::ZERO,
+            radius: 1.,
+            reach: [0.; 2],
+            can_occlude: true,
+            transparent: false,
+            order: 0,
+        };
+        let world = |jobs: usize, last: Option<u64>| WorldJobs {
+            models: vec![(ModelId(0), Some(1)), (ModelId(1), last)],
+            at: Some(at),
+            jobs: (0..jobs).map(|_| job()).collect(),
+            ..Default::default()
+        };
+        let soon = at + WORLD_PAUSE / 2;
+        assert!(world(1, None).waits(soon));
+        assert!(!world(1, None).waits(at + WORLD_PAUSE), "the pause is over");
+        assert!(!world(1, Some(2)).waits(soon), "nothing is missing");
+        assert!(!world(0, None).waits(soon), "nothing is on screen yet");
+    }
+
+    #[test]
     fn world_instances_move_together_only_where_depth_settles_the_picture() {
         let opaque = MaterialPass::new(MaterialPhase::Opaque, "mesh_vertex", None);
         let shadow = MaterialPass::new(MaterialPhase::Shadow, "shadow_vertex", None);
@@ -7188,6 +7240,10 @@ impl std::ops::Deref for Models {
     }
 }
 
+/// How long the models that arrive for a static world on screen are collected, while others are
+/// still missing. Each time, all its primitives are sorted and uploaded again.
+const WORLD_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// The static world's primitives, resolved once and kept in batch order. A frame tests the
 /// bounds of those in the chunks a view can see and appends the ones that reach one.
 #[derive(Default)]
@@ -7199,6 +7255,10 @@ struct WorldJobs {
     revision: u64,
     /// Generation of each model the world uses, or None while unavailable.
     models: Vec<(ModelId, Option<u64>)>,
+    /// A model became available that `jobs` does not have yet.
+    arrived: bool,
+    /// When `jobs` was resolved.
+    at: Option<Instant>,
     /// The index into `models` of each world mesh.
     slots: Vec<u32>,
     jobs: Vec<WorldJob>,
@@ -7206,6 +7266,18 @@ struct WorldJobs {
     chunks: world_chunks::WorldChunks,
     /// `jobs`' instance data, in the same order, uploaded once when the world resolves.
     instances: Vec<Instance>,
+}
+
+impl WorldJobs {
+    /// Whether the models that arrived wait for others: something of the world is on screen,
+    /// models are still missing, and the last resolve is less than [`WORLD_PAUSE`] ago.
+    fn waits(&self, now: Instant) -> bool {
+        !self.jobs.is_empty()
+            && self.models.iter().any(|(_, model)| model.is_none())
+            && self
+                .at
+                .is_some_and(|at| now.saturating_duration_since(at) < WORLD_PAUSE)
+    }
 }
 
 struct WorldJob {

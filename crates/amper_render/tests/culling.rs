@@ -8,7 +8,7 @@ use amper_client_core::{Error, PaletteArena};
 use amper_render::{
     FrameGpu, GpuCx, InstanceFilter, Lighting, Look, MaterialModule, MaterialPass, MaterialPhase,
     ModelId, Preset, RenderSetup, Renderer, Scene, SceneOverlays, StaticWorldDesc, StaticWorldId,
-    wgpu::*,
+    StaticWorlds, wgpu::*,
 };
 use glam::{Affine3A, Mat4, Vec3, camera::rh};
 use pollster::block_on;
@@ -926,6 +926,93 @@ fn a_kept_world_is_resolved_again_when_a_model_arrives_or_is_replaced() -> Resul
     assert_eq!((large.static_resolved, large.jobs), (53, 3));
     assert!(large.image != small.image);
     assert!(large.image == fresh(2, 0.3)?.image);
+    Ok(())
+}
+
+#[test]
+fn models_that_arrive_one_by_one_do_not_resolve_the_world_each_time() -> Result<(), Error> {
+    const MODELS: u32 = 40;
+    let id = |i: u32| ModelId(0x5000 + i);
+    let mut setup = setup();
+    let mut desc = world([]);
+    desc.meshes.extend((0..MODELS).map(|i| {
+        let place = at(-0.8 + 0.04 * i as f32, 0.0);
+        (id(i), place, Look::default())
+    }));
+    let scene = scene_of(setup.build_static_world(&desc));
+    let mut stage = Stage::new(&setup)?;
+    stage.renderer.set_draw_upload_budget(Some(usize::MAX));
+    assert_eq!(stage.shoot(&scene, Vec3::ZERO)?.static_resolved, 1);
+
+    let started = std::time::Instant::now();
+    let mut resolves = 0;
+    let mut last = 0;
+    for i in 0..MODELS {
+        stage.stream(id(i), 1, square(0.02))?;
+        last = stage.shoot(&scene, Vec3::ZERO)?.static_resolved;
+        resolves += usize::from(last > 0);
+    }
+    let pauses = started.elapsed().as_millis() as usize / 100;
+    assert!(
+        resolves <= pauses + 2,
+        "{resolves} resolves in {pauses} pauses"
+    );
+    // The last one completes the world at once.
+    assert_eq!(last, 1 + MODELS as usize);
+
+    // A new revision of a model on screen does not wait, even if another one is missing.
+    desc.meshes
+        .push((id(MODELS), at(0.0, 0.5), Look::default()));
+    let scene = scene_of(setup.build_static_world(&desc));
+    let mut stage = Stage::new(&setup)?;
+    stage.renderer.set_draw_upload_budget(Some(usize::MAX));
+    stage.stream(id(0), 1, square(0.02))?;
+    assert_eq!(stage.shoot(&scene, Vec3::ZERO)?.static_resolved, 2);
+    stage.stream(id(0), 2, square(0.03))?;
+    assert_eq!(stage.shoot(&scene, Vec3::ZERO)?.static_resolved, 2);
+
+    // Without a budget, as in a capture, each frame shows every model there is.
+    stage.renderer.set_draw_upload_budget(None);
+    for i in 1..4 {
+        stage.stream(id(i), 1, square(0.02))?;
+        let resolved = stage.shoot(&scene, Vec3::ZERO)?.static_resolved;
+        assert_eq!(resolved, 2 + i as usize);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_dropped_world_gives_its_memory_back_and_another_one_still_draws() -> Result<(), Error> {
+    const SLABS: usize = 2000;
+    let mut setup = setup();
+    setup.register_model(SLAB, square(0.1));
+    let mut stage = Stage::new(&setup)?;
+    let mut worlds = StaticWorlds::default();
+    let desc = world(far_slabs(SLABS));
+    let first = worlds.build(&desc);
+    stage.renderer.apply_worlds(&mut worlds);
+    let drawn = stage.shoot(&scene_of(first), Vec3::ZERO)?;
+    assert_eq!(drawn.static_resolved, SLABS + 1);
+
+    // A frame without the world keeps it for the next one that has it.
+    stage.shoot(&Scene::default(), Vec3::ZERO)?;
+    assert_eq!(
+        stage.shoot(&scene_of(first), Vec3::ZERO)?.static_resolved,
+        0
+    );
+
+    assert!(worlds.drop(first));
+    stage.renderer.apply_worlds(&mut worlds);
+    let before = stage.renderer.presentation_copy_bytes();
+    stage.shoot(&Scene::default(), Vec3::ZERO)?;
+    let freed = before.saturating_sub(stage.renderer.presentation_copy_bytes());
+    assert!(freed > SLABS * 100, "{freed} bytes");
+
+    let second = worlds.build(&desc);
+    stage.renderer.apply_worlds(&mut worlds);
+    let again = stage.shoot(&scene_of(second), Vec3::ZERO)?;
+    assert_eq!(again.static_resolved, SLABS + 1);
+    assert!(again.image == drawn.image);
     Ok(())
 }
 
