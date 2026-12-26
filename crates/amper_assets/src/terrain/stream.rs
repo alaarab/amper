@@ -224,8 +224,14 @@ pub fn generate_painted(
 fn recover(root: &Path) -> io::Result<()> {
     let journal = root.join("pending.json");
     if journal.try_exists()? {
-        let keys: Vec<Key> =
-            serde_json::from_reader(io::BufReader::new(fs::File::open(&journal)?))?;
+        // The staged pages stay beside it, so nothing here is deleted on a guess.
+        let keys: Vec<Key> = serde_json::from_reader(io::BufReader::new(fs::File::open(&journal)?))
+            .map_err(|error| {
+                let path = journal.display();
+                let text =
+                    format!("{path}: the list of an unfinished save cannot be read: {error}");
+                io::Error::new(io::ErrorKind::InvalidData, text)
+            })?;
         for key in keys {
             let path = file(root, key);
             let staged = path.with_extension("next");

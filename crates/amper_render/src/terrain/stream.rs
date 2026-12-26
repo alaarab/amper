@@ -599,6 +599,10 @@ mod tests {
         drop(s);
         let dir = &world.0;
         std::fs::rename(dir.join("1-1.json"), dir.join("1-1.next")).unwrap();
+        std::fs::write(dir.join("pending.json"), "[[0,").unwrap();
+        let error = Stream::open(dir, 4 * PAGE_BYTES, 1.).err().unwrap();
+        assert!(error.to_string().contains("pending.json"), "{error}");
+        assert!(dir.join("1-1.next").exists(), "the unfinished save is kept");
         std::fs::write(dir.join("pending.json"), "[[0,0],[0,1],[1,0],[1,1]]").unwrap();
         let mut s = Stream::open(dir, 4 * PAGE_BYTES, 1.).unwrap();
         assert!(!s.update([1000., 1000.], 0).unwrap());
