@@ -4331,7 +4331,12 @@ impl Renderer {
                 timestamp_writes: split.then(|| timing(6)).flatten(),
                 ..Default::default()
             };
-            let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Post);
+            let stage = if split {
+                FrameStage::Vfx
+            } else {
+                FrameStage::Post
+            };
+            let mut pass = stats.begin_pass(encoder, &desc, stage);
             if !split {
                 pass.set_pipeline(&self.post.pipeline);
                 pass.set_bind_group(0, post_group, &[]);
