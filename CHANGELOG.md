@@ -41,6 +41,7 @@ change a JSON key.
 
 ### Fixed
 
+- Consecutive particles with the same draw settings now sort together and keep their original order.
 - Nameplates in clear areas of the screen no longer check every HUD quad for overlap.
 - Scrollbars no longer show through a panel that covers their list.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
