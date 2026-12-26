@@ -5,8 +5,8 @@ use amper_client_core::{Error, PaletteArena};
 use amper_render::environment::Effects;
 use amper_render::{
     FilmGrain, FrameGpu, GpuCx, Look, MaterialModule, MaterialPass, MaterialPhase, ModelId,
-    PassContributor, PassId, Preset, RenderSetup, Renderer, Scene, SceneOverlays, ScreenMultiply,
-    SsaoNormals, SsaoSettings, wgpu::*,
+    PassContributor, PassId, Preset, RenderSetup, Renderer, Scene, SceneGpu, SceneOverlays,
+    ScreenMultiply, SsaoNormals, SsaoSettings, TransparentDraw, wgpu::*,
 };
 use glam::{Affine3A, Mat4, Vec3, camera::rh};
 use pollster::block_on;
@@ -1122,6 +1122,149 @@ fn passes_move_only_what_a_scene_needs() -> Result<(), Error> {
             assert!(!pictures.contains(&picture), "{preset:?}, {name}");
             pictures.push(picture);
         }
+    }
+    Ok(())
+}
+
+/// Covers what is left at zero in the stencil, without setting a reference of its own.
+struct Unmarked {
+    pipeline: Option<RenderPipeline>,
+    draws: [TransparentDraw; 1],
+}
+
+impl PassContributor for Unmarked {
+    fn reads_scene_depth(&self) -> bool {
+        false
+    }
+
+    fn prepare(&mut self, _: &GpuCx<'_>, _: &FrameGpu<'_>) {}
+
+    fn prepare_scene(&mut self, gpu: &GpuCx<'_>, _: &FrameGpu<'_>, scene: &SceneGpu<'_>) {
+        assert!(scene.depth_format.has_stencil_aspect());
+        let shader = gpu.device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("unmarked"),
+            source: ShaderSource::Wgsl(
+                concat!(
+                    include_str!("../shaders/fullscreen.wgsl"),
+                    "@fragment fn blue() -> @location(0) vec4<f32> { return vec4(0., 0., 1., 1.); }",
+                )
+                .into(),
+            ),
+        });
+        let equal = StencilFaceState {
+            compare: CompareFunction::Equal,
+            ..Default::default()
+        };
+        let pipeline = gpu
+            .device
+            .create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("unmarked"),
+                layout: None,
+                vertex: VertexState {
+                    module: &shader,
+                    entry_point: Some("fullscreen"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(FragmentState {
+                    module: &shader,
+                    entry_point: Some("blue"),
+                    targets: &[Some(scene.preset.color_format().into())],
+                    compilation_options: Default::default(),
+                }),
+                primitive: PrimitiveState::default(),
+                depth_stencil: Some(DepthStencilState {
+                    format: scene.depth_format,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(CompareFunction::Always),
+                    stencil: StencilState {
+                        front: equal,
+                        back: equal,
+                        read_mask: 0xff,
+                        write_mask: 0,
+                    },
+                    bias: Default::default(),
+                }),
+                multisample: MultisampleState {
+                    count: scene.preset.samples(),
+                    ..Default::default()
+                },
+                multiview_mask: None,
+                cache: None,
+            });
+        self.pipeline = Some(pipeline);
+    }
+
+    fn draw<'p>(&'p self, _: PassId, _: &mut RenderPass<'p>) {}
+
+    fn transparent_draws(&self) -> &[TransparentDraw] {
+        &self.draws
+    }
+
+    fn draw_transparent<'p>(&'p self, _: usize, pass: &mut RenderPass<'p>) {
+        pass.set_pipeline(self.pipeline.as_ref().unwrap());
+        pass.draw(0..3, 0..1);
+    }
+}
+
+/// An opaque part's stencil reference does not reach a contributor in the same pass.
+#[test]
+fn transparent_parts_start_with_a_stencil_reference_of_zero() -> Result<(), Error> {
+    const MARKED: ModelId = ModelId(0xff02);
+    let (device, queue) = device_with(Features::TIMESTAMP_QUERY)?;
+    let gpu = GpuCx::new(&device, &queue);
+    let replace = StencilFaceState {
+        compare: CompareFunction::Always,
+        pass_op: StencilOperation::Replace,
+        ..Default::default()
+    };
+    let mut module = MaterialModule::stock_opaque();
+    for pass in &mut module.passes {
+        if pass.phase == MaterialPhase::Opaque {
+            pass.stencil = StencilState {
+                front: replace,
+                back: replace,
+                read_mask: 0xff,
+                write_mask: 0xff,
+            };
+            pass.stencil_reference = 1;
+        }
+    }
+    for preset in [Preset::High, Preset::Mobile] {
+        let draw = |timed: bool, covered: bool| -> Result<_, Error> {
+            let (mut setup, _) = corner();
+            setup.post.ao = amper_render::Ao::Off;
+            setup.post.ssao = None;
+            setup.profile_passes = timed;
+            setup.register_static_model(MARKED, crease(), module.clone(), Vec::new());
+            let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+            let mut scene = Scene::default();
+            let half = Affine3A::from_scale(Vec3::splat(0.5));
+            scene.mesh(MARKED, half, &Look::default());
+            let mut unmarked = Unmarked {
+                pipeline: None,
+                draws: [TransparentDraw {
+                    queue: 3000,
+                    depth: 0.,
+                }],
+            };
+            let overlays = SceneOverlays {
+                vfx: covered.then_some(&mut unmarked as &mut dyn PassContributor),
+                ui: None,
+            };
+            let image = capture(&gpu, &mut renderer, &scene, overlays)?;
+            Ok((image, renderer.frame_stats().passes))
+        };
+        let (together, passes) = draw(false, true)?;
+        assert_eq!(passes, 3, "{preset:?}");
+        assert!(together == draw(true, true)?.0, "{preset:?}");
+        // The part itself, in the middle, stays as it was. What is around it does not.
+        let (plain, _) = draw(false, false)?;
+        let at =
+            |image: &[u8], x: u32, y: u32| image[((y * SIDE + x) * 4) as usize..][..4].to_vec();
+        let middle = SIDE / 2;
+        assert_eq!(at(&together, middle, middle), at(&plain, middle, middle));
+        assert_ne!(at(&together, 1, 1), at(&plain, 1, 1), "{preset:?}");
     }
     Ok(())
 }

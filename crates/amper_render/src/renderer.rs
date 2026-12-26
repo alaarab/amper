@@ -5960,13 +5960,8 @@ impl Renderer {
     ) -> usize {
         pass.set_bind_group(0, &self.frame_groups[0], &[]);
         pass.set_bind_group(2, &targets.samples, &[]);
-        let draws = self.draw(cache, pass, MaterialPhase::Outline)
-            + self.draw(cache, pass, MaterialPhase::Silhouette);
-        if self.format.depth.has_stencil_aspect() {
-            // A new pass starts at zero, and what follows here counts on it.
-            pass.set_stencil_reference(0);
-        }
-        draws
+        self.draw(cache, pass, MaterialPhase::Outline)
+            + self.draw(cache, pass, MaterialPhase::Silhouette)
     }
 
     fn reads_scene_depth(&self, job: &TransparentJob) -> bool {
@@ -5987,6 +5982,11 @@ impl Renderer {
         vfx: Option<&'p dyn PassContributor>,
         cache: Option<&PipelineCache>,
     ) -> usize {
+        if !jobs.is_empty() && self.format.depth.has_stencil_aspect() {
+            // A new pass starts at zero, and a contributor counts on it. Here opaque parts and
+            // outlines may have been drawn before.
+            pass.set_stencil_reference(0);
+        }
         for job in jobs {
             pass.stage(match job.source {
                 TransparentSource::Contributor(_) => FrameStage::Vfx,
