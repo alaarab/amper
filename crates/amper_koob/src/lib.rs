@@ -400,7 +400,10 @@ impl Rules {
             world.write("scene.signals", "", signals.into_iter().collect())?;
         }
         let tick = world.get("scene.tick")?.int();
-        world.set("scene.tick", tick + 1)?;
+        let tick = tick
+            .checked_add(1)
+            .ok_or_else(|| Error("scene.tick overflow".into()))?;
+        world.set("scene.tick", tick)?;
         Ok(Step {
             world,
             names,

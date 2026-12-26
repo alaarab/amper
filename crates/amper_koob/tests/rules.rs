@@ -568,3 +568,23 @@ fn lifecycle_replay_preserves_field_membership_and_private_state() {
         assert_eq!((scene.entities.clone(), rules.world().hash()), before);
     }
 }
+
+#[test]
+fn tick_overflow_rejects_the_step() {
+    let source = RULES.replace(
+        "return world",
+        "world.scene.tick = 9223372036854775807\n  return world",
+    );
+    let (_folder, mut rules, mut scene) = setup(&source);
+    let before = (rules.world().hash(), scene.entities.clone());
+    let mut host = Player(vec![("fire", 1)], vec![]);
+    assert!(
+        rules
+            .tick(&mut scene, &mut host)
+            .unwrap_err()
+            .0
+            .contains("overflow")
+    );
+    assert_eq!((rules.world().hash(), scene.entities), before);
+    assert!(host.1.is_empty());
+}
