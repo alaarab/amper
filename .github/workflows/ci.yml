@@ -26,7 +26,7 @@ jobs:
           rustup target add aarch64-linux-android
           tools="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="$tools/aarch64-linux-android26-clang" CXX_aarch64_linux_android="$tools/aarch64-linux-android26-clang++" AR_aarch64_linux_android="$tools/llvm-ar"
-          cargo clippy --locked -p amper_audio --target aarch64-linux-android -- -D warnings
+          cargo clippy --locked -p amper_audio --target aarch64-linux-android --lib --tests -- -D warnings
   windows:
     runs-on: windows-2025
     timeout-minutes: 40
@@ -47,4 +47,4 @@ jobs:
         if: always()
         run: |
           rustup target add aarch64-apple-ios
-          cargo clippy --locked -p amper_audio --target aarch64-apple-ios -- -D warnings
+          cargo clippy --locked -p amper_audio --target aarch64-apple-ios --lib --tests -- -D warnings
