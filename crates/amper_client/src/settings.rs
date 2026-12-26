@@ -1304,7 +1304,8 @@ pub fn data_local_dir() -> Option<std::path::PathBuf> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn read(key: &str, repair: bool) -> Result<Option<String>, Error> {
-    let data = match std::fs::read(settings_path(key)?) {
+    let path = settings_path(key)?;
+    let data = match std::fs::read(&path) {
         Ok(value) => String::from_utf8(value),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
@@ -1318,7 +1319,11 @@ fn read(key: &str, repair: bool) -> Result<Option<String>, Error> {
     {
         if repair {
             log::warn!("settings are damaged, using the save before them");
-            if let Err(error) = write(key, &backup) {
+            let damaged = match &data {
+                Ok(text) => text.as_bytes(),
+                Err(error) => error.as_bytes(),
+            };
+            if let Err(error) = write_file_if(&path, &backup, Some(damaged)) {
                 log::warn!("could not replace the damaged settings: {error}");
             }
         }
@@ -1334,6 +1339,11 @@ fn write(key: &str, value: &str) -> Result<(), Error> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn write_file(path: &std::path::Path, value: &str) -> Result<(), Error> {
+    write_file_if(path, value, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_file_if(path: &std::path::Path, value: &str, damaged: Option<&[u8]>) -> Result<(), Error> {
     use std::{fs, io::ErrorKind};
     static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = WRITE_LOCK
@@ -1345,6 +1355,10 @@ fn write_file(path: &std::path::Path, value: &str) -> Result<(), Error> {
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
+    // Another copy may have saved after we read the damaged file.
+    if damaged.is_some() && previous.as_deref() != damaged {
+        return Ok(());
+    }
     fs::create_dir_all(path.parent().expect("settings path has a parent"))?;
     if let Some(previous) = previous {
         let text = std::str::from_utf8(&previous).ok();
@@ -1699,6 +1713,25 @@ mod tests {
         assert_eq!(saved["display"]["quality"]["old_detail"], 1024);
         assert_eq!(saved["future_field"]["version"], 42);
         fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn repair_leaves_a_changed_primary_and_its_backup_alone() -> Result<(), Error> {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("settings-repair-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir)?;
+        let backup = path.with_extension("json.bak");
+        fs::write(&backup, "{}")?;
+        let damaged = b"{";
+        fs::write(&path, damaged)?;
+        let newer = r#"{"audio":{"master":0.25}}"#;
+        fs::write(&path, newer)?;
+        write_file_if(&path, "{}", Some(damaged))?;
+        assert_eq!(fs::read_to_string(&path)?, newer);
+        assert_eq!(fs::read_to_string(backup)?, "{}");
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 

@@ -97,6 +97,7 @@ change a JSON key.
 
 ### Fixed
 
+- Startup skips repair if the settings file has changed since the damage was found.
 - Invalid text inside a saved string now triggers recovery from the backup.
 - A window made smaller to fit a monitor opens at its chosen size again unless the player resized it.
 - Applying Auto or Borderless in Video can replace a saved choice even when that fallback is already in use.
