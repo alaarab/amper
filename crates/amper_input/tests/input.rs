@@ -1157,3 +1157,39 @@ fn external_gamepads_skip_automatic_platform_poll() {
     });
     assert!(polled);
 }
+
+#[test]
+fn an_action_that_loses_its_saved_key_to_a_new_default_gets_its_own_default_back() {
+    let load = |saved: Vec<Binding>| {
+        let mut input = Input::default();
+        input
+            .load_actions(&DataPath::from_bytes(
+                "update.json",
+                br#"{"contexts":{"match":{"actions":{
+                    "jump":{"kind":"button","bindings":[
+                        {"device":"keyboard_mouse","control":"Space"}
+                    ]},
+                    "dodge":{"kind":"button","bindings":[
+                        {"device":"keyboard_mouse","control":"KeyC"}
+                    ]}
+                }}}}"#
+                    .as_slice(),
+                0,
+            ))
+            .unwrap();
+        let settings = BindingSettings {
+            bindings: [("jump".into(), saved)].into_iter().collect(),
+            deadzones: None,
+        };
+        let warnings = input.load_settings(|| Ok(Some(settings))).unwrap();
+        let jump = input.bindings(input.action("jump")).unwrap().to_vec();
+        let dodge = input.bindings(input.action("dodge")).unwrap().to_vec();
+        assert_eq!(dodge, [key("KeyC")]);
+        (jump, warnings.len())
+    };
+    assert_eq!(load(vec![key("KeyC")]), (vec![key("Space")], 1));
+    // A choice that survives is all the player asked for.
+    assert_eq!(load(vec![key("KeyC"), key("KeyJ")]), (vec![key("KeyJ")], 1));
+    // Emptied on purpose.
+    assert_eq!(load(Vec::new()), (Vec::new(), 0));
+}

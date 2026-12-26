@@ -770,8 +770,11 @@ impl ActionMap {
         deadzones.validate()?;
         let mut warnings = Vec::new();
         let mut candidates = Vec::new();
+        // Actions the player gave controls of their own.
+        let mut chosen = vec![false; self.actions.len()];
         for (index, (name, action)) in self.actions.iter().enumerate() {
             let saved = settings.bindings.shift_remove(name);
+            chosen[index] = saved.as_ref().is_some_and(|saved| !saved.is_empty());
             let defaults: Vec<_> = action
                 .defaults
                 .iter()
@@ -826,6 +829,30 @@ impl ActionMap {
             } else {
                 seen.push((action.context, key, ActionId(index as u32)));
                 bindings[index].push((slot, binding));
+            }
+        }
+        // An action whose saved controls are all taken must stay reachable, so it gets back the
+        // defaults nobody uses. One the player emptied stays empty.
+        for (index, action) in self.actions.values().enumerate() {
+            if !chosen[index] || !bindings[index].is_empty() {
+                continue;
+            }
+            for (slot, binding) in action.defaults.iter().enumerate() {
+                let key = Source::parse(binding, action.kind)
+                    .expect("validated default")
+                    .chord;
+                let taken = seen
+                    .iter()
+                    .any(|&(context, control, owner): &(_, Chord, _)| {
+                        context == action.context
+                            && (control == key
+                                || owner != ActionId(index as u32)
+                                    && control.physical() == key.physical())
+                    });
+                if !taken {
+                    seen.push((action.context, key, ActionId(index as u32)));
+                    bindings[index].push((slot, binding.clone()));
+                }
             }
         }
         let configs = bindings
