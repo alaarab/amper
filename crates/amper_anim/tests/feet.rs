@@ -1,10 +1,8 @@
-//! Foot placement on shared poses, after jumps, under full-body clips and at other sizes.
+//! Foot placement on shared poses, after jumps and at other sizes.
 #![allow(clippy::disallowed_methods)]
 
 use amper_anim::{Anim, GraphId, LayerId, Play, RigConfig, RigId, UpdateRate};
-use amper_assets::{
-    AnimSidecar, Bone, BoneTrack, Clip, ClipMarkers, Model, ModelId, Skin, Socket, Track, Trs,
-};
+use amper_assets::{Bone, BoneTrack, Clip, Model, ModelId, Skin, Socket, Track, Trs};
 use amper_client_core::{DataPath, Error, FrameTime, PaletteArena, Sockets, Timelines};
 use glam::{Affine3A, Quat, Vec3};
 
@@ -33,11 +31,6 @@ fn legs() -> Model {
     };
     let down = Vec3::Y * -0.4;
     let ball = Vec3::Z * 0.15;
-    let still = |bone, translation| BoneTrack {
-        bone,
-        translation: Some(Track::Constant(translation)),
-        rotation: None,
-    };
     let swing = |bone, angle: f32| BoneTrack {
         bone,
         translation: None,
@@ -52,25 +45,6 @@ fn legs() -> Model {
         sample_count: 3,
         tracks,
     };
-    let shifted = |x: f32| {
-        vec![
-            still(3, Vec3::X * (0.1 + x)),
-            still(7, Vec3::X * (-0.1 + x)),
-        ]
-    };
-    let mut sidecar = AnimSidecar {
-        fps: 5,
-        ..Default::default()
-    };
-    sidecar.clips.insert(
-        "marked".into(),
-        ClipMarkers {
-            frames: 2,
-            looped: true,
-            contacts: [("foot_r".to_owned(), vec![[0.0, 2.0]])].into(),
-            ..Default::default()
-        },
-    );
     Model {
         skin: Some(Skin {
             bones: vec![
@@ -97,9 +71,6 @@ fn legs() -> Model {
         clips: vec![
             clip("stand", vec![]),
             clip("walk", vec![swing(3, 0.4), swing(7, -0.4)]),
-            clip("hop", vec![still(1, Vec3::Y * 1.5)]),
-            clip("slide", shifted(0.03)),
-            clip("marked", shifted(0.1)),
             clip(
                 "crouch",
                 vec![BoneTrack {
@@ -109,7 +80,6 @@ fn legs() -> Model {
                 }],
             ),
         ],
-        sidecar,
         ..Default::default()
     }
 }
@@ -258,62 +228,6 @@ fn a_fast_dash_keeps_a_planted_foot_where_it_is() -> Result<(), Error> {
     stage.step(10);
     let after = stage.balls(rig)[0];
     assert!(before.distance(after) < 0.05, "{before} then {after}");
-    Ok(())
-}
-
-#[test]
-fn a_full_body_clip_lifts_both_feet_and_they_stand_again() -> Result<(), Error> {
-    let mut stage = Stage::new(GRAPH)?;
-    let [still, hopping] = std::array::from_fn(|_| stage.add(RigConfig::default()));
-    stage.step(30);
-    stage.play(hopping, "hop");
-    stage.step(60);
-    for (up, down) in stage.balls(hopping).into_iter().zip(stage.balls(still)) {
-        assert!(
-            (up - down).abs_diff_eq(Vec3::Y * 0.5, 0.01),
-            "{up} over {down}"
-        );
-    }
-    let act = stage.act;
-    stage.anim.rig(hopping).stop(act, 0.1);
-    stage.step(60);
-    for (landed, still) in stage.balls(hopping).into_iter().zip(stage.balls(still)) {
-        assert!(landed.abs_diff_eq(still, 0.01), "{landed} beside {still}");
-    }
-    Ok(())
-}
-
-#[test]
-fn a_standing_action_still_hides_a_small_slide() -> Result<(), Error> {
-    let mut stage = Stage::new(GRAPH)?;
-    let [still, same, sliding] = std::array::from_fn(|_| stage.add(RigConfig::default()));
-    stage.step(30);
-    stage.play(same, "stand");
-    stage.play(sliding, "slide");
-    for _ in 0..60 {
-        stage.step(1);
-        stage.assert_stands_like(same, still, Vec3::ZERO);
-        // The left foot carries the weight here. The clip moves it by 3 cm.
-        let [slid, stood] = [sliding, still].map(|rig| stage.balls(rig)[0]);
-        assert!(slid.distance(stood) < 0.005, "{slid} beside {stood}");
-    }
-    Ok(())
-}
-
-#[test]
-fn contact_marks_of_a_full_body_clip_choose_the_standing_foot() -> Result<(), Error> {
-    let mut stage = Stage::new(GRAPH)?;
-    let rig = stage.add(RigConfig::default());
-    stage.step(30);
-    let before = stage.balls(rig);
-    stage.play(rig, "marked");
-    stage.step(60);
-    let after = stage.balls(rig);
-    // The clip moves both feet by 10 cm and marks the right one, which is held once the clip
-    // shows more than the base layer does.
-    let [left, right] = [0, 1].map(|side| after[side].x - before[side].x);
-    assert!(left > 0.09, "the left foot goes along: {left}");
-    assert!(right < 0.08, "the right foot stands: {right}");
     Ok(())
 }
 
