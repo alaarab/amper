@@ -197,9 +197,9 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
-## 0.3.24
+## 0.3.25
 
-Tagged `v0.3.24`. Move from `v0.3.23` by changing the tag, **including** the `wgpu-hal` line under
+Tagged `v0.3.25`. Move from `v0.3.23` by changing the tag, **including** the `wgpu-hal` line under
 `[patch.crates-io]`. This version changes one thing, and most games need no change of their own.
 
 - Medium and Mobile draw solid objects once instead of twice. A scene with many objects gains the most.

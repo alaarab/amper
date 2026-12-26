@@ -5,7 +5,7 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
-## [Unreleased]
+## [0.3.25] - 2026-12-25
 
 ### Fixed
 
