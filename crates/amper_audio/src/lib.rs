@@ -2166,6 +2166,13 @@ impl Audio {
         self.advance(time);
     }
 
+    /// Discard unplaced one-shots when a minimized frame ends without a spatial update.
+    /// Loops still wait for the next update.
+    pub fn end_minimized_frame(&mut self) {
+        self.voices
+            .retain(|voice| !voice.unplaced || voice.ends_at.is_none());
+    }
+
     fn advance(&mut self, time: FrameTime) {
         amper_client_core::heap_scope!(Audio);
         #[cfg(not(target_arch = "wasm32"))]

@@ -1388,6 +1388,7 @@ impl<G: Game> Runtime<G> {
             audio,
         );
         let result = if minimized {
+            audio.end_minimized_frame();
             self.vfx.update(time, &self.timelines, &self.anim);
             self.vfx.discard_immediate();
             self.ui.world().discard_immediate();

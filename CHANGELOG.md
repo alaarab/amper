@@ -94,6 +94,7 @@ change a JSON key.
 
 ### Fixed
 
+- Restoring a window no longer plays a burst of rig cues from the last minimized frame.
 - A device loss between frames no longer brings a queued music change forward by the time spent in silence.
 - Both sides of a music crossfade keep their gains and playback slots while the output is stopped.
 - A stopped loop whose slot went to another bus no longer returns with a long fade after an outage.
