@@ -16,7 +16,6 @@ change a JSON key.
 - A render target uses the lighting of its own scene before that of the main scene.
 - Replacing a material or model now frees textures uploaded in advance once their sources have no owners left.
 - Scenes inherit changes to renderer lighting until the override is cleared.
-- Glow leaves scene brightness unchanged when bloom is unavailable.
 
 ## [0.3.25] - 2026-12-26
 
