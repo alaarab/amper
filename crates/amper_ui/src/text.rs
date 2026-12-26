@@ -396,6 +396,9 @@ pub(crate) struct Text {
     swash: SwashCache,
     shaping: Buffer,
     atlas: Atlas,
+    /// Runs laid out or fitted because the cached one did not match.
+    #[cfg(test)]
+    pub(crate) laid_out: usize,
     fast: IdMap<(usize, TextSize), FastRun>,
     warming: std::collections::VecDeque<Warming>,
     sdf: [(Option<Tile>, f32); SDF.len()],
@@ -427,6 +430,8 @@ impl Default for Text {
             swash: SwashCache::new(),
             shaping: Buffer::new_empty(Metrics::new(22.0, 27.5)),
             atlas: Atlas::default(),
+            #[cfg(test)]
+            laid_out: 0,
             fast: IdMap::new(),
             warming: std::collections::VecDeque::with_capacity(WARM_QUEUE),
             sdf: [(None, 0.0); SDF.len()],
@@ -845,6 +850,10 @@ impl Text {
         if run.format == Some(key) && run.text == text {
             return;
         }
+        #[cfg(test)]
+        {
+            self.laid_out += 1;
+        }
         run.format = Some(key);
         run.text.clear();
         run.text.push_str(text);
@@ -949,6 +958,10 @@ impl Text {
             && cache.run.text == source.text
         {
             return &cache.run;
+        }
+        #[cfg(test)]
+        {
+            self.laid_out += 1;
         }
         cache.source_format = source.format;
         cache.fit = Some(fit);
