@@ -97,6 +97,7 @@ change a JSON key.
 
 ### Fixed
 
+- A keyboard's Back key no longer triggers Escape.
 - The first click after coming back to the window or closing the platform's overlay has the place of the mouse, also if
   the mouse did not move.
 - The mouse pointer stays visible over a game window in the background after playing with a controller.

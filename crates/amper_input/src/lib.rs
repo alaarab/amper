@@ -86,8 +86,8 @@ use amper_client_core::{DataPath, Error, FrameTime, glam::Vec2};
 use bindings::{ActionMap, ControlKey};
 use serde::{Deserialize, Serialize};
 use winit::{
-    event::{MouseScrollDelta, WindowEvent},
-    keyboard::{Key, KeyCode, NamedKey, PhysicalKey},
+    event::{ElementState, MouseScrollDelta, WindowEvent},
+    keyboard::{Key, KeyCode, NamedKey, NativeKeyCode, PhysicalKey},
 };
 
 const MAX_ACTIONS: usize = 256;
@@ -325,17 +325,6 @@ pub struct Input {
     scripted: [Option<Vec2>; MAX_ACTIONS],
     /// The host reports no release of a key let go while Command is down.
     command_hides_releases: bool,
-}
-
-/// The key a window event stands for in bindings. Android's Back has no physical key; it acts
-/// as Escape, which games bind to their menus.
-fn key_code(physical: PhysicalKey, logical: &Key) -> Option<KeyCode> {
-    match physical {
-        PhysicalKey::Code(key) => Some(key),
-        PhysicalKey::Unidentified(_) => {
-            (*logical == Key::Named(NamedKey::BrowserBack)).then_some(KeyCode::Escape)
-        }
-    }
 }
 
 /// Whether this is a browser on a Mac: those send no `keyup` of other keys while Command is down.
@@ -749,11 +738,12 @@ impl Input {
             WindowEvent::CursorLeft { .. } => self.set_cursor_pixels(None),
             WindowEvent::MouseWheel { delta, .. } => self.queue_wheel(*delta),
             WindowEvent::Focused(focused) => self.set_focused(*focused),
-            WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
-                if let Some(key) = key_code(event.physical_key, &event.logical_key) {
-                    self.queue_key(key, event.state.is_pressed());
-                }
-            }
+            WindowEvent::KeyboardInput { event, .. } => self.queue_keyboard_input(
+                event.physical_key,
+                &event.logical_key,
+                event.state,
+                event.repeat,
+            ),
             WindowEvent::MouseInput { state, button, .. } => {
                 self.feed_button(*button, state.is_pressed(), None);
             }
@@ -767,6 +757,29 @@ impl Input {
             }
             _ => {}
         }
+    }
+
+    fn queue_keyboard_input(
+        &mut self,
+        physical: PhysicalKey,
+        logical: &Key,
+        state: ElementState,
+        repeat: bool,
+    ) {
+        if repeat {
+            return;
+        }
+        let key = match physical {
+            PhysicalKey::Code(key) => key,
+            // Only the system Back button stands in for Escape.
+            PhysicalKey::Unidentified(NativeKeyCode::Android(4))
+                if *logical == Key::Named(NamedKey::BrowserBack) =>
+            {
+                KeyCode::Escape
+            }
+            PhysicalKey::Unidentified(_) => return,
+        };
+        self.queue_key(key, state.is_pressed());
     }
 
     /// Feed a physical keyboard transition, for window adapters and scripted input.
@@ -1238,12 +1251,46 @@ fn letting_go_of_command_in_a_mac_browser_releases_the_other_keys() {
 
 #[test]
 fn androids_back_acts_as_escape() {
-    use winit::keyboard::NativeKeyCode;
-    let unknown = PhysicalKey::Unidentified(NativeKeyCode::Android(4));
+    use ElementState::{Pressed, Released};
+    let mut input = Input::default();
+    input
+        .load_actions(&DataPath::from_bytes(
+            "back.json",
+            br#"{"contexts":{"menu":{"actions":{
+                "close":{"kind":"button","bindings":[
+                    {"device":"keyboard_mouse","control":"Escape"}
+                ]},
+                "back":{"kind":"button","bindings":[
+                    {"device":"keyboard_mouse","control":"BrowserBack"}
+                ]}
+            }}}}"#
+                .as_slice(),
+            0,
+        ))
+        .unwrap();
+    let close = input.action("close");
     let back = Key::Named(NamedKey::BrowserBack);
-    assert_eq!(key_code(unknown, &back), Some(KeyCode::Escape));
-    assert_eq!(key_code(unknown, &Key::Named(NamedKey::GoHome)), None);
-    // A keyboard's own Back key keeps its place.
-    let key = PhysicalKey::Code(KeyCode::BrowserBack);
-    assert_eq!(key_code(key, &back), Some(KeyCode::BrowserBack));
+    let android = PhysicalKey::Unidentified(NativeKeyCode::Android(4));
+    let linux = PhysicalKey::Unidentified(NativeKeyCode::Xkb(158));
+
+    // A window key event has private fields, so feed its parts.
+    input.queue_keyboard_input(linux, &back, Pressed, false);
+    input.queue_keyboard_input(android, &Key::Named(NamedKey::GoHome), Pressed, false);
+    input.queue_keyboard_input(android, &back, Pressed, true);
+    input.queue_keyboard_input(
+        PhysicalKey::Code(KeyCode::BrowserBack),
+        &back,
+        Pressed,
+        false,
+    );
+    input.sample(FrameTime::default());
+    assert_eq!(input.state().pressed(close), 0);
+    assert_eq!(input.state().pressed(input.action("back")), 1);
+
+    input.queue_keyboard_input(android, &back, Pressed, false);
+    input.sample(FrameTime::default());
+    assert_eq!(input.state().pressed(close), 1);
+    input.queue_keyboard_input(android, &back, Released, false);
+    input.sample(FrameTime::default());
+    assert_eq!(input.state().released(close), 1);
 }
