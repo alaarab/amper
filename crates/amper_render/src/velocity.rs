@@ -5,6 +5,7 @@ use crate::{
     CameraEffects,
     geometry::{entry, texture, uniform},
 };
+use std::sync::OnceLock;
 use wgpu::util::DeviceExt;
 
 impl crate::Scene {
@@ -264,6 +265,152 @@ struct Params {
     blur: [f32; 4],
 }
 
+/// What the camera effects need at any size, made at their first use. All of it depends on the
+/// preset only, and a renderer keeps its preset. A resize or a switch off and on compiles
+/// nothing again.
+#[derive(Default)]
+pub(super) struct Pipelines {
+    inputs: OnceLock<(BindGroupLayout, Sampler)>,
+    temporal: OnceLock<RenderPipeline>,
+    spatial: OnceLock<RenderPipeline>,
+    gather: OnceLock<RenderPipeline>,
+    tiles: OnceLock<RenderPipeline>,
+    vectors: OnceLock<RenderPipeline>,
+}
+
+impl Pipelines {
+    /// The layout and sampler every pass shares.
+    fn inputs(&self, d: &Device) -> &(BindGroupLayout, Sampler) {
+        self.inputs.get_or_init(|| {
+            let float = |binding| texture(binding, TextureSampleType::Float { filterable: true });
+            let layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
+                label: Some("lens"),
+                entries: &[
+                    uniform(0, ShaderStages::FRAGMENT),
+                    float(1),
+                    texture(2, TextureSampleType::Float { filterable: false }),
+                    float(3),
+                    float(4),
+                    float(6),
+                    entry(
+                        5,
+                        ShaderStages::FRAGMENT,
+                        BindingType::Sampler(SamplerBindingType::Filtering),
+                    ),
+                ],
+            });
+            let sampler = d.create_sampler(&SamplerDescriptor {
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                ..Default::default()
+            });
+            (layout, sampler)
+        })
+    }
+
+    /// The fullscreen pass drawn by the shader's `name` entry point.
+    fn pass(
+        &self,
+        slot: &OnceLock<RenderPipeline>,
+        ctx: PipelineCtx<'_>,
+        name: &str,
+        format: TextureFormat,
+    ) -> RenderPipeline {
+        let (layout, _) = self.inputs(ctx.device);
+        slot.get_or_init(|| {
+            let source = concat!(
+                include_str!("../shaders/fullscreen.wgsl"),
+                include_str!("../shaders/lens.wgsl")
+            );
+            crate::post::fullscreen(ctx, name, source, name, layout, format)
+        })
+        .clone()
+    }
+
+    /// The pass that draws moving objects into the motion vectors.
+    fn vectors(&self, ctx: PipelineCtx<'_>) -> RenderPipeline {
+        let d = ctx.device;
+        let (layout, _) = self.inputs(d);
+        self.vectors
+            .get_or_init(|| {
+                let attributes = vertex_attr_array![
+                    1=>Float32x4, 2=>Float32x4, 3=>Float32x4, 4=>Float32x4,
+                    5=>Float32x4, 6=>Float32x4, 7=>Float32x4, 8=>Float32x4, 9=>Uint32x4
+                ];
+                let module = ctx.create_shader_module(ShaderModuleDescriptor {
+                    label: Some("object velocity"),
+                    source: ShaderSource::Wgsl(include_str!("../shaders/velocity.wgsl").into()),
+                });
+                ctx.create_render_pipeline(
+                    crate::pipeline_stats::PipelineOrigin::Post,
+                    &RenderPipelineDescriptor {
+                        label: Some("object velocity"),
+                        layout: Some(&d.create_pipeline_layout(&PipelineLayoutDescriptor {
+                            label: None,
+                            bind_group_layouts: &[
+                                Some(layout),
+                                Some(&d.create_bind_group_layout(&BindGroupLayoutDescriptor {
+                                    label: Some("velocity joints"),
+                                    entries: &[BindGroupLayoutEntry {
+                                        visibility: ShaderStages::VERTEX,
+                                        ..texture(0, TextureSampleType::Float { filterable: false })
+                                    }],
+                                })),
+                            ],
+                            immediate_size: 0,
+                        })),
+                        vertex: VertexState {
+                            module: &module,
+                            entry_point: Some("project"),
+                            compilation_options: Default::default(),
+                            buffers: &[
+                                Some(VertexBufferLayout {
+                                    array_stride: size_of::<amper_assets::Vertex>() as u64,
+                                    step_mode: VertexStepMode::Vertex,
+                                    attributes: &[
+                                        vertex_attr_array![0=>Float32x3][0],
+                                        VertexAttribute {
+                                            shader_location: 10,
+                                            offset: 24,
+                                            format: VertexFormat::Uint8x4,
+                                        },
+                                        VertexAttribute {
+                                            shader_location: 11,
+                                            offset: 28,
+                                            format: VertexFormat::Unorm8x4,
+                                        },
+                                    ],
+                                }),
+                                Some(VertexBufferLayout {
+                                    array_stride: size_of::<Transform>() as u64,
+                                    step_mode: VertexStepMode::Instance,
+                                    attributes: &attributes,
+                                }),
+                                Some(VertexBufferLayout {
+                                    array_stride: size_of::<amper_assets::Vertex>() as u64,
+                                    step_mode: VertexStepMode::Vertex,
+                                    attributes: &vertex_attr_array![12=>Float32x3],
+                                }),
+                            ],
+                        },
+                        fragment: Some(FragmentState {
+                            module: &module,
+                            entry_point: Some("velocity"),
+                            compilation_options: Default::default(),
+                            targets: &[Some(TextureFormat::Rgba16Float.into())],
+                        }),
+                        primitive: Default::default(),
+                        depth_stencil: None,
+                        multisample: Default::default(),
+                        multiview_mask: None,
+                        cache: ctx.cache,
+                    },
+                )
+            })
+            .clone()
+    }
+}
+
 pub(super) struct Lens {
     pub index: usize,
     pub output: [u32; 2],
@@ -345,35 +492,17 @@ impl Lens {
         let resolved = alloc("lens", t.size, fmt);
         let scaled = (effects.spatial_upscale && output != t.size)
             .then(|| alloc("spatial reconstruction", output, fmt));
-        let float = |binding| texture(binding, TextureSampleType::Float { filterable: true });
-        let layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("lens"),
-            entries: &[
-                uniform(0, ShaderStages::FRAGMENT),
-                float(1),
-                texture(2, TextureSampleType::Float { filterable: false }),
-                float(3),
-                float(4),
-                float(6),
-                entry(
-                    5,
-                    ShaderStages::FRAGMENT,
-                    BindingType::Sampler(SamplerBindingType::Filtering),
-                ),
-            ],
-        });
-        let source = concat!(
-            include_str!("../shaders/fullscreen.wgsl"),
-            include_str!("../shaders/lens.wgsl")
-        );
-        let pipeline =
-            |name, format| crate::post::fullscreen(ctx, name, source, name, &layout, format);
-        let temporal = taa.then(|| pipeline("temporal", TextureFormat::Rgba16Float));
-        let spatial = scaled.as_ref().map(|_| pipeline("spatial", fmt));
-        let gather = pipeline("gather_lens", fmt);
+        let pipelines = &r.camera_pipelines;
+        let pass = |slot, name, format| pipelines.pass(slot, ctx, name, format);
+        let temporal =
+            taa.then(|| pass(&pipelines.temporal, "temporal", TextureFormat::Rgba16Float));
+        let spatial = scaled
+            .as_ref()
+            .map(|_| pass(&pipelines.spatial, "spatial", fmt));
+        let gather = pass(&pipelines.gather, "gather_lens", fmt);
         let tiles = (effects.shutter_angle > 0.).then(|| {
             (
-                pipeline("motion_tiles", TextureFormat::Rgba16Float),
+                pass(&pipelines.tiles, "motion_tiles", TextureFormat::Rgba16Float),
                 alloc(
                     "shutter tiles",
                     t.size.map(|v| v.div_ceil(16)),
@@ -381,81 +510,8 @@ impl Lens {
                 ),
             )
         });
-        let vectors = motion.then(|| {
-            let attributes = vertex_attr_array![
-                1=>Float32x4, 2=>Float32x4, 3=>Float32x4, 4=>Float32x4,
-                5=>Float32x4, 6=>Float32x4, 7=>Float32x4, 8=>Float32x4, 9=>Uint32x4
-            ];
-            let module = ctx.create_shader_module(ShaderModuleDescriptor {
-                label: Some("object velocity"),
-                source: ShaderSource::Wgsl(include_str!("../shaders/velocity.wgsl").into()),
-            });
-            ctx.create_render_pipeline(
-                crate::pipeline_stats::PipelineOrigin::Post,
-                &RenderPipelineDescriptor {
-                    label: Some("object velocity"),
-                    layout: Some(&d.create_pipeline_layout(&PipelineLayoutDescriptor {
-                        label: None,
-                        bind_group_layouts: &[
-                            Some(&layout),
-                            Some(&d.create_bind_group_layout(&BindGroupLayoutDescriptor {
-                                label: Some("velocity joints"),
-                                entries: &[BindGroupLayoutEntry {
-                                    visibility: ShaderStages::VERTEX,
-                                    ..texture(0, TextureSampleType::Float { filterable: false })
-                                }],
-                            })),
-                        ],
-                        immediate_size: 0,
-                    })),
-                    vertex: VertexState {
-                        module: &module,
-                        entry_point: Some("project"),
-                        compilation_options: Default::default(),
-                        buffers: &[
-                            Some(VertexBufferLayout {
-                                array_stride: size_of::<amper_assets::Vertex>() as u64,
-                                step_mode: VertexStepMode::Vertex,
-                                attributes: &[
-                                    vertex_attr_array![0=>Float32x3][0],
-                                    VertexAttribute {
-                                        shader_location: 10,
-                                        offset: 24,
-                                        format: VertexFormat::Uint8x4,
-                                    },
-                                    VertexAttribute {
-                                        shader_location: 11,
-                                        offset: 28,
-                                        format: VertexFormat::Unorm8x4,
-                                    },
-                                ],
-                            }),
-                            Some(VertexBufferLayout {
-                                array_stride: size_of::<Transform>() as u64,
-                                step_mode: VertexStepMode::Instance,
-                                attributes: &attributes,
-                            }),
-                            Some(VertexBufferLayout {
-                                array_stride: size_of::<amper_assets::Vertex>() as u64,
-                                step_mode: VertexStepMode::Vertex,
-                                attributes: &vertex_attr_array![12=>Float32x3],
-                            }),
-                        ],
-                    },
-                    fragment: Some(FragmentState {
-                        module: &module,
-                        entry_point: Some("velocity"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(TextureFormat::Rgba16Float.into())],
-                    }),
-                    primitive: Default::default(),
-                    depth_stencil: None,
-                    multisample: Default::default(),
-                    multiview_mask: None,
-                    cache: gpu.cache,
-                },
-            )
-        });
+        let vectors = motion.then(|| pipelines.vectors(ctx));
+        let (layout, sampler) = pipelines.inputs(d).clone();
         Self {
             index: 0,
             output,
@@ -481,11 +537,7 @@ impl Lens {
                 mapped_at_creation: false,
             }),
             layout,
-            sampler: d.create_sampler(&SamplerDescriptor {
-                mag_filter: FilterMode::Linear,
-                min_filter: FilterMode::Linear,
-                ..Default::default()
-            }),
+            sampler,
             temporal,
             gather,
             spatial,

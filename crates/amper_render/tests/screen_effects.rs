@@ -513,6 +513,9 @@ fn ssil_reuses_diffusion_pipelines() -> Result<(), Error> {
     ao.apply(&mut scene, [0.; 3]);
     assert!(capture(&gpu, &mut renderer, &scene, SceneOverlays::default())? == before);
     assert_eq!(renderer.pipeline_counts(), counts);
+    let overlays = SceneOverlays::default();
+    capture_size(&gpu, &mut renderer, &scene, overlays, 0., [2 * SIDE, SIDE])?;
+    assert_eq!(renderer.pipeline_counts(), counts, "a resize compiles none");
     Ok(())
 }
 
@@ -2149,6 +2152,69 @@ fn camera_effect_images() -> Result<(), Error> {
         images.push(scaled);
         if let Ok(dir) = std::env::var("AMPER_LENS_CAPTURE") {
             std::fs::write(format!("{dir}/{preset:?}.rgba"), images.concat())?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn camera_effects_compile_once_across_sizes_and_switches() -> Result<(), Error> {
+    use amper_render::CameraEffects;
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    unlit(
+        &mut setup,
+        "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }",
+    );
+    let scene = bars(0.);
+    let shot = |r: &mut Renderer, size| {
+        capture_scaled::<false>(
+            &gpu,
+            r,
+            &scene,
+            SceneOverlays::default(),
+            0.,
+            size,
+            (Vec3::ZERO, 0.625),
+        )
+    };
+    let focus = CameraEffects {
+        dof: Some(Default::default()),
+        ..Default::default()
+    };
+    let all = CameraEffects {
+        taa: true,
+        shutter_angle: 180.,
+        spatial_upscale: true,
+        sharpening: 0.3,
+        ..focus
+    };
+    for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+        let build = || -> Result<_, Error> {
+            let mut r = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+            r.set_camera_effects(all);
+            Ok(r)
+        };
+        let mut r = build()?;
+        shot(&mut r, [SIDE; 2])?;
+        let counts = r.pipeline_counts();
+        let wide = [2 * SIDE, SIDE];
+        let resized = shot(&mut r, wide)?;
+        assert_eq!(r.pipeline_counts(), counts, "resize on {preset:?}");
+        assert!(
+            resized == shot(&mut build()?, wide)?,
+            "a resized view draws what a new one draws on {preset:?}"
+        );
+        for effects in [CameraEffects::default(), focus, Default::default(), all] {
+            r.set_camera_effects(effects);
+            shot(&mut r, wide)?;
+            assert_eq!(
+                r.camera_texture_bytes() == 0,
+                effects == Default::default(),
+                "only a switch off frees the textures"
+            );
+            assert_eq!(r.pipeline_counts(), counts, "switch on {preset:?}");
         }
     }
     Ok(())
