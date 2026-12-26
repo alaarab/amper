@@ -14,8 +14,8 @@ change a JSON key.
 - Render targets and the main view share the texture of the same sky panorama. Each converted and kept its own copy, up
   to 64 MiB on High.
 - Browser builds no longer warn that a shared sky panorama cannot cross threads.
-- A gradient or physical sky whose colours fade spreads its reflections and ambient light over six frames, like a moving
-  sun. It baked them completely in each frame. Another sky and large steps still show at once.
+- As a gradient or physical sky fades, the background changes immediately while reflections, ambient light and the
+  sky’s contribution to fog colour update together every six frames.
 - A large colour jump between frames now updates sky lighting immediately even when a fade reverses.
 - The sky fade test now checks that both gradient and physical skies change the ambient light.
 

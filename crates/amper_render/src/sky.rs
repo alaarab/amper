@@ -963,9 +963,15 @@ mod tests {
             let initial = pass.sh;
             let group = pass.group.clone();
             for frame in 1..=20 {
+                let fog_light = pass.sh[0];
                 show(&mut pass, sky(0.5 + frame as f32 * 0.01));
                 let faces = pass.pending.as_ref().map_or(6, |bake| bake.face);
                 assert_eq!(faces, (frame - 1) % 6 + 1, "frame {frame}");
+                if faces == 6 {
+                    assert_ne!(pass.sh[0], fog_light, "fog picks up the completed bake");
+                } else {
+                    assert_eq!(pass.sh[0], fog_light, "fog keeps the last complete bake");
+                }
                 if let Some((_, beta)) = &pass.table {
                     let live = Model::new(
                         Source {
