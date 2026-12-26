@@ -223,7 +223,7 @@ fn play(seed: u32) -> Result<u64, Error> {
             fixed: true,
         };
         clocks.begin(time);
-        let hooks = (seed % 3 > 0).then_some(&mut game as &mut dyn PoseHooks);
+        let hooks = (!seed.is_multiple_of(3)).then_some(&mut game as &mut dyn PoseHooks);
         anim.update_with_hooks(time, &clocks, &mut palettes, hooks);
         clocks.end_frame();
         for unit in &mut units {
