@@ -15,6 +15,8 @@ change a JSON key.
 - Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
 - At text quality Medium and High, a style with a `weight` and `[b]` in rich text draw a variable font at that weight.
   The letters had the spacing of the bold and the shape of the regular weight.
+- A name given with `Ui::load_font_as` always plays the file it was loaded from, also when two files share their
+  family, weight and style. The width of a face counts too, and loading a name again repoints it in that case as well.
 
 ## [0.3.25] - 2026-12-26
 

@@ -246,7 +246,7 @@ impl Text {
         {
             paragraph.owner = Arc::downgrade(&self.owner);
             let mut layout = Layout::default();
-            let primary = attributes(&self.aliases, &paragraph.font);
+            let primary = attributes(self.fonts.db(), &self.aliases, &paragraph.font, None, None);
             let size = paragraph.pixels.max(1) as f32;
             let metrics = |px: f32| Metrics::new(px, px * 1.25 * (1. + paragraph.leading));
             self.shaping.set_metrics(metrics(size));
@@ -260,16 +260,16 @@ impl Text {
                     s,
                     &paragraph.font,
                     &paragraph.fallbacks,
-                    |name| {
-                        let mut attrs = attributes(&self.aliases, name)
-                            .metadata(i)
-                            .font_features(paragraph.features.clone());
-                        if ink.bold {
-                            attrs = attrs.weight(fontdb::Weight::BOLD)
-                        }
-                        if ink.italic {
-                            attrs = attrs.style(fontdb::Style::Italic)
-                        }
+                    |db, name| {
+                        let mut attrs = attributes(
+                            db,
+                            &self.aliases,
+                            name,
+                            ink.bold.then_some(fontdb::Weight::BOLD),
+                            ink.italic.then_some(fontdb::Style::Italic),
+                        )
+                        .metadata(i)
+                        .font_features(paragraph.features.clone());
                         if let Some(px) = ink.size {
                             attrs = attrs.metrics(metrics(px as f32))
                         }

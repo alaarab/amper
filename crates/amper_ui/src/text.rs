@@ -417,7 +417,10 @@ pub(crate) struct Text {
 struct Face {
     id: fontdb::ID,
     family: String,
+    /// A family name that no other face has, if one loaded earlier is the same in all below.
+    own: Option<String>,
     weight: fontdb::Weight,
+    stretch: fontdb::Stretch,
     style: fontdb::Style,
 }
 
@@ -449,11 +452,20 @@ impl Default for Text {
 /// What a style's `font` selects: a name the game registered, a loaded family (with a
 /// ` Semibold` or ` Bold` suffix for its weight), or the default face for no name. A name
 /// that matches nothing falls back to the default face in shaping.
-fn attributes<'a>(aliases: &'a IdMap<String, Face>, family: &'a str) -> Attrs<'a> {
-    if let Some(face) = aliases.get(family) {
+/// `weight` and `slant` replace those of the face.
+fn attributes<'a>(
+    db: &fontdb::Database,
+    aliases: &'a IdMap<String, Face>,
+    family: &'a str,
+    weight: Option<fontdb::Weight>,
+    slant: Option<fontdb::Style>,
+) -> Attrs<'a> {
+    let role = aliases.get(family);
+    let mut attrs = if let Some(face) = role {
         Attrs::new()
             .family(Family::Name(&face.family))
             .weight(face.weight)
+            .stretch(face.stretch)
             .style(face.style)
     } else if let Some(family) = family.strip_suffix(" Semibold") {
         Attrs::new()
@@ -467,7 +479,31 @@ fn attributes<'a>(aliases: &'a IdMap<String, Face>, family: &'a str) -> Attrs<'a
         Attrs::new().family(Family::Name(family))
     } else {
         Attrs::new().family(Family::SansSerif)
+    };
+    attrs.weight = weight.unwrap_or(attrs.weight);
+    attrs.style = slant.unwrap_or(attrs.style);
+    // The family may have a bold or italic cut for what was asked. Without one the role keeps
+    // its own face and not the equal one.
+    if let Some(face) = role
+        && let Some(own) = &face.own
+        && best_match(db, &attrs)
+            .and_then(|id| db.face(id))
+            .is_some_and(|best| {
+                (best.weight, best.stretch, best.style) == (face.weight, face.stretch, face.style)
+            })
+    {
+        attrs.family = Family::Name(own);
     }
+    attrs
+}
+
+fn best_match(db: &fontdb::Database, attrs: &Attrs<'_>) -> Option<fontdb::ID> {
+    db.query(&fontdb::Query {
+        families: &[attrs.family],
+        weight: attrs.weight,
+        stretch: attrs.stretch,
+        style: attrs.style,
+    })
 }
 
 fn fallback_spans<'a, 't>(
@@ -476,11 +512,11 @@ fn fallback_spans<'a, 't>(
     text: &'t str,
     family: &'a str,
     fallbacks: &'a [String],
-    attrs: impl Fn(&'a str) -> Attrs<'a>,
+    attrs: impl Fn(&fontdb::Database, &'a str) -> Attrs<'a>,
     spans: &mut Vec<(&'t str, Attrs<'a>)>,
 ) {
     if fallbacks.is_empty() {
-        spans.push((text, attrs(family)));
+        spans.push((text, attrs(fonts.db(), family)));
         return;
     }
     // Keep combining sequences together and coalesce adjacent clusters so
@@ -507,13 +543,13 @@ fn fallback_spans<'a, 't>(
             .map_or(family, |(name, _)| *name);
         if current != selected {
             if start < i {
-                spans.push((&text[start..i], attrs(current)));
+                spans.push((&text[start..i], attrs(fonts.db(), current)));
             }
             start = i;
             current = selected;
         }
     }
-    spans.push((&text[start..], attrs(current)));
+    spans.push((&text[start..], attrs(fonts.db(), current)));
 }
 
 impl Text {
@@ -616,9 +652,37 @@ impl Text {
         if name.is_empty() {
             return Err(path.error("a font needs a name"));
         }
-        let face = self.load_face(path)?;
+        let mut face = self.load_face(path)?;
+        self.name_equal_face(&mut face);
         self.aliases.insert(name.to_owned(), face);
         Ok(())
+    }
+
+    /// Gives the face a family name of its own as well if a style would find another one that
+    /// was loaded before, with the same family, width, weight and slant.
+    fn name_equal_face(&mut self, face: &mut Face) {
+        let db = self.fonts.db_mut();
+        let attrs = Attrs::new()
+            .family(Family::Name(&face.family))
+            .weight(face.weight)
+            .stretch(face.stretch)
+            .style(face.style);
+        if best_match(db, &attrs) == Some(face.id) {
+            return;
+        }
+        let Some(mut info) = db.face(face.id).cloned() else {
+            return;
+        };
+        // Another role may have named this face already. The zero marks such names.
+        if let Some((own, _)) = info.families.iter().find(|(name, _)| name.contains('\0')) {
+            face.own = Some(own.clone());
+            return;
+        }
+        let own = format!("{}\0{}", face.family, db.len());
+        info.families.push((own.clone(), fontdb::Language::Unknown));
+        db.remove_face(face.id);
+        face.id = db.push_face_info(info);
+        face.own = Some(own);
     }
 
     pub(crate) fn load_font(&mut self, path: &DataPath) -> Result<(), Error> {
@@ -648,7 +712,9 @@ impl Text {
             Some(Face {
                 id: *first,
                 family: face.families.first()?.0.clone(),
+                own: None,
                 weight: face.weight,
+                stretch: face.stretch,
                 style: face.style,
             })
         }) else {
@@ -705,15 +771,18 @@ impl Text {
         } else {
             Wrap::None
         });
-        let attrs = |name| {
-            let mut face = attributes(&self.aliases, name);
-            if let Some(weight) = style.weight {
-                face.weight = fontdb::Weight(weight);
-            }
-            face.letter_spacing(spacing / size)
-                .font_features(style.features.clone())
+        let attrs = |db: &fontdb::Database, name| {
+            attributes(
+                db,
+                &self.aliases,
+                name,
+                style.weight.map(fontdb::Weight),
+                None,
+            )
+            .letter_spacing(spacing / size)
+            .font_features(style.features.clone())
         };
-        let primary = attrs(&style.family);
+        let primary = attrs(self.fonts.db(), &style.family);
         if style.fallbacks.is_empty() {
             self.shaping
                 .set_text(text, &primary, Shaping::Advanced, None);
@@ -1970,6 +2039,59 @@ mod tests {
                 "case {i}"
             );
         }
+    }
+
+    #[test]
+    fn roles_play_their_own_file_of_one_family() {
+        let regular = crate::test_font("Inter-Regular.ttf")
+            .read()
+            .unwrap()
+            .into_owned();
+        let record = regular.windows(4).position(|tag| tag == b"OS/2").unwrap();
+        let start: [u8; 4] = regular[record + 8..record + 12].try_into().unwrap();
+        let start = u32::from_be_bytes(start) as usize;
+        // The width class, or the weight class, of a copy.
+        let copy = |field: usize, value: u16| {
+            let mut data = regular.clone();
+            data[start + field..start + field + 2].copy_from_slice(&value.to_be_bytes());
+            data
+        };
+        let mut other = regular.clone();
+        other.push(0);
+        let mut text = Text::default();
+        let load = |text: &mut Text, role: &str, data: Vec<u8>| {
+            text.load_font_as(role, &DataPath::from_bytes(role.to_owned(), data, 0))
+                .unwrap();
+            text.aliases[role].id
+        };
+        let drawn = |text: &mut Text, role: &str, weight| {
+            let style = FontStyle {
+                family: role.into(),
+                weight,
+                ..Default::default()
+            };
+            let digit = text.ascii(b'A', &style, TextSize::new(20, 1.25)).unwrap();
+            digit.glyph.unwrap().key.font_id
+        };
+        let body = load(&mut text, "body", regular.clone());
+        let narrow = load(&mut text, "narrow", copy(6, 3));
+        let same = load(&mut text, "same", other.clone());
+        for (role, id) in [("body", body), ("narrow", narrow), ("same", same)] {
+            assert_eq!(drawn(&mut text, role, None), id, "{role}");
+            assert_eq!(drawn(&mut text, role, Some(700)), id, "{role} in bold");
+        }
+        assert!(body != narrow && body != same && narrow != same);
+
+        // A bold cut of the family still serves all of its roles.
+        let bold = load(&mut text, "bold", copy(4, 700));
+        for role in ["body", "same", "bold"] {
+            assert_eq!(drawn(&mut text, role, Some(700)), bold, "{role}");
+        }
+        assert_eq!(drawn(&mut text, "same", None), same);
+
+        let moved = load(&mut text, "body", other);
+        assert_ne!(moved, body);
+        assert_eq!(drawn(&mut text, "body", None), moved);
     }
 
     #[test]
