@@ -239,6 +239,11 @@ impl Table {
                     Some(value) => {
                         c.has[row] = c.scene.set(row, value);
                         if c.has[row] {
+                            // A private column can have changed since we last published it.
+                            // Keep the other rows when the inspector exposes one of them.
+                            if same && !dirty {
+                                c.rules.read(world, &self.list, &c.field)?;
+                            }
                             c.rules.set(row, value);
                             dirty = true;
                         }

@@ -588,3 +588,30 @@ fn tick_overflow_rejects_the_step() {
     assert_eq!((rules.world().hash(), scene.entities), before);
     assert!(host.1.is_empty());
 }
+
+#[test]
+fn exposing_one_field_keeps_the_other_rows_private_values() {
+    let source = RULES.replace(
+        "s.heat += Amper.random(world.scene, s.thing)",
+        "s.heat += 1",
+    );
+    let (_folder, mut rules, mut scene) = setup(&source);
+    scene
+        .entities
+        .insert("twin".into(), scene.entities["ship"].clone());
+    let mut host = Player::default();
+    rules.tick(&mut scene, &mut host).unwrap();
+    scene
+        .entities
+        .get_mut("ship")
+        .unwrap()
+        .components
+        .get_mut("Ship")
+        .unwrap()
+        .extend(rules.component("Ship", &["heat"]).unwrap());
+    rules.tick(&mut scene, &mut host).unwrap();
+    assert_eq!(
+        rules.world().read::<f64>("ships", "heat").unwrap(),
+        [1., 2.]
+    );
+}
