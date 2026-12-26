@@ -6177,6 +6177,47 @@ mod skin_tests {
     }
 
     #[test]
+    fn numbers_rise_and_shrink_unless_motion_is_reduced_and_always_fade() {
+        let mut ui = Ui::default();
+        ui.load_font_as("display", &font("Inter-Regular.ttf"))
+            .unwrap();
+        let mut draw = |reduce: bool| {
+            ui.set_reduce_motion(reduce);
+            [0., 0.5, 0.9].map(|age| {
+                ui.world().number_with(
+                    glam::Vec3::ZERO,
+                    &crate::Number {
+                        value: 8,
+                        color: [1.; 3],
+                        scale: 1.,
+                    },
+                    crate::NumberOptions {
+                        age: Some(age),
+                        ..Default::default()
+                    },
+                );
+                frame(&mut ui, 0.);
+                assert_eq!(ui.paint.instances.len(), 1);
+                let digit = &ui.paint.instances[0];
+                (digit.bounds(), digit.colour()[3])
+            })
+        };
+        let [start, middle, end] = draw(false);
+        let width = |[left, _, right, _]: [f32; 4]| right - left;
+        assert!(width(start.0) > width(middle.0), "it pops at first");
+        assert!(
+            start.0[3] > middle.0[3] && middle.0[3] > end.0[3],
+            "it rises"
+        );
+        assert!(middle.1 > end.1, "it fades");
+
+        let [start, middle, end] = draw(true);
+        assert_eq!(start.0, middle.0);
+        assert_eq!(middle.0, end.0);
+        assert!(middle.1 > end.1, "it still fades");
+    }
+
+    #[test]
     fn screen_and_numbers_share_a_theme_text_style() {
         let mut ui = Ui::default();
         ui.load_font_as("display", &font("Inter-Regular.ttf"))
