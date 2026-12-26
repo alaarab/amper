@@ -478,8 +478,12 @@ fn new_generated_geometry_shows_at_once_when_the_upload_budget_is_spent() -> Res
     scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
     scene.mesh(page, at(0.0, 0.0), &Look::default());
     stage.assets.publish_terrain(page, square(0.3));
-    let first = stage.shoot(&scene, Vec3::ZERO)?.brightness(0.0, 0.15);
-    assert!(first < 16.0, "the page is drawn: {first}");
+    let first = stage.shoot(&scene, Vec3::ZERO)?;
+    let centre = first.brightness(0.0, 0.15);
+    assert!(centre < 16.0, "the page is drawn: {centre}");
+    // The old page covers this strip on the sunward side. The smaller one leaves it lit.
+    let edge = first.brightness(-0.25, 0.03);
+    assert!(edge < 16.0, "the original page covers the strip: {edge}");
 
     // Another model comes first and spends the budget. The page has a new version.
     scene.clear();
@@ -488,8 +492,11 @@ fn new_generated_geometry_shows_at_once_when_the_upload_budget_is_spent() -> Res
     scene.mesh(page, at(0.0, 0.0), &Look::default());
     stage.assets.publish_terrain(other, square(0.3));
     stage.assets.publish_terrain(page, square(0.2));
-    let second = stage.shoot(&scene, Vec3::ZERO)?.brightness(0.0, 0.15);
-    assert!(second < 16.0, "the page does not vanish: {second}");
+    let second = stage.shoot(&scene, Vec3::ZERO)?;
+    let centre = second.brightness(0.0, 0.15);
+    assert!(centre < 16.0, "the page does not vanish: {centre}");
+    let edge = second.brightness(-0.25, 0.03);
+    assert!(edge > 240.0, "the new page exposes the strip: {edge}");
     Ok(())
 }
 
