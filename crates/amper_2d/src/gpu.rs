@@ -127,9 +127,14 @@ impl Renderer2D {
         if let Some(buffer) = smaller {
             buffer.destroy();
         }
+        // Leave some room, so a batch that grows a little each frame keeps its buffer.
+        let step = (size.next_power_of_two() / 8).max(256);
+        let room = size
+            .next_multiple_of(step)
+            .min(device.limits().max_buffer_size);
         device.create_buffer(&BufferDescriptor {
             label: Some("Canvas upload"),
-            size,
+            size: room,
             usage: BufferUsages::COPY_SRC | BufferUsages::MAP_WRITE,
             mapped_at_creation: true,
         })
@@ -380,14 +385,20 @@ mod tests {
         let mut renderer = Renderer2D::new(&device, format, &atlas, &atlas);
         let targets =
             [0, 1].map(|_| texture(TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC));
-        let mut canvas = Canvas::new(Vec2::ONE);
-        canvas.layer(CanvasLayer::default()).line(
-            Affine2::IDENTITY,
-            -Vec2::X,
-            Vec2::X,
-            2.,
-            [1.; 4],
-        );
+        // A small batch follows a large one, and one that grew a little follows that.
+        let mut canvases = [100, 1, 101].map(|quads| {
+            let mut canvas = Canvas::new(Vec2::ONE);
+            for _ in 0..quads {
+                canvas.layer(CanvasLayer::default()).line(
+                    Affine2::IDENTITY,
+                    -Vec2::X,
+                    Vec2::X,
+                    2.,
+                    [1.; 4],
+                );
+            }
+            canvas
+        });
         let read = device.create_buffer(&BufferDescriptor {
             label: None,
             size: 8,
@@ -396,6 +407,7 @@ mod tests {
         });
         let mut first = Vec::new();
         for frame in 0..100 {
+            let canvas = &mut canvases[frame % 3];
             let mut encoder = device.create_command_encoder(&Default::default());
             for (index, target) in targets.iter().enumerate() {
                 canvas.ambient = if index == 0 {
@@ -409,7 +421,7 @@ mod tests {
                     &mut encoder,
                     &target.create_view(&Default::default()),
                     LoadOp::Clear(Color::BLACK),
-                    &mut canvas,
+                    canvas,
                 );
                 encoder.copy_texture_to_buffer(
                     target.as_image_copy(),
