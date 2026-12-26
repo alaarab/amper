@@ -413,7 +413,7 @@ pub struct SimCx<'a> {
     /// Startup pipeline readiness. Read-only and never blocks.
     pub render: &'a RenderStatus,
     /// The previous frame's trace row (per-phase CPU time, draws, instances) while frame tracing is on: the
-    /// window shell's `--trace` or `?trace`, or a headless `trace_capacity`. `None` when tracing is off.
+    /// window shell's `--trace`, `AMPER_TRACE` or `?trace`, or a headless `trace_capacity`. `None` when tracing is off.
     pub previous: Option<&'a FrameRow>,
 }
 
