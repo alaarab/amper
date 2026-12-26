@@ -7,7 +7,7 @@ change a JSON key.
 
 ## [0.3.26] - 2026-12-26
 
-One repair for iPhone and iPad since 0.3.25. Nothing else changed.
+Two repairs for iPhone and iPad since 0.3.25. Nothing else changed.
 
 ### Upgrading from 0.3.25
 
@@ -15,11 +15,15 @@ One repair for iPhone and iPad since 0.3.25. Nothing else changed.
   as they are. `TextHost` has two new methods, both with defaults.
 - Mark a sign-in form's fields with `autofill`: `username` and `password`, or `new_password` for each field of a
   password being chosen.
+- Remove a game's own correction of the sideways safe area. `Ui::safe_area` is in points: use
+  `ui.safe_area().physical(ui.scale_factor())` to compare it with pixels.
 
 ### Fixed
 
 - On iOS a password manager's login goes to the username and password fields it was meant for, also when the player
   moved between them, or when the login arrives after the password manager's sheet closed.
+- An iPhone held sideways always reports the camera's room at its sides. iOS 27.2 kept the insets of an upright phone in
+  a game that was sideways as it started.
 
 ## [0.3.25] - 2026-12-26
 

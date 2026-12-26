@@ -42,6 +42,7 @@ struct SignIn {
     username: SlotId,
     password: SlotId,
     status: SlotId,
+    area: String,
 }
 
 impl SignIn {
@@ -62,6 +63,7 @@ impl SignIn {
             username,
             password,
             status,
+            area: String::new(),
         })
     }
 }
@@ -72,6 +74,27 @@ impl Game for SignIn {
     fn present(&mut self, _: &mut PresentCx<'_>) {}
 
     fn ui(&mut self, cx: &mut UiCx<'_>) {
+        // The simulator check (ci/ios-autofill.sh) reads the safe area from this file.
+        let area = cx.ui.safe_area();
+        let [width, height] = cx.ui.viewport();
+        let area = format!(
+            "{} {} {} {} {}",
+            if width > height {
+                "sideways"
+            } else {
+                "upright"
+            },
+            area.top,
+            area.right,
+            area.bottom,
+            area.left
+        );
+        if area != self.area {
+            if let Some(path) = std::env::var_os("AMPER_SIGN_IN_AREA") {
+                let _ = std::fs::write(path, &area);
+            }
+            self.area = area;
+        }
         let model = cx.ui.model();
         let user = model.text(self.username).unwrap_or_default().to_owned();
         let chars = model

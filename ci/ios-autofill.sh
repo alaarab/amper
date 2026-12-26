@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Fill the sign_in sample's form from a stand-in password manager, with its sheet, on a fresh iPhone
-# simulator. Needs a Mac with Xcode and XcodeGen. Results, pictures and logs go to ios-autofill/.
+# simulator, and turn it to check the safe area. Needs a Mac with Xcode and XcodeGen. Results,
+# pictures and logs go to ios-autofill/.
 # Usage: ci/ios-autofill.sh [REV ...]   checks this checkout, then the same sample on each older REV
 # for comparison, where a failure is only reported.
 set -euo pipefail
@@ -62,7 +63,7 @@ failed=0
 for name in "${names[@]}"; do
   mkdir -p "$out/$name"
   xcrun simctl install "$udid" "$work/$name.app"
-  for test in testFillFromTheUsername testFillFromThePassword; do
+  for test in testMargins testFillFromTheUsername testFillFromThePassword; do
     if ! check "$test" "$out/$name"; then
       echo "$name $test: FAILED"
       [ "$name" != this ] || failed=1

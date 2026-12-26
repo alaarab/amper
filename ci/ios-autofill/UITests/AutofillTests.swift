@@ -62,6 +62,35 @@ final class AutofillTests: XCTestCase {
         game.terminate()
     }
 
+    /// The camera's room is at the top of an upright iPhone and beside a sideways one, however
+    /// the game was started.
+    func testMargins() {
+        let path = out + "/area.txt"
+        game.launchEnvironment["AMPER_SIGN_IN_AREA"] = path
+        for start in [UIDeviceOrientation.portrait, .landscapeLeft] {
+            try? FileManager.default.removeItem(atPath: path)
+            XCUIDevice.shared.orientation = start
+            sleep(2)
+            game.launch()
+            for held in [start, .landscapeRight, .portrait, .landscapeLeft] {
+                XCUIDevice.shared.orientation = held
+                sleep(4)
+                let sideways = held != .portrait
+                let got = (try? String(contentsOfFile: path, encoding: .utf8)) ?? "nothing"
+                let label = "started \(start.isPortrait ? "upright" : "sideways"), held \(held.rawValue)"
+                note("\(label): \(got)")
+                let part = got.split(separator: " ")
+                let edges = part.dropFirst().compactMap { Double($0) }
+                guard edges.count == 4 else { XCTFail(label); continue }
+                XCTAssertEqual(String(part[0]), sideways ? "sideways" : "upright", label)
+                XCTAssertEqual(edges[0] >= 44, !sideways, label)
+                XCTAssertEqual(edges[1] >= 44 && edges[3] >= 44, sideways, label)
+            }
+            game.terminate()
+        }
+        XCUIDevice.shared.orientation = .portrait
+    }
+
     /// Touches the game where it draws the field, as a player does.
     private func select(password: Bool) {
         let field = password ? game.secureTextFields.firstMatch : game.textFields.firstMatch
