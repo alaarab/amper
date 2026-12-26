@@ -69,8 +69,12 @@ mod mirror {
         /// Show `field` empty with the keyboard, and `partner` beside it (or hide the second
         /// field).
         fn focus(&mut self, field: &HostField<'_>, partner: Option<&HostField<'_>>);
-        /// Empty and hide the fields and drop the keyboard.
+        /// Empty and hide the fields and drop the keyboard. Called again on later frames for as
+        /// long as `holds_keyboard` says that it stayed.
         fn blur(&mut self);
+        /// Whether anything native holds the keyboard. The platform may refuse to drop it, hand
+        /// it to the partner field, or give it back after a system sheet or a pause.
+        fn holds_keyboard(&mut self) -> bool;
         /// Keep the fields over where the game draws them now.
         fn place(&mut self, field: Rect, partner: Option<Rect>);
         /// The field's text, when it changed since the last `write` or `changed` call:
@@ -142,7 +146,13 @@ mod mirror {
                 });
                 host.focus(&field, partner.as_ref());
             }
-            let Some(node) = focused else { return };
+            let Some(node) = focused else {
+                // Nothing is being edited, so nobody could close a keyboard that is still up.
+                if host.holds_keyboard() {
+                    host.blur();
+                }
+                return;
+            };
             host.place(
                 field_rect(ui, node),
                 self.partner.map(|partner| field_rect(ui, partner)),
@@ -256,6 +266,9 @@ mod tests {
         dismissed: bool,
         focused: Option<(Autofill, bool, Option<Autofill>)>,
         blurred: u32,
+        keyboard: bool,
+        /// How many times the platform still refuses to drop the keyboard.
+        refuses: u32,
     }
 
     impl Fake {
@@ -275,12 +288,21 @@ mod tests {
             self.text = Default::default();
             self.dirty = [false; 2];
             self.selection = (0, 0);
+            self.keyboard = true;
         }
         fn blur(&mut self) {
             self.blurred += 1;
+            if self.refuses > 0 {
+                self.refuses -= 1;
+            } else {
+                self.keyboard = false;
+            }
             self.focused = None;
             self.text = Default::default();
             self.dirty = [false; 2];
+        }
+        fn holds_keyboard(&mut self) -> bool {
+            self.keyboard
         }
         fn place(&mut self, _: Rect, _: Option<Rect>) {}
         fn changed(&mut self, partner: bool) -> Option<&str> {
@@ -479,6 +501,47 @@ mod tests {
         ui.input(crate::UiInput::Pointer(glam::Vec2::new(1000., 600.)));
         ui.input(crate::UiInput::Press);
         assert_eq!(ui.editing_node(), Some(pass));
+    }
+
+    #[test]
+    fn the_keyboard_goes_with_the_screen_of_its_field() {
+        for name in ["user", "pass"] {
+            let (mut ui, screen, mut input) = form(SIGN_IN);
+            let mut ime = HostIme::default();
+            let mut host = Fake::default();
+            ui.focus(ui.node(screen, name).unwrap());
+            ime.sync(&mut ui, &mut input, &mut host);
+            assert!(host.keyboard);
+            ui.pop(crate::LayerName::Menu);
+            ime.sync(&mut ui, &mut input, &mut host);
+            assert!(!host.keyboard);
+            for _ in 0..3 {
+                ime.sync(&mut ui, &mut input, &mut host);
+            }
+            assert_eq!(host.blurred, 1);
+        }
+    }
+
+    #[test]
+    fn a_keyboard_without_a_field_is_closed_until_it_is_gone() {
+        let (mut ui, screen, mut input) = form(SIGN_IN);
+        let mut ime = HostIme::default();
+        let mut host = Fake {
+            refuses: 2,
+            ..Default::default()
+        };
+        ui.focus(ui.node(screen, "user").unwrap());
+        ime.sync(&mut ui, &mut input, &mut host);
+        ui.pop(crate::LayerName::Menu);
+        for _ in 0..5 {
+            ime.sync(&mut ui, &mut input, &mut host);
+        }
+        assert!(!host.keyboard);
+        assert_eq!(host.blurred, 3);
+        // The platform gives the keyboard back, as after a system sheet or a pause.
+        host.keyboard = true;
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert!(!host.keyboard);
     }
 
     #[test]

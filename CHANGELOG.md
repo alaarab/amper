@@ -7,6 +7,11 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- On iOS the on-screen keyboard closes when nothing is being edited any more, also when iOS moved it to the form's
+  other field, refused to close it, or gave it back after a system sheet or a pause.
+
 ## [0.3.24] - 2026-12-25
 
 ### Changed

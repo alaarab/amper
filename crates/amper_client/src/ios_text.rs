@@ -68,6 +68,9 @@ impl TextHost for UiKit {
     fn blur(&mut self) {
         self.0.blur();
     }
+    fn holds_keyboard(&mut self) -> bool {
+        self.0.holds_keyboard()
+    }
     fn place(&mut self, field: Rect, partner: Option<Rect>) {
         self.0.place(rect(field), partner.map(rect));
     }
