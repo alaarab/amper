@@ -1,5 +1,8 @@
 //! Persistent instanced batches for indexed meshes. Mesh vertices are xyz positions.
-use crate::Preset;
+use crate::{
+    Preset,
+    pipeline_stats::{PipelineCollector, PipelineCtx, PipelineOrigin},
+};
 use glam::{Affine3A, Mat4, Vec3};
 use std::{collections::BTreeMap, ops::Range};
 use wgpu::{util::DeviceExt, *};
@@ -275,10 +278,12 @@ pub fn pipeline(
     preset: Preset,
     webgl: bool,
 ) -> RenderPipeline {
-    make_pipeline(device, format, depth, surface, preset, webgl, false)
+    let collector = PipelineCollector::default();
+    let ctx = PipelineCtx::new(device, &collector);
+    make_pipeline(ctx, format, depth, surface, preset, webgl, false)
 }
 fn make_pipeline(
-    device: &Device,
+    ctx: PipelineCtx<'_>,
     format: TextureFormat,
     depth: Option<TextureFormat>,
     surface: Surface,
@@ -305,7 +310,7 @@ fn make_pipeline(
             "const detail = 2;"
         },
     );
-    let shader = device.create_shader_module(ShaderModuleDescriptor {
+    let shader = ctx.create_shader_module(ShaderModuleDescriptor {
         label: Some("Scatter"),
         source: ShaderSource::Wgsl(source.into()),
     });
@@ -341,26 +346,29 @@ fn make_pipeline(
         compilation_options: Default::default(),
         targets: &[Some(target)],
     };
-    device.create_render_pipeline(&RenderPipelineDescriptor {
-        label: Some("Scatter"),
-        layout: None,
-        vertex,
-        fragment: Some(fragment),
-        primitive: Default::default(),
-        multisample: MultisampleState {
-            count: if scene_pass { preset.samples() } else { 1 },
-            ..Default::default()
+    ctx.create_render_pipeline(
+        PipelineOrigin::Vfx,
+        &RenderPipelineDescriptor {
+            label: Some("Scatter"),
+            layout: None,
+            vertex,
+            fragment: Some(fragment),
+            primitive: Default::default(),
+            multisample: MultisampleState {
+                count: if scene_pass { preset.samples() } else { 1 },
+                ..Default::default()
+            },
+            depth_stencil: depth.map(|format| DepthStencilState {
+                format,
+                depth_write_enabled: Some(!matches!(surface, Surface::Water)),
+                depth_compare: Some(CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: ctx.cache,
         },
-        depth_stencil: depth.map(|format| DepthStencilState {
-            format,
-            depth_write_enabled: Some(!matches!(surface, Surface::Water)),
-            depth_compare: Some(CompareFunction::LessEqual),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
+    )
 }
 
 /// Conservative occlusion against the current opaque view. Each tile holds its
@@ -472,18 +480,23 @@ impl SceneBatch {
             view: Mat4::IDENTITY,
         }
     }
-    fn resources(&self, device: &Device, s: &crate::SceneGpu<'_>) -> SceneState {
+    fn resources(&self, gpu: &crate::GpuCx<'_>, s: &crate::SceneGpu<'_>) -> SceneState {
+        let device = gpu.device;
         let preset = s.preset;
         let format = preset.color_format();
-        let pipeline = make_pipeline(
-            device,
-            format,
-            Some(s.depth_format),
-            self.surface,
-            preset,
-            false,
-            true,
-        );
+        // Only the snapshot and its bindings depend on the size.
+        let pipeline = match &self.state {
+            Some(old) if (old.key.1, old.key.2) == (preset, s.depth_format) => old.pipeline.clone(),
+            _ => make_pipeline(
+                PipelineCtx::with_cache(device, &gpu.collector, gpu.cache),
+                format,
+                Some(s.depth_format),
+                self.surface,
+                preset,
+                false,
+                true,
+            ),
+        };
         let uniform = |size| {
             device.create_buffer(&BufferDescriptor {
                 label: Some("MultiMesh frame"),
@@ -568,7 +581,7 @@ impl crate::PassContributor for SceneBatch {
         if self.state.as_ref().is_none_or(|state| {
             state.key != (s.size, s.preset, s.depth_format) || state.depth != *s.scene_depth
         }) {
-            self.state = Some(self.resources(gpu.device, s));
+            self.state = Some(self.resources(gpu, s));
         }
         let state = self.state.as_ref().unwrap();
         self.view = frame.view_projection;

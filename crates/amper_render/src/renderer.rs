@@ -352,6 +352,8 @@ pub struct Renderer {
     depth_copy: DepthCopy,
     world_ui_depth_layout: BindGroupLayout,
     camera_effects: crate::CameraEffects,
+    camera_pipelines: velocity::Pipelines,
+    diffusion_pipelines: Option<crate::post::DiffusionPipelines>,
     post: Post,
     output: TextureFormat,
     debug_present: Option<DebugPresent>,
@@ -1696,6 +1698,8 @@ impl Renderer {
             depth_copy,
             world_ui_depth_layout: WorldUiDepth::layout(device),
             camera_effects: setup.camera_effects,
+            camera_pipelines: Default::default(),
+            diffusion_pipelines: None,
             post,
             output,
             debug_present: None,
@@ -3903,11 +3907,12 @@ impl Renderer {
             });
         let targets = self.targets.as_mut().expect("targets allocated above");
         if diffuse && targets.diffusion.is_none() {
-            targets.diffusion = Some(crate::post::Diffusion::new(
-                ctx,
-                size,
-                self.reflections.as_ref().is_some_and(|r| r.samples_msaa()),
-            ));
+            // Reflections, like the preset, stay as the renderer was built.
+            let pipelines = self.diffusion_pipelines.get_or_insert_with(|| {
+                let preserve_tags = self.reflections.as_ref().is_some_and(|r| r.samples_msaa());
+                crate::post::DiffusionPipelines::new(ctx, preserve_tags)
+            });
+            targets.diffusion = Some(crate::post::Diffusion::new(ctx.device, size, pipelines));
         }
         if diffuse
             && let Some(sss) = &mut targets.diffusion
@@ -4048,7 +4053,7 @@ impl Renderer {
                 };
                 let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
                 clip_scene(&mut pass, size);
-                pass.set_pipeline(&sss.horizontal);
+                pass.set_pipeline(&sss.pipelines.horizontal);
                 pass.set_bind_group(0, bind, &[]);
                 pass.draw(0..3, 0..1);
                 total_draws += 1;
@@ -4060,7 +4065,7 @@ impl Renderer {
             };
             let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
             clip_scene(&mut pass, size);
-            pass.set_pipeline(&sss.pipeline);
+            pass.set_pipeline(&sss.pipelines.vertical);
             pass.set_bind_group(0, vertical_bind, &[]);
             pass.draw(0..3, 0..1);
             total_draws += 1;
