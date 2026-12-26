@@ -1157,7 +1157,9 @@ impl Renderer {
         }
         vfx.release_view_memory();
         for image in self.targets.values_mut() {
-            image.target.rest();
+            if let Some(target) = &mut image.target {
+                target.rest();
+            }
         }
         let _ = gpu.device.poll(PollType::Poll);
     }

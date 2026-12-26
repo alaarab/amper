@@ -3002,6 +3002,7 @@ mod tests {
                     frame.ui.unwrap().upload(&GpuCx::new(&device, &queue));
                     Ok(RenderSample {
                         presented,
+                        targets_done: true,
                         ..Default::default()
                     })
                 },
