@@ -27,7 +27,7 @@ use crate::{
         AssetDefaults, AssetUploadBudget, AssetUploads, GeometryFormat, GpuModel, GpuPrimitive,
         Instance, InstanceFilter, Layouts, LazyPipeline, MaterialBuild, MaterialModule,
         MaterialPass, MaterialPhase, ModelStyle, Program, ProgramCache, SharedTextures,
-        TextureUpload, cull_slack, upload_view, view_entry,
+        TextureCaps, TextureUpload, cull_slack, upload_view, view_entry,
     },
     module_texture::{OwnedTexture, RetainedTexture, Step, TextureHold, upload_while},
     pipeline_stats::{FramePass, FrameStage, FrameStats, FrameUploads, PipelineCtx},
@@ -86,10 +86,20 @@ fn model_programs(
     }
 }
 
-/// Bytes a model uploads: everything it holds but its clips.
-fn upload_bytes(model: &amper_assets::Model) -> usize {
+/// Bytes a model uploads: everything it holds but its clips. Texture levels that are decoded on
+/// the CPU first count with their decoded size, except in browsers.
+fn upload_bytes(model: &amper_assets::Model, caps: TextureCaps) -> usize {
     let clips: usize = model.clips.iter().map(amper_assets::Clip::heap_bytes).sum();
-    model.heap_bytes() - clips
+    let mut bytes = model.heap_bytes() - clips;
+    if cfg!(not(target_arch = "wasm32")) {
+        for texture in &model.textures {
+            if let Some(decoded) = caps.decoded_bytes(texture) {
+                let packed: usize = texture.mips.iter().map(|mip| mip.bytes.capacity()).sum();
+                bytes = bytes - packed + decoded;
+            }
+        }
+    }
+    bytes
 }
 
 /// A posed bound: (model, LOD, palette base) and the sphere that holds every skinned vertex.
@@ -284,6 +294,7 @@ pub struct Renderer {
     /// materials sample. Before that the main view bakes into that cube itself.
     main_sky: Option<TextureView>,
     asset_upload_budget: AssetUploadBudget,
+    texture_caps: TextureCaps,
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     live_shaders: Vec<live::Shader>,
     programs: Vec<Program>,
@@ -1613,6 +1624,7 @@ impl Renderer {
             sky: None,
             main_sky: None,
             asset_upload_budget,
+            texture_caps: TextureCaps::new(device),
             stock_programs: default_modules.len(),
             staged_models: if staged {
                 setup.pack_pipelines.clone()
@@ -2292,7 +2304,7 @@ impl Renderer {
             self.reload_requests.push(id);
             return Ok(false);
         }
-        let bytes = upload_bytes(model);
+        let bytes = upload_bytes(model, self.texture_caps);
         let started = Instant::now();
         let model = GpuModel::upload(
             &AssetUploads::new(gpu, &self.asset_upload_budget),
@@ -2374,7 +2386,7 @@ impl Renderer {
 
     fn over_upload_budget(&self, model: &amper_assets::Model, budget: usize) -> bool {
         let spent = self.model_upload_bytes;
-        spent > 0 && (spent >= budget || spent + upload_bytes(model) > budget)
+        spent > 0 && (spent >= budget || spent + upload_bytes(model, self.texture_caps) > budget)
     }
 
     /// Whether a draw of this model waits for a later frame to upload it.

@@ -2943,6 +2943,15 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn draws_both(budget: Option<usize>, portrait: bool) -> Result<Headless<DrawsBoth>, Error> {
+        draws_both_of(scene_model(), budget, portrait)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn draws_both_of(
+        mut model: Model,
+        budget: Option<usize>,
+        portrait: bool,
+    ) -> Result<Headless<DrawsBoth>, Error> {
         Headless::new(
             HeadlessConfig {
                 gpu: Gpu::Lavapipe,
@@ -2951,7 +2960,6 @@ mod tests {
                 ..Default::default()
             },
             |cx| {
-                let mut model = scene_model();
                 model.meshes[0].skinned = false;
                 for vertex in &mut model.meshes[0].primitives[0].vertices {
                     vertex.weights = [0; 4];
@@ -2961,8 +2969,8 @@ mod tests {
                 model.sidecar = Default::default();
                 Ok(DrawsBoth {
                     models: [
-                        load_test_model(cx, &model, 8)?,
-                        load_test_model(cx, &model, 8)?,
+                        load_test_model(cx, &model, 16)?,
+                        load_test_model(cx, &model, 16)?,
                     ],
                     budget,
                     portrait,
@@ -2996,6 +3004,34 @@ mod tests {
         let mut target = draws_both(Some(1), true)?;
         target.step(1);
         assert_eq!(uploads(&target), [2]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lavapipe_decoded_textures_count_with_their_size_in_the_upload_budget() -> Result<(), Error> {
+        let mut model = scene_model();
+        let paint = &mut model.textures[0];
+        // The base is not block-aligned, so every adapter decodes the chain.
+        paint.format = TextureFormat::Bc1Srgb;
+        paint.mips = [14u32, 7, 3, 1]
+            .map(|edge| Mip {
+                width: edge,
+                height: edge,
+                bytes: vec![0; 8 * edge.div_ceil(4).pow(2) as usize],
+            })
+            .into();
+        for alone in [false, true] {
+            let mut client = draws_both_of(model.clone(), None, false)?;
+            let id = client.game().models[0];
+            let packed = client.assets().model(id).unwrap().heap_bytes();
+            // Both fit as they are packed, but not decoded. A model above the budget goes alone.
+            client.game().budget = Some(if alone { 1 } else { 2 * packed });
+            client.step(3);
+            let rows = client.traces().rows().iter();
+            let uploads: Vec<_> = rows.map(|row| row.model_uploads).collect();
+            assert_eq!(uploads, [1, 1, 0], "alone: {alone}");
+        }
         Ok(())
     }
 

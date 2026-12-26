@@ -10,6 +10,8 @@ change a JSON key.
 ### Fixed
 
 - In browsers, a model whose streamed data still waits for its turn is no longer downloaded a second time.
+- Outside browsers, textures that have to be decoded before their upload count with their decoded size in the upload
+  budget, so fewer of them load in one frame.
 
 ## [0.3.25] - 2026-12-26
 
