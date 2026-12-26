@@ -26,8 +26,8 @@ use crate::{
     geometry::{
         AssetDefaults, AssetUploadBudget, AssetUploads, GeometryFormat, GpuModel, GpuPrimitive,
         Instance, InstanceFilter, Layouts, LazyPipeline, MaterialBuild, MaterialModule,
-        MaterialPass, MaterialPhase, ModelStyle, Program, ProgramCache, SharedTextures,
-        TextureCaps, TextureUpload, cull_slack, upload_view, view_entry,
+        MaterialPass, MaterialPhase, ModelStyle, ModelUpload, Program, ProgramCache,
+        SharedTextures, TextureCaps, TextureUpload, cull_slack, upload_view, view_entry,
     },
     module_texture::{OwnedTexture, RetainedTexture, Step, TextureHold, upload_while},
     pipeline_stats::{FramePass, FrameStage, FrameStats, FrameUploads, PipelineCtx},
@@ -100,6 +100,21 @@ fn upload_bytes(model: &amper_assets::Model, caps: TextureCaps) -> usize {
         }
     }
     bytes
+}
+
+/// The part of [`upload_bytes`] that is not in textures.
+fn mesh_bytes(model: &amper_assets::Model) -> usize {
+    let clips: usize = model.clips.iter().map(amper_assets::Clip::heap_bytes).sum();
+    let mips = model.textures.iter().flat_map(|texture| &texture.mips);
+    let pixels: usize = mips.map(|mip| mip.bytes.capacity()).sum();
+    model.heap_bytes() - clips - pixels
+}
+
+/// A model above the upload budget that is not all on the GPU yet.
+struct HalfModel {
+    id: ModelId,
+    revision: u64,
+    upload: ModelUpload,
 }
 
 /// A posed bound: (model, LOD, palette base) and the sphere that holds every skinned vertex.
@@ -332,6 +347,10 @@ pub struct Renderer {
     /// Bytes of models uploaded since the last encode began.
     model_upload_bytes: usize,
     draw_upload_budget: Option<usize>,
+    /// There is one at most, so only one model is on both sides at once.
+    half_model: Option<HalfModel>,
+    /// Textures whose pixels the uploads in steps no longer need.
+    texture_uploads: Vec<(ModelId, u64, u32)>,
     counted_pipelines: (usize, f64),
     point_lights: usize,
     capture_classes: BTreeMap<u32, [u8; 3]>,
@@ -1694,6 +1713,8 @@ impl Renderer {
             model_upload_ms: 0.0,
             model_upload_bytes: 0,
             draw_upload_budget: None,
+            half_model: None,
+            texture_uploads: Vec::new(),
             // Setup made these, not a frame.
             counted_pipelines: collector.in_frames(),
             point_lights: quality.map_or(preset.point_light_budget(), |q| q.point_lights.min(32)),
@@ -2301,6 +2322,14 @@ impl Renderer {
         let Some((revision, model)) = revision.zip(assets.model(id)) else {
             return Ok(false);
         };
+        let half = self.half_model.as_ref();
+        if half.is_some_and(|half| (half.id, half.revision) == (id, revision)) {
+            // Somebody needs all of it now, so the rest goes at once.
+            self.upload_in_steps(gpu, assets, id, usize::MAX);
+            if self.models.current(assets, id, Some(revision)).is_some() {
+                return Ok(true);
+            }
+        }
         if !assets.model_complete(id) || self.failed_models.get(&id.0) == Some(&revision) {
             return Ok(false);
         }
@@ -2336,6 +2365,11 @@ impl Renderer {
         );
         self.model_upload_ms += started.elapsed().as_secs_f64() * 1_000.0;
         self.model_upload_bytes += bytes;
+        Ok(self.end_upload(id, revision, model))
+    }
+
+    /// Takes a finished upload in. False if it failed.
+    fn end_upload(&mut self, id: ModelId, revision: u64, model: Result<GpuModel, Error>) -> bool {
         match model {
             Ok(model) => {
                 self.failed_models.remove(&id.0);
@@ -2344,21 +2378,107 @@ impl Renderer {
                 self.models.insert(id.0, revision, model);
                 self.model_uploads += 1;
                 self.uploads.push((id, revision));
-                Ok(true)
+                true
             }
             Err(error) => {
                 log::warn!("model {} revision {revision}: {error}", id.0);
                 self.failed_models.insert(id.0, revision);
                 self.models.edit().remove(&id.0);
-                Ok(false)
+                false
             }
         }
     }
 
+    /// Whether this model is uploaded over several frames: it is above the budget, or began so.
+    /// One of up to 4 MiB, a single step, always goes whole. So does a new version of a model
+    /// that is already drawn, which must not vanish.
+    fn goes_in_steps(&self, assets: &Assets, id: ModelId, budget: usize) -> bool {
+        if self.models.contains_key(&id.0)
+            || assets.revision(id).as_ref() == self.failed_models.get(&id.0)
+        {
+            return false;
+        }
+        self.half_model.as_ref().is_some_and(|half| half.id == id)
+            || !assets.pixels_released(id)
+                && assets.model(id).is_some_and(|model| {
+                    upload_bytes(model, self.texture_caps)
+                        > budget.max(AssetUploads::MAX_STAGING_BYTES)
+                })
+    }
+
+    /// Goes on with the upload over several frames until this frame uploaded about `budget`
+    /// bytes. Begins that of `id` if there is none; an earlier one ends first. The meshes go
+    /// last, in one piece. True once `id` needs no more steps: it is uploaded, it failed, or
+    /// what was left of it is gone from memory and has to load again.
+    fn upload_in_steps(
+        &mut self,
+        gpu: &GpuCx<'_>,
+        assets: &Assets,
+        id: ModelId,
+        budget: usize,
+    ) -> bool {
+        let half = self.half_model.take().or_else(|| {
+            Some(HalfModel {
+                id,
+                revision: assets.revision(id)?,
+                upload: ModelUpload::new(assets.model(id)?),
+            })
+        });
+        let Some(mut half) = half else {
+            return true;
+        };
+        let own = half.id == id;
+        let current = assets.revision(half.id) == Some(half.revision);
+        let Some(model) = assets.model(half.id).filter(|_| current) else {
+            // Replaced or unloaded. The next call begins anew.
+            return false;
+        };
+        let uploads = AssetUploads::new(gpu, &self.asset_upload_budget);
+        let started = Instant::now();
+        let ended = loop {
+            if !half.upload.can_go_on(model) {
+                return own;
+            }
+            let meshes = half.upload.has_textures(model).then(|| mesh_bytes(model));
+            let spent = self.model_upload_bytes;
+            if spent > 0 && (spent >= budget || meshes.is_some_and(|bytes| spent + bytes > budget))
+            {
+                self.half_model = Some(half);
+                break None;
+            }
+            if let Some(bytes) = meshes {
+                self.model_upload_bytes += bytes;
+                let style = self.custom.get(&half.id.0).copied().unwrap_or_default();
+                let HalfModel {
+                    id,
+                    revision,
+                    upload,
+                } = half;
+                let model = upload.finish(&uploads, model, style, &self.programs, &self.defaults);
+                break Some((id, revision, model));
+            }
+            match half.upload.step(&uploads, model) {
+                Ok((bytes, done)) => {
+                    self.model_upload_bytes += bytes;
+                    if let Some(texture) = done {
+                        self.texture_uploads.push((half.id, half.revision, texture));
+                    }
+                }
+                Err(error) => break Some((half.id, half.revision, Err(error))),
+            }
+        };
+        self.model_upload_ms += started.elapsed().as_secs_f64() * 1_000.0;
+        let Some((id, revision, model)) = ended else {
+            return false;
+        };
+        self.end_upload(id, revision, model);
+        own
+    }
+
     /// Uploads models from the front of `queue` that nothing has drawn yet, until about `budget`
-    /// bytes were uploaded, counting those the last encode uploaded for its draws. A model is
-    /// uploaded whole, so one larger than the budget has a call to itself. Models still loading
-    /// stay queued. Uploaded, failed and unloaded ones leave.
+    /// bytes were uploaded, counting those the last encode uploaded for its draws. A model above
+    /// the budget goes over several calls: its textures in steps of up to 4 MiB, then its meshes
+    /// in one piece. Models still loading stay queued. Uploaded, failed and unloaded ones leave.
     pub fn upload_ahead(
         &mut self,
         gpu: &GpuCx<'_>,
@@ -2381,7 +2501,15 @@ impl Renderer {
                 queue.push_back(id);
                 continue;
             };
-            if self.over_upload_budget(model, budget) {
+            if self.goes_in_steps(assets, id, budget) {
+                let ended = self.upload_in_steps(gpu, assets, id, budget);
+                // Without a frame to go with, nothing else would free the waiting copies.
+                gpu.queue.submit([]);
+                if !ended {
+                    queue.push_front(id);
+                    break;
+                }
+            } else if self.over_upload_budget(model, budget) {
                 queue.push_front(id);
                 break;
             }
@@ -2396,8 +2524,9 @@ impl Renderer {
     }
 
     /// Limits the bytes of models that the main view's draws upload in one frame. A draw whose
-    /// model no longer fits is left out until a later frame has room; at least one model uploads
-    /// each frame. Without a limit, the default, a frame uploads everything it draws.
+    /// model no longer fits is left out until a later frame has room. A model above the limit and
+    /// above 4 MiB uploads over several frames and is drawn once it is complete. Without a limit,
+    /// the default, a frame uploads everything it draws.
     ///
     /// Static worlds, render targets and new revisions of a model that is already drawn upload
     /// at once: a target can be drawn a single time, and a drawn model must not vanish.
@@ -2410,14 +2539,19 @@ impl Renderer {
         spent > 0 && (spent >= budget || spent + upload_bytes(model, self.texture_caps) > budget)
     }
 
-    /// Whether a draw of this model waits for a later frame to upload it.
-    fn upload_waits(&self, assets: &Assets, id: ModelId) -> bool {
+    /// Whether a draw of this model waits for a later frame to upload it. One that goes over
+    /// several frames goes on here.
+    fn upload_waits(&mut self, gpu: &GpuCx<'_>, assets: &Assets, id: ModelId) -> bool {
         let Some(budget) = self.draw_upload_budget.filter(|_| !self.warming) else {
             return false;
         };
-        !self.models.contains_key(&id.0)
-            && assets.model_complete(id)
-            && !assets.pixels_released(id)
+        if self.models.contains_key(&id.0) || !assets.model_complete(id) {
+            return false;
+        }
+        if self.goes_in_steps(assets, id, budget) {
+            return !self.upload_in_steps(gpu, assets, id, budget);
+        }
+        !assets.pixels_released(id)
             && assets
                 .model(id)
                 .is_some_and(|model| self.over_upload_budget(model, budget))
@@ -2800,6 +2934,10 @@ impl Renderer {
             .append(&mut previous.requested_reloads);
         self.reload_attempts.append(&mut previous.reload_attempts);
         self.uploads.append(&mut previous.uploads);
+        self.texture_uploads.append(&mut previous.texture_uploads);
+        if self.half_model.is_none() {
+            self.half_model = previous.half_model.take();
+        }
         // Queued events keep their order; the revision filters drop any that are now stale.
         for event in previous.stream_deferred.drain(..).rev() {
             self.stream_deferred.push_front(event);
@@ -2818,6 +2956,10 @@ impl Renderer {
     }
 
     fn discard_unloaded(&mut self, assets: &Assets) {
+        let half = self.half_model.as_ref();
+        if half.is_some_and(|half| assets.revision(half.id) != Some(half.revision)) {
+            self.half_model = None;
+        }
         let epoch = assets.unload_epoch();
         if self.asset_unload_epoch == epoch {
             return;
@@ -2923,6 +3065,13 @@ impl Renderer {
     /// Drained in place so the queue keeps its capacity between frames.
     pub fn take_uploads(&mut self) -> std::vec::Drain<'_, (ModelId, u64)> {
         self.uploads.drain(..)
+    }
+
+    /// Textures, by model, revision and index, that an upload over several frames has completed
+    /// since the last call. Their pixels can go before the rest of the model is uploaded:
+    /// `Assets::release_texture`.
+    pub fn take_texture_uploads(&mut self) -> std::vec::Drain<'_, (ModelId, u64, u32)> {
+        self.texture_uploads.drain(..)
     }
 
     /// Released models this renderer could not upload, collected while preparing
@@ -4987,7 +5136,7 @@ impl Renderer {
             let (model, variant) = match resident {
                 Some(model) => (model, None),
                 None => {
-                    if target.is_none() && self.upload_waits(assets, submission.model) {
+                    if target.is_none() && self.upload_waits(gpu, assets, submission.model) {
                         continue;
                     }
                     if !self.prepare_model(gpu, assets, submission.model)? {

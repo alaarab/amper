@@ -2145,6 +2145,11 @@ impl<G: Game> Runtime<G> {
                 renderer.reload_failed(id);
             }
         }
+        for (id, revision, texture) in renderer.take_texture_uploads() {
+            if !keep_pixels {
+                self.assets.release_texture(id, revision, texture);
+            }
+        }
         for (id, revision) in renderer.take_uploads() {
             self.render_status.set_uploaded(id, revision);
             if !keep_pixels {

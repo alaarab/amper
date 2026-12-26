@@ -28,7 +28,7 @@ impl Renderer {
             let id = entry.model;
             // Only the main view supplies visibility. A preview may be drawn just once.
             if entry.mesh.data.is_empty()
-                || (visibility.is_some() && self.upload_waits(assets, id))
+                || (visibility.is_some() && self.upload_waits(gpu, assets, id))
                 || !self.prepare_model(gpu, assets, id)?
             {
                 continue;

@@ -529,6 +529,12 @@ Steam Deck, mobile, browser and headless defaults stay the same.
   model uploads through the renderer's programs. `Assets::decode_backlog_bytes`, `peak_decode_backlog_bytes`,
   `decode_stalled` and `peak_cpu_texture_bytes` report it. Pixels a game loads and never draws are not uploaded,
   so not released, and are outside this bound.
+- **Uploads over several frames.** A finished model above the frame's upload budget and above 4 MiB (one step) uploads
+  its textures in steps and its meshes last, in one piece. The renderer keeps one such model at a time apart from the
+  models it draws, so no draw, world or variant can find half of one. After each frame the host drops the pixels of
+  the textures that are done (`Assets::release_texture`), which marks the model as released: a renderer on another
+  device asks for a reload, one built on the same device takes the half-done model over. A new version or an unload
+  discards it. A static world, a render target or a run without a budget uploads what is left at once.
 - The pack report prints bytes and packing time per unit, map and VFX set.
 
 #### 3.9.1 Sidecar `<unit>.anim.json` (engine schema; the exporter writes it, arch 8)

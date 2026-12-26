@@ -1080,6 +1080,17 @@ impl Renderer {
             .flat_map(|scene| scene.take_uploads())
     }
 
+    /// Textures of half-uploaded models whose pixels are no longer needed. See
+    /// [`take_texture_uploads`](crate::render::renderer::Renderer::take_texture_uploads).
+    pub fn take_texture_uploads(
+        &mut self,
+    ) -> impl Iterator<Item = (crate::render::ModelId, u64, u32)> + '_ {
+        self.scene
+            .as_mut()
+            .into_iter()
+            .flat_map(|scene| scene.take_texture_uploads())
+    }
+
     /// Released models this renderer could not upload. The host reloads each one.
     pub fn take_reload_requests(&mut self) -> Vec<crate::render::ModelId> {
         self.scene

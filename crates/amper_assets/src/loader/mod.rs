@@ -676,6 +676,27 @@ impl Assets {
         self.reload_from(id, path, sidecar, stream_mips, true)
     }
 
+    /// Drops the mip bytes of one texture of a complete revision, whose other textures the
+    /// renderer still uploads. From then on [`pixels_released`](Self::pixels_released) is true.
+    #[doc(hidden)]
+    pub fn release_texture(&mut self, id: ModelId, revision: u64, texture: u32) {
+        amper_client_core::heap_scope!(Assets);
+        let Some(slot) = self.slots.get_mut(id.0 as usize) else {
+            return;
+        };
+        if !slot.complete || slot.published != revision {
+            return;
+        }
+        let Some(model) = &mut slot.model else {
+            return;
+        };
+        if let Some(texture) = Arc::make_mut(model).textures.get_mut(texture as usize) {
+            for mip in &mut texture.mips {
+                slot.released |= !std::mem::take(&mut mip.bytes).is_empty();
+            }
+        }
+    }
+
     /// Drops the published model's texture mip bytes after the GPU holds them.
     /// Meshes, skin, clips and texture metadata remain available during reload.
     pub fn release_pixels(&mut self, id: ModelId) {
@@ -683,11 +704,11 @@ impl Assets {
         let Some(slot) = self.slots.get_mut(id.0 as usize) else {
             return;
         };
-        let Some(model) = slot
-            .model
-            .as_mut()
-            .filter(|_| slot.complete && !slot.released)
-        else {
+        let Some(model) = slot.model.as_mut().filter(|model| {
+            // Some textures may be gone already: `release_texture`.
+            let mut mips = model.textures.iter().flat_map(|texture| &texture.mips);
+            slot.complete && mips.any(|mip| !mip.bytes.is_empty())
+        }) else {
             return;
         };
         let mut dropped = 0;

@@ -3052,9 +3052,22 @@ mod tests {
         draws_both_of(scene_model(), budget, portrait)
     }
 
+    /// The model without its skeleton and clips.
+    #[cfg(target_os = "linux")]
+    fn still(mut model: Model) -> Model {
+        model.meshes[0].skinned = false;
+        for vertex in &mut model.meshes[0].primitives[0].vertices {
+            vertex.weights = [0; 4];
+        }
+        model.skin = None;
+        model.clips.clear();
+        model.sidecar = Default::default();
+        model
+    }
+
     #[cfg(target_os = "linux")]
     fn draws_both_of(
-        mut model: Model,
+        model: Model,
         budget: Option<usize>,
         portrait: bool,
     ) -> Result<Headless<DrawsBoth>, Error> {
@@ -3066,13 +3079,7 @@ mod tests {
                 ..Default::default()
             },
             |cx| {
-                model.meshes[0].skinned = false;
-                for vertex in &mut model.meshes[0].primitives[0].vertices {
-                    vertex.weights = [0; 4];
-                }
-                model.skin = None;
-                model.clips.clear();
-                model.sidecar = Default::default();
+                let model = still(model);
                 Ok(DrawsBoth {
                     models: [
                         load_test_model(cx, &model, 16)?,
@@ -3111,6 +3118,194 @@ mod tests {
         let mut target = draws_both(Some(1), true)?;
         target.step(1);
         assert_eq!(uploads(&target), [2]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    const MIB: usize = 1024 * 1024;
+
+    /// A model with three textures of 4 MiB, the first of which paints it.
+    #[cfg(target_os = "linux")]
+    fn large_model(color: [u8; 4]) -> Model {
+        let mut model = still(scene_model());
+        let mut paint = model.textures[0].clone();
+        paint.format = TextureFormat::Rgba8Srgb;
+        paint.mips = vec![Mip {
+            width: 1024,
+            height: 1024,
+            bytes: color.repeat(1024 * 1024),
+        }];
+        model.textures = vec![paint; 3];
+        model
+    }
+
+    /// Asks for a large model ahead, or draws it in the scene or in a target.
+    #[cfg(target_os = "linux")]
+    struct Large {
+        id: ModelId,
+        budget: Option<usize>,
+        show: Show,
+        uploaded: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, PartialEq)]
+    enum Show {
+        Ahead,
+        Scene,
+        Portrait,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Game for Large {
+        fn simulate(&mut self, _: &mut SimCx<'_>) {}
+        fn present(&mut self, cx: &mut PresentCx<'_>) {
+            if let Some(bytes) = self.budget {
+                cx.render.set_upload_budget(bytes);
+            }
+            self.uploaded = cx.render.uploaded(cx.assets, self.id);
+            let view = TargetView {
+                view: Mat4::IDENTITY,
+                projection: Mat4::IDENTITY,
+                eye: Vec3::ZERO,
+                clear: Default::default(),
+                lighting: None,
+            };
+            let scene = match self.show {
+                Show::Ahead => return cx.render.upload_model(self.id),
+                Show::Scene => &mut *cx.scene,
+                Show::Portrait => cx.render_target(TargetId(0), [8, 8], view),
+            };
+            scene.mesh(self.id, Affine3A::IDENTITY, &Look::default());
+        }
+        fn ui(&mut self, _: &mut UiCx<'_>) {}
+    }
+
+    #[cfg(target_os = "linux")]
+    fn large(budget: Option<usize>, show: Show) -> Result<Headless<Large>, Error> {
+        Headless::new(
+            HeadlessConfig {
+                gpu: Gpu::Lavapipe,
+                size: [32, 16],
+                trace_capacity: 8,
+                ..Default::default()
+            },
+            |cx| {
+                let id = cx.assets.reserve_terrain()?;
+                cx.assets
+                    .publish_terrain(id, large_model([200, 80, 20, 255]));
+                Ok(Large {
+                    id,
+                    budget,
+                    show,
+                    uploaded: false,
+                })
+            },
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn model_uploads(client: &Headless<Large>) -> Vec<usize> {
+        let rows = client.traces().rows().iter();
+        rows.map(|row| row.model_uploads).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_model_above_the_budget_uploads_in_steps_and_frees_its_pixels_on_the_way()
+    -> Result<(), Error> {
+        let mut whole = large(None, Show::Scene)?;
+        whole.step(1);
+        assert_eq!(
+            model_uploads(&whole),
+            [1],
+            "a run without a budget draws all"
+        );
+        whole.step(1);
+
+        // A frame takes one texture, and the meshes one of their own.
+        let mut ahead = large(Some(4 * MIB), Show::Ahead)?;
+        let mut waiting = Vec::new();
+        for _ in 0..4 {
+            ahead.step(1);
+            assert!(!ahead.game().uploaded, "half of it does not count");
+            waiting.push(ahead.assets().cpu_texture_bytes() / MIB);
+        }
+        assert_eq!(waiting, [8, 4, 0, 0]);
+        ahead.step(1);
+        assert!(ahead.game().uploaded);
+        ahead.game().show = Show::Scene;
+        ahead.step(1);
+        assert_eq!(ahead.try_screenshot()?, whole.try_screenshot()?);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_large_model_is_drawn_once_all_of_it_is_uploaded() -> Result<(), Error> {
+        let mut whole = large(None, Show::Scene)?;
+        whole.step(2);
+        let mut spread = large(Some(4 * MIB), Show::Scene)?;
+        spread.step(4);
+        assert_eq!(model_uploads(&spread), [0, 0, 0, 1]);
+        assert_eq!(spread.try_screenshot()?, whole.try_screenshot()?);
+
+        // A target may be drawn a single time: what is left goes at once.
+        let mut target = large(Some(4 * MIB), Show::Scene)?;
+        target.step(1);
+        target.game().show = Show::Portrait;
+        target.step(1);
+        assert_eq!(model_uploads(&target), [0, 1]);
+        assert_eq!(target.assets().cpu_texture_bytes(), 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_half_uploaded_model_can_be_replaced_unloaded_or_move_to_a_new_renderer()
+    -> Result<(), Error> {
+        use crate::shell::gpu::{OFFSCREEN_FORMAT, Renderer};
+
+        const BLUE: [u8; 4] = [20, 40, 220, 255];
+        let mut whole = large(None, Show::Scene)?;
+        let id = whole.game().id;
+        whole
+            .runtime
+            .assets_mut()
+            .publish_terrain(id, large_model(BLUE));
+        whole.step(2);
+        let blue = whole.try_screenshot()?;
+
+        // The new version starts from the beginning and takes nothing from the old one.
+        let mut client = large(Some(4 * MIB), Show::Ahead)?;
+        client.step(2);
+        let assets = client.runtime.assets_mut();
+        assets.publish_terrain(id, large_model(BLUE));
+        assert!(!assets.pixels_released(id));
+        client.step(1);
+        assert_eq!(client.assets().cpu_texture_bytes(), 8 * MIB);
+
+        // A new renderer on the same device goes on where the old one was.
+        let (target, renderer) = client.target.as_mut().expect("real GPU");
+        let mut rebuilt =
+            Renderer::new(&target.gpu, OFFSCREEN_FORMAT, client.runtime.render_setup())?;
+        rebuilt.take_models(&target.gpu, renderer);
+        *renderer = rebuilt;
+        client.step(1);
+        assert_eq!(client.assets().cpu_texture_bytes(), 4 * MIB);
+        client.step(3);
+        assert!(client.game().uploaded);
+        client.game().show = Show::Scene;
+        client.step(1);
+        assert_eq!(client.try_screenshot()?, blue);
+
+        // Unloaded half way, it leaves nothing that a later draw could find.
+        let mut client = large(Some(4 * MIB), Show::Scene)?;
+        client.step(2);
+        client.runtime.assets_mut().unload(id);
+        client.step(4);
+        assert_eq!(model_uploads(&client), [0; 6]);
+        assert!(!client.game().uploaded);
         Ok(())
     }
 

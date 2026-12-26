@@ -38,6 +38,9 @@ change a JSON key.
 - A phone draws a still menu at 30 frames per second instead of 60, to save battery and heat. The first touch, key or
   change on the screen brings the full rate back at once. It never happens in a match, while a scene, target or effect
   is drawn, while a text field is edited, while a controller is in use or while something loads.
+- A model above the upload budget uploads over several frames and frees each texture once it is uploaded. It used to go
+  in one frame, which paused the game and held the model in memory about three times. It appears once it is complete,
+  a few frames later than before. Static worlds, render targets and captures still upload at once.
 
 ### Fixed
 
