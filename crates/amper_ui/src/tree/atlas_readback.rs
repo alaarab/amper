@@ -169,6 +169,22 @@ fn atlas_texels_match_sources_at_every_height() {
             }
         }
     }
+
+    // Once the second page is empty the atlas gives it back. The first keeps its images.
+    assert_eq!(ui.renderer.as_ref().unwrap().image_pages(), 2);
+    for name in ["rows2", "columns2"] {
+        assert!(ui.unregister_image(name));
+    }
+    ui.upload(&gpu);
+    assert_eq!(ui.renderer.as_ref().unwrap().image_pages(), 1);
+    let frame = readback(&ui, &gpu);
+    let pixels = frame.as_chunks::<4>().0;
+    for (i, source) in sources.iter().take(2).enumerate() {
+        for (y, row) in source.iter().enumerate() {
+            let start = (96 + y) * 128 + 16 * i;
+            assert_eq!(&pixels[start..start + 8], row, "image {i}, row {y}");
+        }
+    }
 }
 
 #[test]
