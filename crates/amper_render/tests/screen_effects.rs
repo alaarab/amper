@@ -1026,16 +1026,16 @@ fn passes_move_only_what_a_scene_needs() -> Result<(), Error> {
     let gpu = GpuCx::new(&device, &queue);
     // Passes begun, attachments loaded and attachments stored. A frame has a pass for the shadows,
     // one for the scene and one for the picture. A reader of the scene depth adds its copy and a
-    // pass after that.
+    // pass after that. The outlined model gives the depth a stencil, which moves along with it.
     let once = [3, 0, 3];
-    let after_depth = |loads| [5, loads, 6];
+    let after_depth = |loads| [5, loads, 7];
     let cases = [
         ("empty", once),
         ("plain", once),
         ("outlined", once),
         ("glass", once),
         ("foggy", after_depth(1)),
-        ("soft", after_depth(2)),
+        ("soft", after_depth(3)),
     ];
     let transparent = |entry: &'static str, color: &str| MaterialModule {
         label: entry.into(),
