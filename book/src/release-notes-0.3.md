@@ -200,9 +200,10 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
 ## 0.3.26
 
 Tagged `v0.3.26`. Move from `v0.3.25` by changing the tag, **including** the `wgpu-hal` line under
-`[patch.crates-io]`. It holds two repairs for iPhone and iPad. A password manager's login goes to the username and
-password fields it was meant for. Check that a sign-in form marks its fields with `autofill`. An iPhone held sideways
-always reports the camera's room at its sides, so a game can drop its own correction.
+`[patch.crates-io]`. It holds repairs for phones. A password manager's login goes to the username and
+password fields it was meant for. Check that a sign-in form marks its fields with `autofill`. The first tap on a button
+works while the on-screen keyboard is up: in phone apps a finger now moves the focus when it lifts, not when it goes
+down. An iPhone held sideways always reports the camera's room at its sides, so a game can drop its own correction.
 
 ## 0.3.25
 

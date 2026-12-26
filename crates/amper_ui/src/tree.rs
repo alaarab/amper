@@ -1933,6 +1933,8 @@ pub struct Ui {
     /// The node focused by a pointer press, or by the game since then. Keys and assistive
     /// technology that move the focus clear it.
     pub(crate) pointer_focus: Option<NodeRef>,
+    /// A finger holds a control that takes the focus only when it lifts as a tap.
+    focus_on_lift: bool,
     pointer_captured: bool,
     scroll_drag: Option<ScrollDrag>,
     /// The finger that moves the pointer this frame, if it is one: where it went down, and
@@ -2004,6 +2006,7 @@ impl Default for Ui {
             hover: None,
             pressed: None,
             pointer_focus: None,
+            focus_on_lift: false,
             pointer_captured: false,
             scroll_drag: None,
             finger: None,
@@ -4100,13 +4103,17 @@ impl Ui {
     }
 
     /// A finger went down at `point`. Away from every control it stops text entry, so a
-    /// player can close the on-screen keyboard. A control takes focus through its press.
+    /// player can close the on-screen keyboard. A control takes focus through its press or tap,
+    /// and while one is held, another finger does not close the keyboard.
     ///
     /// [`MenuActions`](crate::MenuActions) calls this. A game that sends touches to
     /// [`input`](Self::input) itself calls it for each new finger, before the press. `point` is
     /// in physical pixels, as in [`UiInput::Pointer`](crate::UiInput::Pointer).
     pub fn touch_started(&mut self, point: Vec2) {
-        if !self.blocked() && self.hit_placed(point).is_none_or(|p| !self.focusable(p)) {
+        if !self.blocked()
+            && self.pressed.is_none()
+            && self.hit_placed(point).is_none_or(|p| !self.focusable(p))
+        {
             self.end_editing();
         }
     }
@@ -4746,7 +4753,13 @@ impl Ui {
                 );
                 if p.enabled {
                     let id = self.instance(p).id;
-                    if self.focusable(p) {
+                    let focusable = self.focusable(p);
+                    // A new focus can open or close a phone's keyboard, which moves the screen
+                    // away from under the finger. So a finger moves the focus when it lifts. In a
+                    // browser the keyboard moves nothing, and `WebIme` hands over at the press.
+                    self.focus_on_lift =
+                        focusable && self.finger.is_some() && !cfg!(target_arch = "wasm32");
+                    if focusable && !self.focus_on_lift {
                         self.focus_placed(p);
                         self.pointer_focus = Some(id);
                     }
@@ -4784,12 +4797,17 @@ impl Ui {
                 let finger = self.scroll_drag.take().and_then(|drag| drag.finger);
                 let scrolled = finger == Some(true);
                 let pressed = self.pressed.take();
+                let focus = std::mem::take(&mut self.focus_on_lift);
                 let hit = self.pointer.and_then(|point| self.hit_placed(point));
                 if let Some(p) = hit
                     && !scrolled
                     && pressed == Some(self.instance(p).id)
                     && p.enabled
                 {
+                    if focus && self.focusable(p) {
+                        self.focus_placed(p);
+                        self.pointer_focus = pressed;
+                    }
                     // A tap on a slider in a list: it waited to see whether the finger scrolls.
                     if finger.is_some() && self.spec(p).kind == WidgetKind::Slider {
                         self.slider_at(p, self.pointer.unwrap());

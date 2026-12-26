@@ -1390,6 +1390,156 @@ mod tests {
         }
     }
 
+    /// A screen under fingers, with a host that takes the keyboard's room off the bottom while a
+    /// field is edited, as an iPhone does.
+    struct Phone {
+        ui: Ui,
+        screen: crate::ScreenId,
+        input: Input,
+        actions: MenuActions,
+    }
+
+    impl Phone {
+        fn new(root: &str) -> Self {
+            let mut ui = Ui::default();
+            ui.load_font(&crate::test_font("Inter-Regular.ttf"))
+                .unwrap();
+            let doc = format!(r#"{{"screen":"form","layer":"menu","root":{root}}}"#);
+            let screen = ui
+                .load_screen(&DataPath::from_bytes("form.json", doc.into_bytes(), 0))
+                .unwrap();
+            ui.push(screen);
+            let mut input = Input::default();
+            input
+                .load_actions(&DataPath::from_bytes(
+                    "actions.json",
+                    &br#"{"contexts":{"menu":{"actions":{"ui_pointer":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"MouseLeft"}]}}}}}"#[..],
+                    0,
+                ))
+                .unwrap();
+            let actions = MenuActions::new(&input);
+            let mut phone = Self {
+                ui,
+                screen,
+                input,
+                actions,
+            };
+            phone.layout();
+            phone
+        }
+
+        fn layout(&mut self) {
+            self.ui.set_safe_area(crate::SafeArea {
+                bottom: if self.ui.is_editing() { 300. } else { 0. },
+                ..crate::SafeArea::ZERO
+            });
+            self.ui.layout([1280, 720]);
+        }
+
+        fn edit(&mut self, name: &str) {
+            self.ui.focus(self.ui.node(self.screen, name).unwrap());
+            self.layout();
+            assert!(self.ui.is_editing());
+        }
+
+        fn at(&self, name: &str) -> Vec2 {
+            let node = self.ui.node(self.screen, name).unwrap();
+            self.ui.node_rect(node).unwrap().center()
+        }
+
+        /// One frame with these events. Returns how many actions it fired.
+        fn frame(&mut self, events: &[(u64, TouchPhase, Vec2)]) -> usize {
+            for &(id, phase, at) in events {
+                self.input.queue_touch(id, phase, at);
+            }
+            self.input.sample(FrameTime::default());
+            self.ui.clear_actions();
+            self.actions.dispatch(&self.input, &mut self.ui);
+            self.layout();
+            self.ui.actions().len()
+        }
+    }
+
+    const CENTRED: &str = r#"{"box":{"style":{"size":["100%","100%"],"flex":"column","align":"center","justify":"center"},"children":[
+        {"text_input":{"id":"pass","password":true,"style":{"size":[400,80]}}},
+        {"button":{"id":"go","on":{"activate":"go"},"style":{"size":[400,80]}}}]}}"#;
+
+    #[test]
+    fn a_tap_presses_its_button_although_the_keyboard_closes() {
+        use TouchPhase::{Ended, Started};
+        let mut phone = Phone::new(CENTRED);
+        phone.edit("pass");
+        let go = phone.at("go");
+        assert_eq!(phone.frame(&[(1, Started, go)]), 0);
+        for _ in 0..3 {
+            assert_eq!(phone.frame(&[]), 0);
+        }
+        assert!(phone.ui.is_editing(), "the finger has not lifted");
+        assert_eq!(phone.frame(&[(1, Ended, go)]), 1);
+        assert!(!phone.ui.is_editing());
+        assert!(
+            phone.at("go").y > go.y + 100.,
+            "the form moves after the tap"
+        );
+
+        // The mouse moves the focus with its press.
+        phone.edit("pass");
+        phone.ui.input(UiInput::Pointer(go));
+        phone.ui.input(UiInput::Press);
+        assert!(!phone.ui.is_editing());
+    }
+
+    #[test]
+    fn a_second_finger_closes_the_keyboard_only_when_no_control_is_held() {
+        use TouchPhase::{Ended, Started};
+        let empty = Vec2::splat(10.);
+        let mut phone = Phone::new(CENTRED);
+        phone.edit("pass");
+        let go = phone.at("go");
+        phone.frame(&[(1, Started, go)]);
+        phone.frame(&[(2, Started, empty)]);
+        phone.frame(&[(2, Ended, empty)]);
+        assert!(phone.ui.is_editing());
+        assert_eq!(phone.frame(&[(1, Ended, go)]), 1);
+
+        phone.edit("pass");
+        phone.frame(&[(1, Started, empty)]);
+        assert!(!phone.ui.is_editing(), "beside every control");
+    }
+
+    #[test]
+    fn a_finger_that_scrolls_leaves_the_focus_and_the_keyboard() {
+        use TouchPhase::{Ended, Moved, Started};
+        let mut phone = Phone::new(
+            r#"{"scroll":{"style":{"size":["100%","100%"]},"children":[{"box":{"style":{"size":["100%","auto"],"flex":"column"},"children":[
+                {"text_input":{"id":"name","style":{"size":[800,300]}}},
+                {"button":{"id":"go","on":{"activate":"go"},"style":{"size":[800,300]}}},
+                {"box":{"style":{"size":[800,4000],"shrink":0}}}]}}]}}"#,
+        );
+        for (start, editing) in [("name", false), ("go", true)] {
+            if editing {
+                phone.edit("name");
+            }
+            let (before, mut at) = (phone.at(start).y, phone.at(start));
+            phone.frame(&[(1, Started, at)]);
+            for step in [6., 24., 20.] {
+                assert_eq!(phone.ui.is_editing(), editing, "{start}");
+                at.y -= step;
+                phone.frame(&[(1, Moved, at)]);
+            }
+            assert_eq!(phone.frame(&[(1, Ended, at)]), 0);
+            assert_eq!(phone.ui.is_editing(), editing, "{start}");
+            assert!(phone.at(start).y < before - 30., "{start} did not scroll");
+        }
+        phone.ui.end_editing();
+        phone.layout();
+        let name = phone.at("name");
+        phone.frame(&[(1, Started, name)]);
+        assert!(!phone.ui.is_editing(), "the finger may still scroll");
+        phone.frame(&[(1, Ended, name)]);
+        assert!(phone.ui.is_editing(), "a tap edits the field");
+    }
+
     #[test]
     fn a_list_coasts_when_the_last_move_and_the_lift_share_a_frame() {
         use amper_client_core::{RigId, SocketId, Sockets};
