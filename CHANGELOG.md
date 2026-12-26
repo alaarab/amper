@@ -119,6 +119,8 @@ change a JSON key.
 - Loading a font file again, for example when the language changes, no longer keeps another copy of it in memory.
 - On Windows with D3D12, a full shader store deletes its oldest shaders instead of never saving a new one again.
 - In browsers, a model whose streamed data still waits for its turn is no longer downloaded a second time.
+- In browsers other than Safari, assets keep loading during play in a game that nearly fills every frame. Idle time
+  under 2 ms was skipped again and again without an end.
 - Outside browsers, textures that have to be decoded before their upload count with their decoded size in the upload
   budget, so fewer of them load in one frame.
 - Trails keep their full length at high frame rates and when their clock slows down.
