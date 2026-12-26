@@ -22,6 +22,8 @@ glam.workspace = true
 koob.workspace = true
 
 [dev-dependencies]
+amper_client.workspace = true
+amper_script = { path = "../amper_script", features = ["client"] }
 tempfile = "3"
 
 [lints]

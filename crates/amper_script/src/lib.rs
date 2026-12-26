@@ -295,6 +295,10 @@ pub enum Effect {
 pub trait Host {
     fn input(&self, action: &str) -> i64;
     fn effect(&mut self, entity: &str, effect: Effect);
+    /// An effect for an object that doesn't exist, unlike an empty name, which asks for none.
+    fn vacant(&mut self, effect: Effect) {
+        self.effect("", effect)
+    }
     fn actions(&self) -> Vec<String> {
         vec!["right".into()]
     }
