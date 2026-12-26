@@ -177,7 +177,8 @@ pub trait Game: 'static {
 ```
 
 `simulate`, `present` and `ui` are required. The other hooks shown here have defaults. `shell_failed` is called when the
-shell stops on an unrecoverable error such as a lost graphics device; nothing more is drawn after that.
+shell stops on an unrecoverable error such as a lost graphics device; nothing more is drawn after that. It is called once.
+iOS does not let an app exit, so there the shell shows an alert with the error over the last picture.
 
 ## Suspend and resume
 

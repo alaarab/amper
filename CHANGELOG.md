@@ -42,6 +42,8 @@ change a JSON key.
 ### Fixed
 
 - Scrollbars no longer show through a panel that covers their list.
+- On iPhone and iPad, a game that stops on an error such as a lost graphics device now says so in an alert. Before, it
+  tried again without end behind a frozen picture, used the whole processor and called `Game::shell_failed` each time.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
 - Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer
   compiles their graphics pipelines again. The same holds for diffuse scattering after a resize.

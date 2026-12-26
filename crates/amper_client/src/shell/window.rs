@@ -1376,7 +1376,12 @@ struct App<G, F> {
 }
 
 impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F> {
+    /// Reports an error the shell cannot recover from and ends the app. On iOS, which does not let
+    /// an app exit, it stays open without drawing and an alert says so.
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: Error) {
+        if !self.lifecycle.stop() {
+            return;
+        }
         #[cfg(target_arch = "wasm32")]
         {
             report(&error);
@@ -1390,6 +1395,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 live.startup.stage_b_failed(&error, true);
             }
             live.runtime.shell_failed(&error);
+            #[cfg(target_os = "ios")]
+            live.runtime.set_audio_suspended(true);
+        }
+        #[cfg(target_os = "ios")]
+        if let Some(window) = &self.window {
+            amper_platform::ios::show_stopped(window, &error.to_string());
         }
         self.error = Some(error);
         event_loop.exit();
@@ -1908,7 +1919,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             self.sync_page_focus();
         }
         // A backgrounded app draws nothing until `resumed` rebuilds its surface.
-        if self.lifecycle.is_suspended() {
+        if !self.lifecycle.draws() {
             return Ok(());
         }
         #[cfg(target_os = "windows")]
@@ -2807,6 +2818,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
     for App<G, F>
 {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.lifecycle.is_stopped() {
+            return;
+        }
         // A resume after a suspend rebuilds the surface and never re-runs game init.
         if self.lifecycle.is_suspended() {
             self.resume_live(event_loop);
@@ -2935,6 +2949,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
     }
 
     fn memory_warning(&mut self, _: &ActiveEventLoop) {
+        if self.lifecycle.is_stopped() {
+            return;
+        }
         if let Some(live) = &mut self.live {
             // The event loop never delivers this while a frame is being recorded.
             live.runtime
@@ -3025,6 +3042,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         id: WindowId,
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut event: WindowEvent,
     ) {
+        if self.lifecycle.is_stopped() {
+            return;
+        }
         let Some(window) = self
             .window
             .as_ref()
@@ -3281,7 +3301,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
 
     #[cfg(not(target_arch = "wasm32"))]
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.lifecycle.is_suspended() {
+        if !self.lifecycle.draws() {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }

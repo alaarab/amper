@@ -30,12 +30,29 @@ pub(crate) trait LifecycleTarget {
 #[derive(Default)]
 pub(crate) struct Lifecycle {
     suspended: bool,
+    stopped: bool,
 }
 
 impl Lifecycle {
     /// Whether a suspend happened and no resume has completed since.
     pub fn is_suspended(&self) -> bool {
         self.suspended
+    }
+
+    /// Whether an error stopped the app for good, see [`Self::stop`].
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Whether the app may draw: neither in the background nor stopped.
+    pub fn draws(&self) -> bool {
+        !self.suspended && !self.stopped
+    }
+
+    /// Ends the app after an error it cannot recover from. iOS does not let an app exit, so its
+    /// events keep coming. True the first time only, so that the game hears of the error once.
+    pub fn stop(&mut self) -> bool {
+        !std::mem::replace(&mut self.stopped, true)
     }
 
     /// Releases the surface, silences audio, stops the clock and tells the game. Returns false
@@ -53,10 +70,10 @@ impl Lifecycle {
     }
 
     /// Recreates the surface, restores audio and the clock, and tells the game. Returns false when
-    /// the app was already running. A failed surface recreation leaves the app suspended, so a
-    /// later resume can try again.
+    /// the app was already running or an error stopped it. A failed surface recreation leaves the
+    /// app suspended, so a later resume can try again.
     pub fn resume(&mut self, target: &mut impl LifecycleTarget) -> Result<bool, Error> {
-        if !self.suspended {
+        if !self.suspended || self.stopped {
             return Ok(false);
         }
         target.restore()?;
@@ -161,5 +178,24 @@ mod tests {
         assert_eq!(live.surface, Some("surface"));
         assert!(lifecycle.resume(&mut live).unwrap());
         assert_eq!((live.suspended_hooks, live.resumed_hooks), (2, 2));
+    }
+
+    #[test]
+    fn an_error_stops_the_app_once_and_a_resume_does_not_start_it_again() {
+        let mut lifecycle = Lifecycle::default();
+        let mut live = FakeLive::running();
+        assert!(lifecycle.draws());
+
+        assert!(lifecycle.stop());
+        assert!(!lifecycle.draws());
+        assert!(!lifecycle.stop(), "the game hears of the first error only");
+
+        // The game can still save when the player leaves the stopped app.
+        assert!(lifecycle.suspend(&mut live, false));
+        assert_eq!(live.suspended_hooks, 1);
+        assert!(!lifecycle.resume(&mut live).unwrap());
+        assert!(!lifecycle.draws());
+        assert!(live.audio.is_suspended());
+        assert_eq!(live.resumed_hooks, 0);
     }
 }

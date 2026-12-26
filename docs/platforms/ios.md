@@ -53,6 +53,11 @@ keeps its surface and Metal layer. On every resize and resume it keeps exactly
 one Metal layer under the view, sized to the view's bounds, so a rotation or a
 trip to the app switcher cannot leave an old frame around the game.
 
+iOS does not let an app exit. After an error the client cannot recover from,
+such as a lost graphics device, it calls `Game::shell_failed` once, stops
+drawing and sound, and shows an alert that asks the player to close the app and
+open it again.
+
 ## Touch
 
 `touch_controls` places a virtual stick and a button with

@@ -392,6 +392,49 @@ pub fn log_geometry(window: &winit::window::Window, why: &str) {
 
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
+mod alert {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    use objc2_foundation::NSString;
+
+    /// Shows an alert without buttons over what `view`'s window shows.
+    pub(super) fn show(view: &AnyObject, title: &str, message: &str) {
+        /// `UIAlertControllerStyleAlert`.
+        const ALERT: isize = 1;
+        // SAFETY: UIKit calls on live objects, on the main thread. Both strings outlive the call
+        // that copies them, and a nil completion handler is allowed.
+        unsafe {
+            let window: Option<Retained<AnyObject>> = msg_send![view, window];
+            let Some(window) = window else { return };
+            let root: Option<Retained<AnyObject>> = msg_send![&*window, rootViewController];
+            let Some(mut top) = root else { return };
+            // UIKit ignores an alert from a controller that already shows another.
+            loop {
+                let shown: Option<Retained<AnyObject>> = msg_send![&*top, presentedViewController];
+                let Some(shown) = shown else { break };
+                top = shown;
+            }
+            let title = NSString::from_str(title);
+            let message = NSString::from_str(message);
+            let alert: Retained<AnyObject> = msg_send![objc2::class!(UIAlertController),
+                alertControllerWithTitle: &*title, message: &*message, preferredStyle: ALERT];
+            let _: () = msg_send![&*top, presentViewController: &*alert, animated: true,
+                completion: std::ptr::null::<AnyObject>()];
+        }
+    }
+}
+
+/// Tells the player that the game stopped on `error` and has to be opened again. iOS does not let
+/// an app exit, so the client shows this over the last picture. Call it on the main thread.
+#[cfg(target_os = "ios")]
+pub fn show_stopped(window: &winit::window::Window, error: &str) {
+    if let Some(view) = layers::view(window) {
+        let message = format!("Close the app and open it again.\n\n{error}");
+        alert::show(&view, "The game stopped", &message);
+    }
+}
+
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
 mod keyboard {
     use super::geom::Rect;
     use objc2::{
