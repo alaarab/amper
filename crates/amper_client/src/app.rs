@@ -2757,13 +2757,18 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn only_a_menu_in_which_nothing_moves_counts_as_still() -> Result<(), Error> {
-        use crate::render::{GpuCx, wgpu};
+        use crate::{
+            input::{PadControl, PadEvent, PadId},
+            render::{GpuCx, wgpu},
+        };
 
         struct Menu {
             in_match: bool,
             slow: bool,
             scene: bool,
             effect: bool,
+            target: bool,
+            load: bool,
             background: f32,
             quad: f32,
         }
@@ -2790,6 +2795,21 @@ mod tests {
                         Anchor::Point(Vec3::ZERO),
                         &SpawnParams::default(),
                     );
+                }
+                if self.target {
+                    let view = TargetView {
+                        view: crate::glam::Mat4::IDENTITY,
+                        projection: crate::glam::Mat4::IDENTITY,
+                        eye: Vec3::ZERO,
+                        clear: wgpu::Color::BLACK,
+                        lighting: None,
+                    };
+                    cx.render_target(TargetId(0), [8, 8], view);
+                }
+                if self.load {
+                    // Only the next frame asks whether it arrived.
+                    let late = DataPath::from_bytes("late.glb", &b""[..], 0);
+                    cx.assets.request_path(late, None, false).unwrap();
                 }
             }
             fn ui(&mut self, cx: &mut UiCx<'_>) {
@@ -2821,6 +2841,8 @@ mod tests {
                     slow: true,
                     scene: false,
                     effect: false,
+                    target: false,
+                    load: false,
                     background: 0.0,
                     quad: 0.0,
                 })
@@ -2878,9 +2900,29 @@ mod tests {
             step(&mut runtime, true)?;
         }
         assert!(step(&mut runtime, true)?, "the effect ended");
+        runtime.game.target = true;
+        assert!(!step(&mut runtime, true)?, "a target is drawn");
+        runtime.game.target = false;
+        assert!(step(&mut runtime, true)?);
+        let pad = PadId(1);
+        runtime.input.replay_pad_events(&[
+            PadEvent::Connected(pad),
+            PadEvent::Button {
+                pad,
+                control: PadControl::South,
+                pressed: true,
+            },
+        ]);
+        assert!(!step(&mut runtime, true)?, "a controller is in use");
+        runtime.input.queue_cursor(crate::glam::Vec2::ONE);
+        assert!(step(&mut runtime, true)?);
         assert!(!step(&mut runtime, false)?, "nothing was presented");
         runtime.render_status.set_warm(false);
         assert!(!step(&mut runtime, true)?, "the renderer still builds");
+        runtime.render_status.set_warm(true);
+        assert!(step(&mut runtime, true)?);
+        runtime.game.load = true;
+        assert!(!step(&mut runtime, true)?, "a model is on its way");
         Ok(())
     }
 
