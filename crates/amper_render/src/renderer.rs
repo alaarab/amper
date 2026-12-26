@@ -339,6 +339,8 @@ pub struct Renderer {
     scatter: Vec<scatter::Cached>,
     jobs: Vec<Job>,
     selectors: Vec<Selector>,
+    /// Scratch for the uploaded world runs a batch's selectors draw: first instance and count.
+    world_runs: Vec<(u32, u32)>,
     picks: Vec<Pick>,
     /// One past the last order a job of this frame was given, drawn or not.
     job_orders: usize,
@@ -1685,6 +1687,7 @@ impl Renderer {
             scatter: Vec::new(),
             jobs: Vec::with_capacity(4096),
             selectors: Vec::with_capacity(16),
+            world_runs: Vec::new(),
             picks: Vec::with_capacity(4096),
             job_orders: 0,
             instance_data: Vec::with_capacity(4096),
@@ -4768,6 +4771,7 @@ impl Renderer {
             + self.world_jobs.chunks.heap_bytes()
             + vec_bytes(&self.jobs)
             + vec_bytes(&self.selectors)
+            + vec_bytes(&self.world_runs)
             + vec_bytes(&self.picks)
             + vec_bytes(&self.instance_data)
             + vec_bytes(&self.draws)
@@ -5206,7 +5210,10 @@ impl Renderer {
                 }
             }
             if !group.is_sorted_by_key(|job| job.key.4) {
-                group.sort_unstable_by_key(|job| (job.key.4, job.order));
+                // World jobs stay in the order of the uploaded instances, which draws them in runs.
+                group.sort_unstable_by_key(|job| {
+                    (job.key.4, job.is_static(), job.static_index, job.order)
+                });
             }
         }
         // A frame's look override makes one world job dynamic. Keep each key's jobs in one
@@ -5273,6 +5280,7 @@ impl Renderer {
 
             // The distinct selections the batch's passes make, and which jobs each one takes.
             self.selectors.clear();
+            self.world_runs.clear();
             for (_, program) in drawn.clone() {
                 for view in pass_views(&program.state, cascades) {
                     let selector = Selector::new(view, &program.state);
@@ -5301,20 +5309,26 @@ impl Renderer {
                 .iter()
                 .any(|selector| selector.reads == Reads::Each && selector.count > 0);
             if static_batch && !each {
-                // The world's instances are already uploaded: a selector that takes a
-                // contiguous run of them draws that run, and only a view that leaves gaps
-                // copies its survivors into the frame's data.
+                // The world's instances are already uploaded: a selector whose instances lie in
+                // a few runs draws those, and only a view that leaves many gaps copies its
+                // survivors into the frame's data. A shader that reads the instance index
+                // counts through one draw.
+                let one_draw = self.programs[program].reads_instance_index;
                 for index in 0..self.selectors.len() {
                     let selector = self.selectors[index];
-                    let (start, static_instance) = place_world_selector(
+                    let most = if one_draw { 1 } else { selector.most_runs() };
+                    let first = self.world_runs.len();
+                    self.selectors[index].start = self.instance_data.len() as u32;
+                    self.selectors[index].static_instance = place_world_selector(
                         &mut self.instance_data,
+                        &mut self.world_runs,
                         jobs,
                         &self.picks,
                         index,
                         &selector,
+                        most,
                     );
-                    self.selectors[index].start = start;
-                    self.selectors[index].static_instance = static_instance;
+                    self.selectors[index].runs = (first, self.world_runs.len());
                 }
             } else {
                 let flat = each
@@ -5404,6 +5418,14 @@ impl Renderer {
                                 ..draw
                             })
                         }));
+                    } else if selector.static_instance {
+                        let runs = &self.world_runs[selector.runs.0..selector.runs.1];
+                        self.draws
+                            .extend(runs.iter().map(|&(instance, count)| Draw {
+                                instance,
+                                count,
+                                ..draw
+                            }));
                     } else {
                         self.draws.push(draw);
                     }
@@ -5530,7 +5552,24 @@ impl Renderer {
                     }
                 }
             }
-            kept.jobs.sort_unstable_by_key(|job| (job.key, job.order));
+            // Neighbours lie together where the order cannot show, so that the instances a view
+            // sees form few runs. Copies in one place keep the order they were built in.
+            let place = placer(&kept.jobs);
+            kept.jobs.sort_by_cached_key(|job| {
+                let (model, mesh, primitive, ..) = job.key;
+                let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
+                let program = &self.programs[part.program];
+                let movable = !program.reads_instance_index
+                    && program
+                        .pipelines
+                        .iter()
+                        .all(|pass| settles_by_depth(&pass.state));
+                (
+                    job.key,
+                    if movable { place(job.center) } else { 0 },
+                    job.order,
+                )
+            });
             kept.chunks.rebuild(&kept.jobs);
             kept.instances.clear();
             kept.instances
@@ -6144,6 +6183,75 @@ mod tests {
                             == picks.iter().find(|pick| pick.mask & 1 == 1).unwrap().group)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_world_selector_draws_a_few_runs_and_copies_beyond_them() {
+        let mut selector = Selector::new(
+            0,
+            &MaterialPass::new(MaterialPhase::Opaque, "mesh_vertex", None),
+        );
+        let jobs: Vec<_> = (10..20)
+            .map(|index| Job {
+                lod_pose: None,
+                submission_slot: usize::MAX,
+                key: (0, 0, 0, None, 0),
+                instance: Instance::new(Mat4::IDENTITY, None, Default::default(), [0; 3]),
+                static_index: index,
+                depth: 0.0,
+                clearance: [0.0; VIEWS],
+                order: index as usize,
+            })
+            .collect();
+        // Runs of two, three and one with gaps between them.
+        let picks: Vec<_> = [1, 1, 0, 1, 1, 1, 0, 0, 1, 0]
+            .map(|mask| Pick { mask, group: 0 })
+            .into();
+        selector.count = 6;
+        for most in 1..=4 {
+            let (mut data, mut runs) = (Vec::new(), vec![(7, 7)]);
+            let kept =
+                place_world_selector(&mut data, &mut runs, &jobs, &picks, 0, &selector, most);
+            assert_eq!(kept, most >= 3);
+            if kept {
+                assert_eq!(runs, [(7, 7), (10, 2), (13, 3), (18, 1)]);
+                assert!(data.is_empty());
+            } else {
+                assert_eq!((runs.len(), data.len()), (1, 6), "one copy, no runs");
+            }
+        }
+        let most = |count| Selector { count, ..selector }.most_runs();
+        assert_eq!([0, 31, 32, 96, 10_000].map(most), [1, 1, 2, 4, 8]);
+    }
+
+    #[test]
+    fn world_instances_move_together_only_where_depth_settles_the_picture() {
+        let opaque = MaterialPass::new(MaterialPhase::Opaque, "mesh_vertex", None);
+        let shadow = MaterialPass::new(MaterialPhase::Shadow, "shadow_vertex", None);
+        assert!(settles_by_depth(&opaque) && settles_by_depth(&shadow));
+        let mut stencil = StencilState {
+            write_mask: 0xff,
+            ..StencilState::default()
+        };
+        stencil.front.pass_op = StencilOperation::Replace;
+        for shows in [
+            MaterialPass::new(MaterialPhase::Transparent, "mesh_vertex", None),
+            MaterialPass {
+                blend: Some(BlendState::ALPHA_BLENDING),
+                ..opaque.clone()
+            },
+            MaterialPass {
+                depth_write: false,
+                ..opaque.clone()
+            },
+            MaterialPass {
+                depth_compare: CompareFunction::Always,
+                ..shadow
+            },
+            MaterialPass { stencil, ..opaque },
+        ] {
+            assert!(!settles_by_depth(&shows));
         }
     }
 
@@ -6939,7 +7047,7 @@ fn unit_plane(plane: glam::Vec4) -> glam::Vec4 {
 enum Reads {
     /// One draw whose result does not depend on the order of its instances.
     AnyOrder,
-    /// One draw that must see its instances in submission order.
+    /// One draw that must see its instances in the order of the batch.
     InOrder,
     /// One draw per instance, found by its place in the batch.
     Each,
@@ -7031,8 +7139,10 @@ struct Selector {
     span: Option<(usize, usize)>,
     /// Where its instances start in the frame's instance data.
     start: u32,
-    /// Whether `start` indexes the uploaded world instances instead of the frame's data.
+    /// Whether it draws `runs` of the uploaded world instances instead of the frame's data.
     static_instance: bool,
+    /// Its first entry in the batch's world runs, and one past its last.
+    runs: (usize, usize),
 }
 
 impl Selector {
@@ -7047,7 +7157,16 @@ impl Selector {
             span: None,
             start: 0,
             static_instance: false,
+            runs: (0, 0),
         }
+    }
+
+    /// How many runs of the uploaded world are worth drawing before a copy costs less. Copying
+    /// and uploading an instance takes some 30 ns, one more draw 0.3 to 1 µs in each pass that
+    /// shares the selector, so a further run has to save at least 32 instances. The limit of
+    /// eight bounds what every later walk over the frame's draws reads.
+    fn most_runs(&self) -> usize {
+        (1 + self.count as usize / 32).min(8)
     }
 
     fn same(&self, other: &Self) -> bool {
@@ -7155,44 +7274,73 @@ fn lay_out(selectors: &mut [Selector], picks: &mut [Pick], sizes: &mut [u32; GRO
     }
 }
 
-/// Places one selector's instances for a static world batch: the uploaded run when the jobs
-/// it picks are contiguous there, and a copy in the frame's own instance data otherwise.
+/// Places one selector's instances for a static world batch. Up to `most` runs of the uploaded
+/// instances are added to `runs`, in ascending order. Otherwise the instances are copied into
+/// the frame's own data, and the result is false.
 fn place_world_selector(
     instance_data: &mut Vec<Instance>,
+    runs: &mut Vec<(u32, u32)>,
     jobs: &[Job],
     picks: &[Pick],
     index: usize,
     selector: &Selector,
-) -> (u32, bool) {
-    if selector.count == 0 {
-        return (0, true);
-    }
-    let mut first = None;
-    let mut next = 0;
-    let mut contiguous = true;
-    for (job, pick) in jobs.iter().zip(picks) {
-        if !selector.picked(index, pick, job) {
-            continue;
+    most: usize,
+) -> bool {
+    let picked = || {
+        jobs.iter()
+            .zip(picks)
+            .filter(|(job, pick)| selector.picked(index, pick, job))
+            .map(|(job, _)| job)
+    };
+    let first = runs.len();
+    for job in picked() {
+        match runs[first..].last_mut() {
+            Some((start, count)) if *start + *count == job.static_index => *count += 1,
+            _ if runs.len() - first == most => {
+                runs.truncate(first);
+                instance_data.extend(picked().map(|job| job.instance));
+                return false;
+            }
+            _ => runs.push((job.static_index, 1)),
         }
-        match first {
-            None => first = Some(job.static_index),
-            Some(_) if job.static_index != next => contiguous = false,
-            Some(_) => {}
-        }
-        next = job.static_index.wrapping_add(1);
     }
-    let first = first.expect("a selector's count matches the jobs it picks");
-    if contiguous {
-        (first, true)
-    } else {
-        let start = instance_data.len() as u32;
-        instance_data.extend(
-            jobs.iter()
-                .zip(picks)
-                .filter(|(job, pick)| selector.picked(index, pick, job))
-                .map(|(job, _)| job.instance),
-        );
-        (start, false)
+    true
+}
+
+/// Whether a pass ends on the same picture in any order, except where parts of two instances
+/// tie in depth: it keeps the nearer or the farther sample, and neither blends nor counts.
+fn settles_by_depth(state: &MaterialPass) -> bool {
+    use CompareFunction::{Greater, GreaterEqual, Less, LessEqual};
+    state.phase != MaterialPhase::Transparent
+        && state.depth_write
+        && state.blend.is_none()
+        && !state.stencil.is_enabled()
+        && matches!(
+            state.depth_compare,
+            Less | LessEqual | Greater | GreaterEqual
+        )
+}
+
+/// Numbers places so that near ones mostly get near numbers: the bits of the three coordinates
+/// take turns, 1024 steps along the longest side of the box around `jobs`.
+fn placer(jobs: &[WorldJob]) -> impl Fn(Vec3) -> u32 + use<> {
+    let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    for job in jobs.iter().filter(|job| job.center.is_finite()) {
+        low = low.min(job.center);
+        high = high.max(job.center);
+    }
+    let steps = 1024.0 / (high - low).max_element().max(f32::MIN_POSITIVE);
+    move |center| {
+        // The cast sends what is not a number to zero and clamps the rest.
+        let cells = ((center - low) * steps).to_array();
+        let cells = cells.map(|cell| (cell as u32).min(1023));
+        let mut place = 0u32;
+        for bit in (0..10u32).rev() {
+            for cell in cells {
+                place = (place << 1) | ((cell >> bit) & 1);
+            }
+        }
+        place
     }
 }
 
