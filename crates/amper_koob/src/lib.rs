@@ -236,8 +236,8 @@ impl Rules {
             let known = said.as_ref() == Some(&mistake);
             if !known {
                 match self.reload() {
-                    Ok(true) => return Ok(true),
-                    Ok(false) => {}
+                    // `false` too: then what runs is what the files hold by now.
+                    Ok(changed) => return Ok(changed),
                     Err(e) => mistake = e,
                 }
             }
