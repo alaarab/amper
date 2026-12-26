@@ -293,6 +293,10 @@ fn a_key_held_when_a_field_takes_the_keyboard_is_released_and_stays_released() {
     let send = client.game().send.unwrap();
     client.key(&q);
     touch(&mut client, 1, TouchPhase::Started, field);
+    client.step(1);
+    assert!(!client.game().editing, "the finger has not tapped yet");
+    // Enter goes to the first control, the field.
+    tap(&mut client, named(KeyCode::Enter, NamedKey::Enter));
     client.step(2);
     assert!(client.game().editing && !client.game().cast_held);
     touch(&mut client, 1, TouchPhase::Moved, send);
