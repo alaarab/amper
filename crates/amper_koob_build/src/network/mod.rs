@@ -5,6 +5,10 @@ mod table;
 use std::{collections::BTreeMap, fmt::Write, path::PathBuf};
 use table::{Record, Table, Type};
 
+/// What the workspace uses of Koob: a commit, or a version once the pin is one. Another compiler
+/// or runtime can give other results for the same rules, so it is a part of `COMPATIBILITY`.
+const KOOB: &str = "f00b36b8881ab79f7f785a4bb590a441f93dd3ae";
+
 /// Like [crate::code], also writing `FOLDER.network.rs` in OUT_DIR.
 /// Name the records and enums the game exchanges. Their field types come with them.
 pub fn network(folder: &str, names: &[&str]) {
@@ -108,7 +112,7 @@ impl<'a> Network<'a> {
         source.push_str(&generator.source);
 
         // Include changes to function bodies as well as changes to the codec.
-        let hash = fingerprint(env!("CARGO_PKG_VERSION"), &table.files);
+        let hash = fingerprint(&[KOOB, env!("CARGO_PKG_VERSION")], &table.files);
         writeln!(
             source,
             "pub const COMPATIBILITY: u64 = amper_core::wire::schema_fold(&[\n    {hash},"
@@ -249,17 +253,16 @@ impl<'a> Generator<'a> {
     }
 }
 
-/// Each version of Amper has one version of Koob, and other ones can give other results for the
-/// same rules. The same on every system: Git can write the line ends of a checkout as CRLF, and Koob already
+/// The same on every system: Git can write the line ends of a checkout as CRLF, and Koob already
 /// gives the paths with `/`.
-fn fingerprint(version: &str, files: &[(String, String)]) -> u64 {
+fn fingerprint(versions: &[&str], files: &[(String, String)]) -> u64 {
     let mut hash = 14_695_981_039_346_656_037u64;
     let mut add = |part: &str| {
         for b in part.bytes().chain([0]) {
             hash = (hash ^ u64::from(b)).wrapping_mul(1_099_511_628_211);
         }
     };
-    add(version);
+    versions.iter().for_each(|version| add(version));
     for (path, text) in files {
         add(path);
         add(&text.replace("\r\n", "\n"));
@@ -289,14 +292,52 @@ fn identifier(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn the_fingerprint_knows_the_version_but_not_the_line_ends() {
         let files = |text: &str| vec![("rules/a.koob".to_owned(), text.to_owned())];
-        let unix = fingerprint("0.3.0", &files("interface A {\n  x: int\n}\n"));
-        let windows = fingerprint("0.3.0", &files("interface A {\r\n  x: int\r\n}\r\n"));
+        let unix = fingerprint(&["1", "1"], &files("interface A {\n  x: int\n}\n"));
+        let windows = fingerprint(&["1", "1"], &files("interface A {\r\n  x: int\r\n}\r\n"));
         assert_eq!(unix, windows);
-        let other = fingerprint("0.3.1", &files("interface A {\n  x: int\n}\n"));
+        let other = fingerprint(&["2", "1"], &files("interface A {\n  x: int\n}\n"));
         assert_ne!(unix, other);
+    }
+    /// The commit or version in a `Cargo.lock`.
+    fn locked(lock: &str) -> &str {
+        let (_, koob) = lock.split_once("name = \"koob\"\n").unwrap();
+        let koob = koob.split("[[package]]").next().unwrap();
+        let value = |key: &str| {
+            let line = koob.lines().find_map(|line| line.strip_prefix(key));
+            line.map(|line| line.trim_matches('"'))
+        };
+        let git = value("source = ").and_then(|source| source.strip_prefix("git+"));
+        match git {
+            Some(source) => source.split_once('#').unwrap().1,
+            None => value("version = ").unwrap(),
+        }
+    }
+
+    /// Fails when the workspace moves to another Koob: then `KOOB` has to follow.
+    #[test]
+    fn the_koob_in_the_fingerprint_is_the_one_in_use() {
+        let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let lock = std::fs::read_to_string(lock).unwrap().replace("\r\n", "\n");
+        assert_eq!(locked(&lock), KOOB);
+    }
+
+    #[test]
+    fn a_pin_can_be_a_commit_or_a_version() {
+        let lock = |source: &str| {
+            format!(
+                "[[package]]\nname = \"koob\"\nversion = \"0.1.3\"\nsource = \"{source}\"\n\n\
+                 [[package]]\nname = \"other\"\nversion = \"9.0.0\"\n"
+            )
+        };
+        assert_eq!(
+            locked(&lock("git+https://example.com/koob?rev=ab#abcd")),
+            "abcd"
+        );
+        assert_eq!(locked(&lock("registry+https://example.com/index")), "0.1.3");
     }
 }

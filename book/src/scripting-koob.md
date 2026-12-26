@@ -131,8 +131,18 @@ lists or payload cases. The game still decides what to capture and restore for p
 
 Fields and cases keep declaration order. An `int` is an `i64`, a `boolean` is a `bool` and a
 `number` is `values::Number(f64)` or `f32` with `FLOAT_BITS = 32`. The codec preserves the bits.
-A `values::Text` holds up to 256 UTF-8 bytes
-and a `values::List` up to 64 items. Maps and recursive types stop the build.
+A `values::Text` holds up to 256 UTF-8 bytes and a `values::List` up to 64 items. Maps and recursive types stop the build.
+
+To keep existing wire widths and field codecs, use `Network::new(...).bind(...).build()`
+as in `examples/practice-koob/build.rs`. Send the original Rust records. The generated
+`From` and `TryFrom` convert their integer fields and check the ranges on the way back.
+
+Send `&movement::COMPATIBILITY.to_le_bytes()` with `Join::with_body`. After `is_join`,
+call `amper_koob::network::check_join(movement::COMPATIBILITY, &frame[2..])` and refuse
+the connection on error **before** offering a seat. The value covers the compiled sources,
+the versions of Amper and Koob and the generated layouts. Include the schemas of any other
+wire records in the check with `amper_core::wire::schema_fold`. Use the built rules for remote
+matches and rebuild both ends when the rules change.
 
 Any bits can arrive as a `number`, also NaN and infinity, and any value as an `int`. A server
 has to check what clients send before the rules get it:
@@ -142,19 +152,6 @@ if !input.speed.0.is_finite() {
     return Err("the speed isn't a number".into());
 }
 ```
-
-To keep existing wire widths and field codecs, use `Network::new(...).bind(...).build()`
-as in `examples/practice-koob/build.rs`. Send the original Rust records. The generated
-`From` and `TryFrom` convert their integer fields and check the ranges on the way back.
-
-Send `&movement::COMPATIBILITY.to_le_bytes()` with `Join::with_body`. After `is_join`,
-call `amper_koob::network::check_join(movement::COMPATIBILITY, &frame[2..])` and refuse
-the connection on error **before** offering a seat. The value covers the compiled sources,
-the version of Amper and the generated layouts. Another version of Koob within the same
-version of Amper, such as between two commits, isn't noticed: build both ends from the same
-commit. Include the schemas of any other wire records in the check with
-`amper_core::wire::schema_fold`. Use the built rules for remote matches and rebuild both
-ends when the rules change.
 
 ## Change rules while the game runs
 
