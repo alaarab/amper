@@ -3205,8 +3205,8 @@ impl Renderer {
     }
 
     /// Textures, by model, revision and index, that an upload over several frames has completed
-    /// since the last call. Their pixels can go before the rest of the model is uploaded:
-    /// `Assets::release_texture`.
+    /// since the last call. Their pixels can go before the rest of the model is uploaded: see
+    /// [`Assets::release_texture`].
     pub fn take_texture_uploads(&mut self) -> std::vec::Drain<'_, (ModelId, u64, u32)> {
         self.texture_uploads.drain(..)
     }

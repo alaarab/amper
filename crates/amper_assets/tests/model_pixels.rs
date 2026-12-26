@@ -192,6 +192,45 @@ fn a_format_the_device_lacks_arrives_as_the_renderer_would_convert_it() {
 }
 
 #[test]
+fn a_released_texture_leaves_the_others_and_a_reload_restores_it() {
+    let mut model = textured_model();
+    let mut second = model.textures[0].clone();
+    second.name = "bumps".into();
+    model.textures.push(second);
+    let packed = write_zpak(&model, 8, &RustBlockEncoder).unwrap();
+    let mut assets = Assets::default();
+    let id = assets
+        .request_path(DataPath::from_bytes("quad.zpak", packed, 0), None, false)
+        .unwrap();
+    wait_for(&mut assets, id, |assets| assets.model(id).is_some());
+    let revision = assets.revision(id).unwrap();
+    let loaded = assets.model(id).unwrap().textures.clone();
+
+    // Another revision, texture or model releases nothing.
+    assets.release_texture(id, revision + 1, 0);
+    assets.release_texture(id, revision, 2);
+    assets.release_texture(ModelId(u32::MAX), revision, 0);
+    assert!(!assets.pixels_released(id));
+
+    assets.release_texture(id, revision, 0);
+    assert!(assets.pixels_released(id));
+    let released = &assets.model(id).unwrap().textures;
+    assert_eq!(released[0].mips.len(), loaded[0].mips.len());
+    for (mip, old) in released[0].mips.iter().zip(&loaded[0].mips) {
+        assert!(mip.bytes.is_empty());
+        assert_eq!((mip.width, mip.height), (old.width, old.height));
+    }
+    assert!(released[1] == loaded[1], "the other texture stays");
+
+    assets.reload_released(id).unwrap();
+    wait_for(&mut assets, id, |assets| {
+        assets.revision(id) != Some(revision)
+    });
+    assert!(assets.model(id).unwrap().textures == loaded);
+    assert!(!assets.pixels_released(id));
+}
+
+#[test]
 fn released_pixels_empty_the_copy_and_a_reload_restores_them() {
     let packed = write_zpak(&textured_model(), 8, &RustBlockEncoder).unwrap();
     let mut assets = Assets::default();

@@ -30,7 +30,8 @@ change a JSON key.
   packs BC7. A device without ASTC decodes to RGBA8 at half resolution. `pack.color_encoding` in `art.json` takes the
   same names.
 - `TextureFormat::is_astc` and `TextureFormat::block_edge`.
-- `Audio::has_output` tells whether the device plays sound at all.
+- `Audio::has_output` tells whether sound is switched on and has a device to play on. Browsers do not have it, because a
+  page cannot tell whether there is a device.
 - `PresentCx::render_target_waits` tells whether a render target's last submission is still to be drawn.
 - `Renderer::set_point_lights` changes the point light budget of a finished renderer.
 - `Renderer::collect_replaced`, `destroy_replaced`, `rest_target` and `retire` let a host free replaced view textures at
@@ -39,6 +40,8 @@ change a JSON key.
   once for each installed version, so a pack no longer stays in memory for as long as the game runs.
   `amper_platform::android::unpack_asset` does the copy.
 - `Assets::set_texture_support`, `TextureSupport`, and `render::texture_support`, which fills it in for a device.
+- `Assets::release_texture` frees the pixels of a texture that `Renderer::take_texture_uploads` names, while the rest of
+  a large model still uploads. The windowed client does this itself.
 - The environment variable `AMPER_TRACE` switches frame tracing on, like `--trace`. Android starts a game without
   arguments, so tracing was not possible there without the `dev` feature.
 

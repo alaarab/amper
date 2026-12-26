@@ -39,7 +39,8 @@ use std::sync::Mutex;
 #[cfg(not(target_arch = "wasm32"))]
 impl crate::Audio {
     /// Whether [`Self::play_stream`] has an output to play on. False until output is enabled, and on a
-    /// computer without a sound device.
+    /// computer without a sound device. Browsers do not have this method, because a page cannot tell
+    /// whether there is a device: its audio context exists without one.
     pub fn has_output(&self) -> bool {
         self.output.is_some()
     }
