@@ -394,6 +394,8 @@ pub struct Voice {
     resolved: Option<Vec3>,
     /// A rig cue no update has placed yet. Its position comes from the sockets, which only an update has.
     unplaced: bool,
+    /// An unplaced cue that was there when a frame began.
+    waited: bool,
     model: DistanceModel,
     doppler: bool,
     previous: Option<f32>,
@@ -683,10 +685,6 @@ const DECODE_BUDGET_MS: f64 = 3.0;
 /// Seconds between requests to resume a browser context that stopped after it had run.
 #[cfg(target_arch = "wasm32")]
 const RESUME_RETRY: f64 = 1.0;
-
-/// Seconds a one-shot on a rig waits beyond its own length for the update that starts it. A cue played after a frame's
-/// update waits for the next frame.
-const UNPLACED_GRACE: f64 = 0.25;
 
 /// An audio device being opened on its own thread, from [`Audio::open_output`].
 #[cfg(not(target_arch = "wasm32"))]
@@ -1675,6 +1673,7 @@ impl Audio {
             at,
             resolved,
             unplaced,
+            waited: false,
             model: self.space.model,
             doppler: self.space.doppler,
             previous,
@@ -2142,6 +2141,18 @@ impl Audio {
     /// Callers driving frames themselves must advance [FrameTime::index] between frames: the deferred decode pass
     /// runs once per index, so repeating the default index stalls attachment.
     pub fn begin_frame(&mut self, time: FrameTime) {
+        // A cue on a rig waits for the update of its frame, or of the next one if it was played after that. A frame
+        // without an update belongs to a minimized window, and its cues must not all sound late when it is shown.
+        self.voices.retain(|voice| {
+            !voice.unplaced
+                || voice.pending.is_none()
+                || voice.ends_at.is_none()
+                || !std::mem::replace(&mut voice.waited, true)
+        });
+        self.advance(time);
+    }
+
+    fn advance(&mut self, time: FrameTime) {
         amper_client_core::heap_scope!(Audio);
         if time.now.is_finite() {
             self.now = self.now.max(time.now);
@@ -2206,7 +2217,7 @@ impl Audio {
         sockets: Option<&dyn Sockets>,
         events: &[AnimEvent],
     ) {
-        self.begin_frame(time);
+        self.advance(time);
         listener.right = listener.right.try_normalize().unwrap_or(Vec3::X);
         self.listener = listener;
 
@@ -2267,17 +2278,12 @@ impl Audio {
     fn retire_voices(&mut self) {
         let output = &self.output;
         self.voices.retain(|voice| {
-            if voice.pending.is_some() {
-                // A loop waits for the output or its first update. A one-shot that no update started in time is over:
-                // the window is minimized, and it must not sound late with all the others.
-                voice
-                    .ends_at
-                    .is_none_or(|end| end + UNPLACED_GRACE > self.now)
-            } else if let Some(output) = output {
-                !output.finished(voice.bus, voice.handle)
-            } else {
-                voice.ends_at.is_none_or(|end| end > self.now)
-            }
+            // A pending voice waits for the output or for its first update.
+            voice.pending.is_some()
+                || match output {
+                    Some(output) => !output.finished(voice.bus, voice.handle),
+                    None => voice.ends_at.is_none_or(|end| end > self.now),
+                }
         });
         let (voices, now) = (&mut self.voices, self.now);
         self.fading.retain(|fading| {
