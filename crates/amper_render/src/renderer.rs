@@ -283,6 +283,7 @@ pub struct Renderer {
     /// The main view's sky radiance, once a target with a sky takes turns in the cube that
     /// materials sample. Before that the main view bakes into that cube itself.
     main_sky: Option<TextureView>,
+    panoramas: crate::sky::Panoramas,
     asset_upload_budget: AssetUploadBudget,
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     live_shaders: Vec<live::Shader>,
@@ -1612,6 +1613,7 @@ impl Renderer {
             defaults,
             sky: None,
             main_sky: None,
+            panoramas: Vec::new(),
             asset_upload_budget,
             stock_programs: default_modules.len(),
             staged_models: if staged {
@@ -3100,6 +3102,7 @@ impl Renderer {
                     .unwrap_or(self.lighting)
                     .sun,
                 frame.view_projection.inverse(),
+                &mut self.panoramas,
             );
             let energy = frame.scene.environment.unwrap_or_default().ambient_energy;
             uniform.sh = sky.sh.map(|v| (v * energy).extend(0.).to_array());
@@ -3653,6 +3656,7 @@ impl Renderer {
                     .unwrap_or(self.lighting)
                     .sun,
                 frame.view_projection.inverse(),
+                &mut self.panoramas,
             );
             if let Some(cube) = &self.main_sky {
                 crate::sky::copy_cube(encoder, cube, self.defaults.sky());
@@ -3876,16 +3880,10 @@ impl Renderer {
             }
             return Ok(total_draws);
         }
-        let clip_scene = |pass: &mut crate::pipeline_stats::FramePass<'_, '_>, [w, h]: [u32; 2]| {
-            if let Some([l, t, r, b]) = frame.scene.viewport_clip {
-                let edge = |v: f32, n: u32| (v.clamp(0., 1.) * n as f32).round() as u32;
-                let (x, y) = (edge(l, w), edge(t, h));
-                pass.set_scissor_rect(
-                    x,
-                    y,
-                    edge(r, w).saturating_sub(x),
-                    edge(b, h).saturating_sub(y),
-                );
+        let clip_scene = |pass: &mut crate::pipeline_stats::FramePass<'_, '_>, size: [u32; 2]| {
+            if frame.scene.viewport_clip.is_some() {
+                let [x, y, width, height] = clip_rect(frame.scene.viewport_clip, size);
+                pass.set_scissor_rect(x, y, width, height);
             }
         };
         // Reuse MSAA colour and depth before the opaque clear. Only the resolved
@@ -4271,10 +4269,14 @@ impl Renderer {
             }
         }
         self.post.area(gpu.queue, frame.scene.arena_ev);
+        // Only the visible part of the scene counts. An empty clip keeps the last reading.
+        let area = clip_rect(frame.scene.viewport_clip, targets.size);
         if !self.warming
+            && area[2] > 0
+            && area[3] > 0
             && let Some((meter, inputs)) = self.post.exposure.as_mut().zip(targets.meter.as_ref())
         {
-            total_draws += meter.encode(encoder, gpu.queue, inputs, frame.time.now, stats);
+            total_draws += meter.encode(encoder, gpu.queue, (inputs, area), frame.time.now, stats);
         }
         let mut lens = targets.lens.lock().unwrap();
         let camera_post = if active {
@@ -7534,6 +7536,22 @@ impl PreviewWork {
             post_params,
         }
     }
+}
+
+/// The pixels of [`Scene::viewport_clip`] as left, top, width and height, all of them
+/// without a clip.
+fn clip_rect(clip: Option<[f32; 4]>, [w, h]: [u32; 2]) -> [u32; 4] {
+    let Some([l, t, r, b]) = clip else {
+        return [0, 0, w, h];
+    };
+    let edge = |v: f32, n: u32| (v.clamp(0., 1.) * n as f32).round() as u32;
+    let (x, y) = (edge(l, w), edge(t, h));
+    [
+        x,
+        y,
+        edge(r, w).saturating_sub(x),
+        edge(b, h).saturating_sub(y),
+    ]
 }
 
 /// The largest side of a texture or shadow atlas a game's content may use. GL devices allow
