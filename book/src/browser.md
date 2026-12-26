@@ -235,7 +235,8 @@ Check `assets.error(far)` and `FileState::Failed` to keep a fallback on errors.
 For RGBA input, `amper pack --color-encoding bc7` uses the default BC7 color
 encoding. Choose `legacy` for BC1 opaque color and BC3 with alpha, or `rgba8`
 for uncompressed color. The pack stores KTX2 mip levels with independent zstd
-frames. Compression is lossy. Check fine text and gradients on the target device.
+frames. The loader unpacks large levels in steps of up to 64 KiB of output so the page
+can draw between steps. Compression is lossy. Check fine text and gradients on the target device.
 
 The client requests BC support if the adapter advertises it. Both streamed and
 whole textures use GPU blocks when the selected top level is block aligned.

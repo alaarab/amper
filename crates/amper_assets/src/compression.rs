@@ -14,7 +14,7 @@ const WINDOW_LIMIT: u64 = 32 * 1024 * 1024;
 pub(crate) const UNPROVEN_RATIO: usize = 16;
 
 /// Bytes decoded per step, so the browser can yield between decompression steps.
-const STEP: usize = 64 * 1024;
+pub(crate) const STEP: usize = 64 * 1024;
 
 fn plausible(packed: usize, expected: usize) -> bool {
     expected <= packed.saturating_mul(UNPROVEN_RATIO)

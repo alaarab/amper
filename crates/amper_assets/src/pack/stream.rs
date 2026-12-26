@@ -16,6 +16,7 @@ use crate::{Mip, Model, Texture, TextureLayout};
 #[derive(Default)]
 pub struct ZpakStream {
     input: Input,
+    // Geometry and texture levels never decode at the same time.
     frame: Option<FrameDecode>,
     model: Option<Model>,
     entries: Vec<TextureEntry>,
@@ -247,12 +248,13 @@ impl ZpakStream {
         self.input.needed
     }
 
-    /// Source payload still owned by the decoder, including the active zstd model frame.
+    /// Source payload still owned by the decoder, including the active model or texture frame.
     pub fn source_capacity(&self) -> usize {
         self.input.bytes.capacity() + self.frame.as_ref().map_or(0, FrameDecode::source_capacity)
     }
 
-    /// Decoded payload of the next mip when its full encoded input is available.
+    /// Decoded bytes to reserve before starting the next mip. Keep the reservation across
+    /// [`PackStep::Decoding`] until [`PackStep::Mip`] delivers the level.
     pub fn next_mip_bytes(&self) -> Option<usize> {
         let state = self.texture.as_ref()?;
         let level = state.index.len().checked_sub(self.mips.len() + 1)?;
@@ -385,24 +387,46 @@ impl ZpakStream {
         let state = self.texture.as_ref().expect("indexed texture");
         if self.mips.len() < state.index.len() {
             let level = state.index.len() - self.mips.len() - 1;
-            let (range, _) = state.index.level_range(level);
+            let (range, decoded) = state.index.level_range(level);
             let range = state.start + range.start..state.start + range.end;
-            if self.input.position() != range.start {
-                self.input.skip(range.start);
-                return Ok(self.input.wait_step());
+            if self.frame.is_none() {
+                if self.input.position() > range.start {
+                    return Err("invalid APAK texture frame".into());
+                }
+                if self.input.position() != range.start {
+                    self.input.skip(range.start);
+                    return Ok(self.input.wait_step());
+                }
+                if !self.input.available(range.end) {
+                    return Ok(PackStep::NeedBytes);
+                }
+                if decoded > crate::compression::STEP && state.index.is_supercompressed() {
+                    self.frame = Some(FrameDecode::new(self.input.take(range.clone()), decoded)?);
+                }
             }
-            if !self.input.available(range.end) {
-                return Ok(PackStep::NeedBytes);
-            }
-            let mip = state
-                .index
-                .read_level(level, self.input.slice(range.clone()))?;
-            self.input.discard(range.end);
+            let layout = state.index.layout();
+            let mip = if let Some(frame) = &mut self.frame {
+                let Some(bytes) = frame.advance()? else {
+                    return Ok(PackStep::Decoding);
+                };
+                self.frame = None;
+                Mip {
+                    width: (layout.width >> level).max(1),
+                    height: (layout.height >> level).max(1),
+                    bytes,
+                }
+            } else {
+                let mip = state
+                    .index
+                    .read_level(level, self.input.slice(range.clone()))?;
+                self.input.discard(range.end);
+                mip
+            };
             self.mips.push(mip);
             return Ok(PackStep::Mip {
                 texture: texture as u32,
                 level: level as u32,
-                layout: state.index.layout(),
+                layout,
                 mip: self.mips.last().expect("appended mip"),
             });
         }
