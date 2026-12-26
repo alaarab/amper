@@ -5,6 +5,7 @@ Use the [art pipeline](art-pipeline.md) to produce a model, then check its mesh 
 When glTF primitives share vertex data, each keeps its referenced vertices in source order.
 Bounds and texture coordinate ranges are local to that primitive. The decoded vertices, indices,
 second UVs and vertex colours together have a 256 MiB limit across the model.
+Packs allow up to eight colour sets per primitive, each with one RGBA value per vertex.
 
 For GLB models, the native asset worker builds a full mip chain for each PNG using the same
 colour, normal or data filtering as packing. The browser loader only reduces PNGs that exceed

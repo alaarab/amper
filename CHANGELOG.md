@@ -11,6 +11,7 @@ change a JSON key.
 
 - Each glTF primitive now keeps only the vertices it uses and computes its own bounds within the model's decoded geometry limit.
 - GLB textures from PNG images now get smaller levels on native loads and fit the 2048-pixel content limit in browsers.
+- Packs now reject more than eight vertex colour sets per primitive and check each set against the vertex count as it arrives.
 
 ## [0.3.25] - 2026-12-26
 
