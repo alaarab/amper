@@ -66,9 +66,13 @@ Call `bindings.present(cx, unknown)` when drawing. Without a window or sound dev
 `play` requests a clip. `level` requests a scene change (called `scene` in Rhai).
 `audio` plays a centered sound and `spatial` plays at a world position. Both use the
 mixer's default gain. `stop` targets the latest voice for that object and sound.
-A stop before playback reaches `unknown`, as does a missing registration.
+A stop before playback reaches `unknown`, as does a missing registration. So can a stop
+for a sound that has already ended.
 An object keeps its name for effects on its last tick. A sound request for
 a slot that is already empty reaches `unknown` without starting a voice.
+For music or a click that belongs to no object, use -1 as its number:
+`Amper.audio(-1, "music")`. Ticks that are played again after a restore send their
+effects again, so give them a host that drops what was already heard.
 
 ## Rules that nothing may break
 

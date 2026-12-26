@@ -236,3 +236,61 @@ function update(world: World, actions: Actions, seconds: number): World {
     assert_eq!(audio.drain_calls().count(), 0);
     assert_eq!(unknown, [(String::new(), Effect::Audio("bell".into()))]);
 }
+
+fn two_steps(first: &str, then: &str) -> (Audio, Vec<(String, Effect)>) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!(
+        r#"
+interface World {{ scene: Scene, out: Command[] }}
+function start(): World {{ return {{ scene: Amper.scene(), out: [] }} }}
+function update(world: World, actions: Actions, seconds: number): World {{
+    if (world.scene.tick == 0) {{ {first} }} else {{ {then} }}
+    return world
+}}"#
+    );
+    std::fs::write(dir.path().join("rules.koob"), source).unwrap();
+    let mut rules = Rules::open(dir.path()).unwrap();
+    let object = [("object".into(), Entity::default())];
+    let mut scene = JsonScene::new("scene.json".into(), object.into());
+    let mut bindings = Bindings::default();
+    bindings.sounds.insert("bell".into(), SoundId(7));
+    let (mut audio, mut unknown) = (Audio::null(4, 16), vec![]);
+    for _ in 0..2 {
+        rules.tick(&mut scene, bindings.host()).unwrap();
+        bindings.present_to(&mut audio, &mut Anim::default(), |id, effect| {
+            unknown.push((id.to_owned(), effect.clone()));
+        });
+    }
+    (audio, unknown)
+}
+
+#[test]
+fn a_sound_needs_no_object() {
+    let (mut audio, unknown) = two_steps(
+        r#"world.out.push(Amper.audio(-1, "bell"))"#,
+        r#"world.out.push(Amper.stop(-1, "bell"))
+        world.out.push(Amper.spatial(-1, "bell", { x: 1, y: 0, z: 0 }))"#,
+    );
+    let calls: Vec<_> = audio.drain_calls().collect();
+    let [
+        AudioCall::Play(_, Emit::Ui, _, Some(first)),
+        AudioCall::Stop(stopped, 0.0),
+        AudioCall::Play(_, Emit::World(Vec3::X), _, Some(_)),
+    ] = calls[..]
+    else {
+        panic!("{calls:?}")
+    };
+    assert_eq!(first, stopped);
+    assert_eq!(unknown, []);
+}
+
+#[test]
+fn a_vacant_slot_stops_no_other_sound() {
+    let (mut audio, unknown) = two_steps(
+        r#"world.scene = Amper.remove(world.scene, 0)
+        world.out.push(Amper.audio(-1, "bell"))"#,
+        r#"world.out.push(Amper.stop(0, "bell"))"#,
+    );
+    assert_eq!(audio.drain_calls().count(), 1);
+    assert_eq!(unknown, [(String::new(), Effect::Stop("bell".into()))]);
+}

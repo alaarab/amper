@@ -18,12 +18,16 @@ pub struct Bindings {
     pub sounds: BTreeMap<String, SoundId>,
     pub animations: BTreeMap<String, BTreeMap<String, (RigId, LayerId, ClipId)>>,
     voices: BTreeMap<(String, String), amper_client::audio::VoiceHandle>,
+    /// How many voices there may be before the ones that ended are taken out.
+    sweep: usize,
     frame: Frame,
 }
 #[derive(Default)]
 struct Frame {
     input: BTreeMap<String, i64>,
     pending: Vec<(String, Effect)>,
+    /// What to play or stop for objects that don't exist. It only gets reported.
+    vacant: Vec<Effect>,
 }
 impl Host for Frame {
     fn actions(&self) -> Vec<String> {
@@ -34,6 +38,12 @@ impl Host for Frame {
     }
     fn effect(&mut self, id: &str, effect: Effect) {
         self.pending.push((id.to_owned(), effect))
+    }
+    fn vacant(&mut self, effect: Effect) {
+        match effect {
+            Effect::Impulse(..) | Effect::Signal(_) | Effect::Scene(_) => self.effect("", effect),
+            _ => self.vacant.push(effect),
+        }
     }
 }
 impl Bindings {
@@ -110,10 +120,13 @@ impl Bindings {
         anim: &mut Anim,
         mut unknown: impl FnMut(&str, &Effect),
     ) {
+        for effect in self.frame.vacant.drain(..) {
+            unknown("", &effect);
+        }
         for (id, effect) in self.frame.pending.drain(..) {
             match &effect {
                 Effect::Audio(key) | Effect::Spatial(key, _)
-                    if !id.is_empty() && self.sounds.contains_key(key) =>
+                    if self.sounds.contains_key(key) =>
                 {
                     let at = if let Effect::Spatial(_, position) = &effect {
                         Emit::World(*position)
@@ -122,6 +135,10 @@ impl Bindings {
                     };
                     if let Some(voice) = audio.play(self.sounds[key], at, &PlayParams::default()) {
                         self.voices.insert((id, key.clone()), voice);
+                        if self.voices.len() > self.sweep {
+                            self.voices.retain(|_, v| audio.voice_mix(*v).is_some());
+                            self.sweep = 64.max(self.voices.len() * 2);
+                        }
                     }
                 }
                 Effect::Stop(key) => {
