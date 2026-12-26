@@ -356,6 +356,9 @@ impl DisplayHost for Driver<'_> {
     fn rebuild_allowed(&self) -> bool {
         true
     }
+    fn rebuild_settle(&self) -> std::time::Duration {
+        self.host.rebuild_settle()
+    }
     fn rebuild(&mut self, d: &DisplaySettings, a: &DisplaySettings) -> Result<(), Error> {
         if self.host.reject_game_rebuild
             && !self.runtime.video_owned()

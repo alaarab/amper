@@ -31,6 +31,7 @@ change a JSON key.
   same names.
 - `TextureFormat::is_astc` and `TextureFormat::block_edge`.
 - `PresentCx::render_target_waits` tells whether a render target's last submission is still to be drawn.
+- `Renderer::set_point_lights` changes the point light budget of a finished renderer.
 - `Renderer::collect_replaced`, `destroy_replaced`, `rest_target` and `retire` let a host free replaced view textures at
   once. The client shell does so in browsers.
 
@@ -42,6 +43,8 @@ change a JSON key.
 - A phone draws a still menu at 30 frames per second instead of 60, to save battery and heat. The first touch, key or
   change on the screen brings the full rate back at once. It never happens in a match, while a scene, target or effect
   is drawn, while a text field is edited, while a controller is in use or while something loads.
+- A game's own quality controls rebuild the renderer once a value has not changed for a quarter of a second, not at every
+  step of a slider. A new point light budget needs no rebuild and changes with the next frame.
 
 ### Fixed
 

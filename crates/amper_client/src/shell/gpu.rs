@@ -1128,6 +1128,13 @@ impl Renderer {
         self.scene.as_ref().map(crate::render::Renderer::preset)
     }
 
+    /// See [`set_point_lights`](crate::render::Renderer::set_point_lights).
+    pub(crate) fn set_point_lights(&mut self, budget: usize) {
+        if let Some(scene) = &mut self.scene {
+            scene.set_point_lights(budget);
+        }
+    }
+
     /// The scene renderer's preset and shadow settings, as it runs them.
     pub(crate) fn scene_settings(&self) -> Option<(Preset, crate::render::ShadowSettings)> {
         self.scene

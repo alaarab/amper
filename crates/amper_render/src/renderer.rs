@@ -260,6 +260,9 @@ const COMPILING_ASIDE: usize = 2;
 /// Total streamed texture bytes a main view may upload per submission.
 const STREAM_UPLOAD_BUDGET: usize = 4 << 20;
 
+/// Point lights the frame uniforms have room for.
+const MAX_POINT_LIGHTS: usize = 32;
+
 /// Fixed-pass scene renderer. Browsers create material pipelines as the scene uses them.
 pub struct Renderer {
     manual_scale: Option<f32>,
@@ -1009,6 +1012,11 @@ struct PendingWarmup {
 }
 
 impl Renderer {
+    /// Changes [`RenderQuality::point_lights`] for the next frame.
+    pub fn set_point_lights(&mut self, budget: usize) {
+        self.point_lights = budget.min(MAX_POINT_LIGHTS);
+    }
+
     /// Collects the view textures that a new size, quality or effect replaces, for a host that
     /// calls [`destroy_replaced`](Self::destroy_replaced) after every submission.
     ///
@@ -1767,7 +1775,9 @@ impl Renderer {
             draw_upload_budget: None,
             // Setup made these, not a frame.
             counted_pipelines: collector.in_frames(),
-            point_lights: quality.map_or(preset.point_light_budget(), |q| q.point_lights.min(32)),
+            point_lights: quality.map_or(preset.point_light_budget(), |q| {
+                q.point_lights.min(MAX_POINT_LIGHTS)
+            }),
             capture_classes: setup
                 .capture_classes
                 .iter()

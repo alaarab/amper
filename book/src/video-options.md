@@ -133,6 +133,15 @@ Calling `Settings::save()` writes that pending display too. Revert and expiry
 restore the live settings but usually leave the file alone. Use the shell's
 save request to save other preferences with the confirmed display.
 
+A new preset, shadow size or filter, MSAA, HDR, bloom, ambient occlusion or SSGI needs a new
+renderer, and building it stops the picture for a moment. The shell waits until these
+values have not changed for a quarter of a second, so a slider that writes every frame
+causes one rebuild. All other fields of the same edit wait with them. If you confirm
+during the wait, the edit is saved at once and applied after it. The point light budget
+needs no new renderer and changes with the next frame.
+For a slider, send `confirm_display` when the player releases it, not for each step:
+each confirmation writes the settings file.
+
 Game requests can retain the confirmed manual scale and range while changing
 other fields. Only Video can submit a new scale or range above 100%.
 Calling `set_preset` in game controls replaces a Video manual scale with Auto

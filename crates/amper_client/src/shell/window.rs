@@ -970,7 +970,10 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
         display: &DisplaySettings,
         applied: &DisplaySettings,
     ) -> Result<(), Error> {
-        if display.render_profile() != applied.render_profile() {
+        if display.same_renderer(applied) {
+            self.renderer
+                .set_point_lights(display.quality.point_lights as usize);
+        } else {
             let mut renderer = self.quality_renderer(display)?;
             renderer.take_models(&self.surface.gpu, self.renderer);
             if let Err(error) = self
