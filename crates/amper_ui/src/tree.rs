@@ -1441,14 +1441,42 @@ impl Screen {
         if !self.class_hides(i, class) {
             return;
         }
-        let name = &self.doc.nodes[self.dom.instances[i].def].name;
-        if name.is_empty() {
+        let instances = &self.dom.instances;
+        let from = &self.doc.nodes[instances[i].def];
+        if from.name.is_empty() {
             return;
         }
-        if let Some(copy) = self.named(name, class)
-            && !self.class_hides(copy, class)
-        {
-            self.focus = Some(self.dom.instances[copy].id);
+        // The same item field in another row belongs to a different model.
+        let row = |mut child: usize| {
+            while let Some(parent) = instances[child].parent {
+                if self.doc.nodes[instances[parent].def].item == Some(instances[child].def) {
+                    return Some(child);
+                }
+                child = parent;
+            }
+            None
+        };
+        let owner = match &from.bind {
+            Some(crate::data::Binding::Item(_)) if from.kind == WidgetKind::TextInput => row(i),
+            _ => None,
+        };
+        if let Some(copy) = (0..instances.len()).find(|&j| {
+            self.doc.nodes[instances[j].def].name == from.name
+                && !self.class_hides(j, class)
+                && (owner.is_none() || row(j) == owner)
+        }) {
+            self.focus = Some(instances[copy].id);
+            let to = &self.doc.nodes[instances[copy].def];
+            if from.kind == WidgetKind::TextInput
+                && to.kind == WidgetKind::TextInput
+                && from.bind.is_some()
+                && from.bind == to.bind
+                && from.password == to.password
+            {
+                // Move the entire edit, including the write counters, undo stacks and preedit.
+                let edit = self.dom.instances[i].edit.replace(Edit::default());
+                self.dom.instances[copy].edit = edit;
+            }
         }
     }
 
@@ -5053,6 +5081,117 @@ mod paint_tests {
         ui.set_scale_factor(4.);
         ui.compose([2560, 1440], Mat4::IDENTITY);
         assert!(ui.placed.len() >= 11, "expected the list and ten rows");
+    }
+
+    fn field_copies(password: bool, other: &str) -> Ui {
+        let mut ui = Ui::default();
+        ui.model().declare("value", Kind::Text);
+        ui.model().declare("other", Kind::Text);
+        let source = r#"{"screen":"menu","layer":"menu","default_focus":"entry",
+            "size_classes":[{"name":"small","max_width":1000}],
+            "root":{"box":{"children":[
+                {"text_input":{"id":"entry","bind":"value","password":MASK,
+                    "size_classes":{"small":{"visible":false}}}},
+                {"text_input":{"id":"entry","bind":"OTHER","visible":false,
+                    "size_classes":{"small":{"visible":true}}}}
+            ]}}}"#
+            .replace("MASK", &password.to_string())
+            .replace("OTHER", other);
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("menu.json", source.into_bytes(), 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        ui
+    }
+
+    #[test]
+    fn field_copies_share_the_active_edit_across_size_classes() {
+        let mut ui = field_copies(false, "value");
+        let slot = ui.model().find("value").unwrap();
+        assert!(ui.edit(ImeEdit::Commit("A")));
+        ui.layout([800, 600]);
+        assert!(ui.edit(ImeEdit::Commit("B")));
+        ui.layout([2560, 1440]);
+        assert!(ui.edit(ImeEdit::Commit("C")));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.model().text(slot), Some("ABC"));
+        assert_eq!(ui.edit_value(), Some(("ABC", 3..3)));
+        assert_eq!(ui.instance(ui.focused().unwrap()).run.text, "ABC");
+
+        ui.edit(ImeEdit::Move {
+            direction: Direction::Left,
+            extend: true,
+        });
+        ui.edit(ImeEdit::Preedit("xy", Some(1)));
+        ui.layout([800, 600]);
+        assert_eq!(ui.edit_value(), Some(("ABC", 2..3)));
+        let field = ui.instance(ui.focused().unwrap());
+        assert_eq!(field.run.text, "ABxyC");
+        assert_eq!(field.edit.as_ref().unwrap().composition_cursor, Some(1));
+        ui.edit(ImeEdit::Commit("D"));
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.edit_value(), Some(("ABD", 3..3)));
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("ABC", 2..3)));
+        ui.layout([800, 600]);
+        ui.undo_edit(true);
+        assert_eq!(ui.edit_value(), Some(("ABD", 3..3)));
+
+        ui.model().replace_text(slot, "new");
+        ui.layout([2560, 1440]);
+        assert_eq!(ui.edit_value(), Some(("new", 3..3)));
+    }
+
+    #[test]
+    fn a_field_copy_keeps_the_edit_in_its_own_row() {
+        let mut ui = Ui::default();
+        let list = ui.model().declare("items", Kind::List);
+        ui.model().set_len(list, 2);
+        for i in 0..2 {
+            ui.model().item(list, i).declare("name", Kind::Text);
+        }
+        let source = br#"{"screen":"menu","layer":"menu","size_classes":[{"name":"small","max_width":1000}],
+            "root":{"repeat":{"list":"items","item":{"box":{"children":[
+                {"text_input":{"id":"entry","bind":"name","size_classes":{"small":{"visible":false}}}},
+                {"text_input":{"id":"entry","bind":"name","visible":false,"size_classes":{"small":{"visible":true}}}}
+            ]}}}}}"#;
+        let menu = ui
+            .load_screen(&DataPath::from_bytes("menu.json", &source[..], 0))
+            .unwrap();
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+        let second = ui
+            .placed
+            .iter()
+            .copied()
+            .find(|&p| ui.instance(p).repeated == Some(1) && ui.spec(p).name == "entry")
+            .unwrap();
+        ui.focus(ui.instance(second).id);
+        assert!(ui.edit(ImeEdit::Commit("A")));
+        ui.layout([800, 600]);
+        assert_eq!(ui.instance(ui.focused().unwrap()).repeated, Some(1));
+        assert_eq!(ui.edit_value(), Some(("A", 1..1)));
+    }
+
+    #[test]
+    fn password_copies_stay_masked_and_never_transfer_to_another_binding() {
+        let mut ui = field_copies(true, "value");
+        ui.edit(ImeEdit::Commit("pin"));
+        ui.edit(ImeEdit::Preedit("x", None));
+        ui.layout([800, 600]);
+        assert!(ui.editing_password());
+        assert_eq!(ui.instance(ui.focused().unwrap()).run.text, "••••");
+
+        let mut ui = field_copies(true, "other");
+        ui.edit(ImeEdit::Commit("pin"));
+        ui.edit(ImeEdit::Preedit("x", None));
+        ui.layout([800, 600]);
+        assert!(!ui.editing_password());
+        assert_eq!(ui.edit_value(), Some(("", 0..0)));
+        assert!(ui.instance(ui.focused().unwrap()).run.text.is_empty());
+        ui.undo_edit(false);
+        assert_eq!(ui.edit_value(), Some(("", 0..0)));
     }
 
     #[test]

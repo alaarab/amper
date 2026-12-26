@@ -1507,7 +1507,7 @@ impl StyleDoc {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Binding {
     Root(SlotId),
     /// Boxed, because a node has room for a dozen bindings and most have none.
@@ -1515,7 +1515,7 @@ pub(crate) enum Binding {
 }
 
 /// A field of the row a node sits in, and the kinds of value it takes.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ItemField {
     pub(crate) name: String,
     kinds: &'static [Kind],
@@ -1758,11 +1758,19 @@ const MAX_NODES: usize = 65_536;
 /// when [MAX_NODES] is never reached: every node or block the load visits is counted.
 const MAX_PASSES: usize = 65_536;
 
+/// A text binding at load time, before any list rows have been instantiated.
+#[derive(PartialEq, Eq, Hash)]
+enum InputSlot {
+    Root(SlotId),
+    Item(String, String),
+}
+
 /// What one screen load builds up.
 struct Pass<'a> {
     assets: &'a ScreenAssets,
     classes: &'a [SizeClass],
     nodes: Vec<Node>,
+    input_copies: IdMap<(String, InputSlot), Vec<usize>>,
     inferred: IdMap<(String, String), Vec<Kind>>,
     /// `for` passes made so far, against [MAX_PASSES].
     passes: usize,
@@ -1827,6 +1835,7 @@ impl Compiler<'_> {
             assets: &assets,
             classes: &size_classes,
             nodes: Vec::new(),
+            input_copies: IdMap::new(),
             inferred: IdMap::new(),
             passes: 0,
         };
@@ -1837,6 +1846,14 @@ impl Compiler<'_> {
         // A game keeps every screen it loads, and a node is large: hold no spare room.
         let mut nodes = pass.nodes;
         nodes.shrink_to_fit();
+        // A plain copy would reveal the shared model value even without focus.
+        for copies in pass.input_copies.values() {
+            if copies.iter().any(|&i| nodes[i].password) {
+                for &i in copies {
+                    nodes[i].password = true;
+                }
+            }
+        }
         for (phase, screen) in [doc.enter, doc.exit].into_iter().enumerate() {
             nodes[root].animations[phase] = nodes[root].animations[phase].or(screen);
             for i in (0..nodes.len()).rev() {
@@ -2121,6 +2138,20 @@ impl Compiler<'_> {
         }
         if pass.nodes.len() >= MAX_NODES {
             return Err(site.locate(format!("a screen may have at most {MAX_NODES} nodes")));
+        }
+        if !pass.classes.is_empty()
+            && node.kind == WidgetKind::TextInput
+            && !node.name.is_empty()
+            && let Some(binding) = &node.bind
+        {
+            let slot = match binding {
+                Binding::Root(slot) => InputSlot::Root(*slot),
+                Binding::Item(field) => InputSlot::Item(scope.to_owned(), field.name.clone()),
+            };
+            pass.input_copies
+                .entry((node.name.clone(), slot))
+                .or_default()
+                .push(pass.nodes.len());
         }
         pass.nodes.push(node);
         Ok(pass.nodes.len() - 1)

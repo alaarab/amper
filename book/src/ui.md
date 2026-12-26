@@ -401,7 +401,8 @@ matches can merge them:
    in both places, each hidden with `"visible": false` where it does not belong. The copies can share an id:
    `Ui::node` returns the copy the window's class shows, and `default_focus` goes to it. A `NodeRef` names one
    copy, so a game that keeps one asks `Ui::node` again when `Ui::size_class` changes, and after the first frame
-   for one it took in init, before the window size was known.
+   for one it took in init, before the window size was known. Text inputs with the same id and binding carry
+   the current edit across the switch. If one copy masks a password, all copies of that field mask it.
 4. Load the one screen, push it once, and drop the code that popped and pushed per shape.
 
 A game that expanded its own templates in code before `load_screen` can move them into the screen: each template
