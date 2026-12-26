@@ -152,3 +152,9 @@ fn built() {
 fn long_built() {
     model::endurance(code!("stress").built());
 }
+
+#[test]
+fn inspection_identifies_built_in_rules() {
+    let rules = Rules::open(code!("rules").built()).unwrap();
+    assert_eq!(rules.inspect().version, amper_edit::rules::Version::BuiltIn);
+}

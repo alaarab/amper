@@ -1,4 +1,5 @@
 //! Scene editing independent of the renderer. Entity ids are keys, never array offsets.
+pub mod rules;
 pub mod scatter;
 pub use amper_derive::Edit;
 use glam::{Affine3A, Quat, Vec3};
