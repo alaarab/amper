@@ -4986,7 +4986,7 @@ impl Renderer {
                     }
                     Some([a, b]) => ShadowFrame::fit_box(a, b, light, self.settings),
                     None => {
-                        let view = self.frame_view(frame).unwrap_or(Mat4::IDENTITY);
+                        let view = self.camera_view(frame);
                         ShadowFrame::fit(frame.view_projection, view, light, self.settings)
                     }
                 }
@@ -5000,10 +5000,7 @@ impl Renderer {
         target: Option<&TargetView>,
     ) -> (Uniforms, ShadowFrame) {
         let inputs = &frame.scene.frame_inputs;
-        let view = target
-            .map(|target| target.view)
-            .or_else(|| self.frame_view(frame))
-            .unwrap_or(Mat4::IDENTITY);
+        let view = target.map_or_else(|| self.camera_view(frame), |target| target.view);
         let eye = target
             .map(|target| target.eye)
             .or(inputs.eye)
@@ -5284,6 +5281,11 @@ impl Renderer {
             .view
             .or(frame.view)
             .or(self.inputs.view)
+    }
+
+    /// [`Self::frame_view`], or the view that the combined matrix tells if the game gave none.
+    fn camera_view(&self, frame: &FrameGpu<'_>) -> Mat4 {
+        crate::view_or_derived(self.frame_view(frame), frame.view_projection)
     }
 
     /// CPU copies of draw and instance data, model draw metadata, and deferred asset events.

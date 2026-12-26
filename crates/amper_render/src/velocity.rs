@@ -713,7 +713,7 @@ impl Lens {
             ],
             inverse: vp.inverse(),
             previous: prev,
-            view: r.frame_view(f).unwrap_or(Mat4::IDENTITY),
+            view: r.camera_view(f),
             lens: [
                 focus,
                 radius,
