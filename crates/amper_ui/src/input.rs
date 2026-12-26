@@ -1541,6 +1541,33 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_row_scrolls_its_list_and_complains_only_about_a_tap() {
+        use TouchPhase::{Ended, Moved, Started};
+        let mut phone = Phone::new(
+            r#"{"scroll":{"style":{"size":["100%","100%"]},"children":[{"box":{"style":{"size":["100%","auto"],"flex":"column"},"children":[
+                {"button":{"id":"buy","enabled":false,"on":{"activate":"buy"},"sounds":{"error":{"sound":"no"}},"style":{"size":[800,300]}}},
+                {"box":{"style":{"size":[800,4000],"shrink":0}}}]}}]}}"#,
+        );
+        let sounds = |phone: &mut Phone| {
+            let mut count = 0;
+            phone.ui.drain_sounds(0., |_, _, _, _| count += 1);
+            count
+        };
+        let start = phone.at("buy");
+        let mut fired = phone.frame(&[(1, Started, start)]);
+        for up in [20., 40.] {
+            fired += phone.frame(&[(1, Moved, start - Vec2::new(0., up))]);
+        }
+        fired += phone.frame(&[(1, Ended, start - Vec2::new(0., 40.))]);
+        assert!(phone.at("buy").y < start.y - 30., "the list follows");
+        assert_eq!((fired, sounds(&mut phone)), (0, 0));
+
+        let at = phone.at("buy");
+        fired = phone.frame(&[(1, Started, at)]) + phone.frame(&[(1, Ended, at)]);
+        assert_eq!((fired, sounds(&mut phone)), (0, 1));
+    }
+
+    #[test]
     fn a_list_coasts_when_the_last_move_and_the_lift_share_a_frame() {
         use amper_client_core::{RigId, SocketId, Sockets};
         struct NoRigs;

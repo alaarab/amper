@@ -306,6 +306,8 @@ change a JSON key.
   renames.
 - Consecutive particles with the same draw settings now sort together and keep their original order.
 - Nameplates in clear areas of the screen no longer check every HUD quad for overlap.
+- A finger scrolls a list also from a disabled row, and a mouse one with `momentum`. The error sound of a disabled row
+  waits until a finger taps it.
 
 ## [0.3.26] - 2026-12-26
 

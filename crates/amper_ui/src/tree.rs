@@ -4743,14 +4743,27 @@ impl Ui {
                 let Some(p) = hit else {
                     return modal;
                 };
-                self.feedback(
-                    p,
-                    if p.enabled {
-                        SoundEvent::Press
-                    } else {
-                        SoundEvent::Error
-                    },
-                );
+                let slider = self.spec(p).kind == WidgetKind::Slider;
+                let target = if self.finger.is_some() {
+                    // The nearest list with something to scroll, also from one of its rows.
+                    std::iter::once(p)
+                        .filter(|&p| self.spec(p).kind.scrolls())
+                        .chain(self.scroll_ancestors(p))
+                        .find(|&list| self.scroll_limit(list) > 0.)
+                } else if slider {
+                    None
+                } else if self.spec(p).kind.scrolls() {
+                    Some(p)
+                } else {
+                    self.scroll_ancestors(p).find(|&a| self.spec(a).momentum)
+                }
+                // A disabled row still scrolls its list.
+                .filter(|list| list.enabled);
+                if p.enabled {
+                    self.feedback(p, SoundEvent::Press);
+                } else if self.finger.is_none() || target.is_none() {
+                    self.feedback(p, SoundEvent::Error);
+                }
                 if p.enabled {
                     let id = self.instance(p).id;
                     let focusable = self.focusable(p);
@@ -4764,28 +4777,17 @@ impl Ui {
                         self.pointer_focus = Some(id);
                     }
                     self.pressed = Some(id);
-                    let slider = self.spec(p).kind == WidgetKind::Slider;
-                    let target = if self.finger.is_some() {
-                        // The nearest list with something to scroll, also from one of its rows.
-                        std::iter::once(p)
-                            .filter(|&p| self.spec(p).kind.scrolls())
-                            .chain(self.scroll_ancestors(p))
-                            .find(|&list| self.scroll_limit(list) > 0.)
-                    } else if slider {
-                        None
-                    } else if self.spec(p).kind.scrolls() {
-                        Some(p)
-                    } else {
-                        self.scroll_ancestors(p).find(|&a| self.spec(a).momentum)
-                    };
-                    if let Some(container) = target {
-                        self.screen_mut(container.screen).dom.instances[container.i].velocity = 0.;
-                        self.scroll_drag = Some(ScrollDrag {
-                            node: self.instance(container).id,
-                            y: container.rotation.inverse(self.pointer.unwrap()).y,
-                            finger: self.finger.map(|_| false),
-                        });
-                    } else if slider {
+                }
+                if let Some(container) = target {
+                    self.screen_mut(container.screen).dom.instances[container.i].velocity = 0.;
+                    self.scroll_drag = Some(ScrollDrag {
+                        node: self.instance(container).id,
+                        y: container.rotation.inverse(self.pointer.unwrap()).y,
+                        finger: self.finger.map(|_| false),
+                    });
+                }
+                if p.enabled {
+                    if slider && target.is_none() {
                         self.slider_at(p, self.pointer.unwrap());
                     }
                     self.custom_input(p, &event);
@@ -4814,6 +4816,13 @@ impl Ui {
                     }
                     self.custom_input(p, &event);
                     self.activate(p, self.pointer);
+                } else if let Some(p) = hit
+                    && finger == Some(false)
+                    && pressed.is_none()
+                    && !p.enabled
+                {
+                    // A tap on a disabled row: it waited to see whether the finger scrolls.
+                    self.feedback(p, SoundEvent::Error);
                 }
                 pressed.is_some() || hit.is_some() || modal
             }
