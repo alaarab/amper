@@ -68,7 +68,24 @@ mod mirror {
     pub trait TextHost {
         /// Show `field` empty with the keyboard, and `partner` beside it (or hide the second
         /// field).
+        ///
+        /// This starts a new form. Nothing the platform still does for the last one, such as an
+        /// AutoFill that arrives late, may reach these fields.
         fn focus(&mut self, field: &HostField<'_>, partner: Option<&HostField<'_>>);
+        /// Editing moved to the partner on the same form: `field` was the partner and `partner`
+        /// was edited. From here on `false` and `true` name them the new way round. A host with
+        /// a native field for each keeps both as they are, with their text, and moves only the
+        /// keyboard, because the platform may still be filling them. Return false to have
+        /// `focus` called instead.
+        fn switch(&mut self, field: &HostField<'_>, partner: &HostField<'_>) -> bool {
+            let _ = (field, partner);
+            false
+        }
+        /// Whether the platform moved the keyboard to the partner by itself, such as during an
+        /// AutoFill. Editing then follows it.
+        fn partner_has_keyboard(&mut self) -> bool {
+            false
+        }
         /// Empty and hide the fields and drop the keyboard. Called again on later frames for as
         /// long as `holds_keyboard` says that it stayed.
         fn blur(&mut self);
@@ -103,6 +120,11 @@ mod mirror {
     pub struct HostIme {
         focused: Option<NodeRef>,
         partner: Option<NodeRef>,
+        /// The last form's sign-in fields, after editing ended. A password manager's sheet takes
+        /// the keyboard away, and its login may arrive only after that.
+        left: [Option<NodeRef>; 2],
+        /// What the edited field and its partner hold and whether they are masked.
+        kinds: [(Autofill, bool); 2],
         /// The value and UTF-16 selection last exchanged with the native field.
         mirror: String,
         selection: (u32, u32),
@@ -121,17 +143,27 @@ mod mirror {
         pub fn sync(&mut self, ui: &mut Ui, input: &mut Input, host: &mut dyn TextHost) {
             self.begin_frame(ui, input, host);
             if self.focused.is_some() && ui.editing_node() == self.focused && host.dismissed() {
-                ui.end_editing();
+                match self.partner {
+                    Some(partner) if host.partner_has_keyboard() => ui.focus(partner),
+                    _ => {
+                        ui.end_editing();
+                    }
+                }
             }
             let focused = ui.editing_node();
             if focused != self.focused {
+                let old = (self.focused, self.partner);
+                self.left = [None; 2];
                 self.focused = focused;
                 self.partner = None;
-                self.mirror.clear();
+                let mirror = std::mem::take(&mut self.mirror);
                 self.partner_mirror.clear();
                 self.selection = (u32::MAX, u32::MAX);
                 self.batch = BrowserBatch::default();
                 let Some(node) = focused else {
+                    if self.kinds[0].0 != Autofill::Off {
+                        self.left = [old.0, old.1];
+                    }
                     host.blur();
                     return;
                 };
@@ -150,7 +182,35 @@ mod mirror {
                         rect: field_rect(ui, node),
                     }
                 });
-                host.focus(&field, partner.as_ref());
+                let kinds = [Some(&field), partner.as_ref()].map(|field| {
+                    field
+                        .map(|field| (field.autofill, field.password))
+                        .unwrap_or_default()
+                });
+                let same_form =
+                    old == (self.partner, self.focused) && self.kinds == [kinds[1], kinds[0]];
+                self.kinds = kinds;
+                let switched = same_form
+                    && partner
+                        .as_ref()
+                        .is_some_and(|partner| host.switch(&field, partner));
+                if switched {
+                    // The native fields keep their text. The edited one gets the game's value
+                    // again, with its caret.
+                    self.partner_mirror = mirror;
+                    if let Some((value, range)) = ui.edit_value() {
+                        let line = single_line(value);
+                        self.selection = (
+                            utf16_len(&line[..range.start]),
+                            utf16_len(&line[..range.end]),
+                        );
+                        self.mirror.push_str(&line);
+                        host.write(false, &line);
+                        host.select(self.selection);
+                    }
+                } else {
+                    host.focus(&field, partner.as_ref());
+                }
             }
             let Some(node) = focused else {
                 // Nothing is being edited, so nobody could close a keyboard that is still up.
@@ -171,8 +231,24 @@ mod mirror {
 
         fn pull(&mut self, ui: &mut Ui, input: &mut Input, host: &mut dyn TextHost) {
             let returned = host.take_return();
-            // Edits typed against another field's value are stale.
-            if self.focused.is_none() || ui.editing_node() != self.focused {
+            let editing = ui.editing_node();
+            if self.focused.is_none() || editing != self.focused {
+                // Editing ended, or moved to another field. A login that the platform wrote
+                // meanwhile still belongs to the fields it wrote to. Other edits are stale.
+                let form = if self.focused.is_none() {
+                    self.left
+                } else if self.kinds[0].0 != Autofill::Off {
+                    [self.focused, self.partner]
+                } else {
+                    [None; 2]
+                };
+                for (node, second) in form.into_iter().zip([false, true]) {
+                    if let Some(node) = node
+                        && let Some(text) = host.changed(second)
+                    {
+                        ui.fill_text(node, text);
+                    }
+                }
                 return;
             }
             let selection = host.selection();
@@ -273,6 +349,10 @@ mod tests {
         focused: Option<(Autofill, bool, Option<Autofill>)>,
         blurred: u32,
         keyboard: bool,
+        /// Whether the host keeps a native field for each role.
+        keeps_roles: bool,
+        switched: u32,
+        partner_keyboard: bool,
         /// How many times the platform still refuses to drop the keyboard.
         refuses: u32,
     }
@@ -295,6 +375,21 @@ mod tests {
             self.dirty = [false; 2];
             self.selection = (0, 0);
             self.keyboard = true;
+        }
+        fn switch(&mut self, field: &HostField<'_>, partner: &HostField<'_>) -> bool {
+            if !self.keeps_roles {
+                return false;
+            }
+            self.switched += 1;
+            self.focused = Some((field.autofill, field.password, Some(partner.autofill)));
+            self.text.swap(0, 1);
+            self.dirty.swap(0, 1);
+            self.selection = (0, 0);
+            self.partner_keyboard = false;
+            true
+        }
+        fn partner_has_keyboard(&mut self) -> bool {
+            self.partner_keyboard
         }
         fn blur(&mut self) {
             self.blurred += 1;
@@ -589,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn edits_for_a_field_that_lost_focus_are_dropped() {
+    fn edits_for_a_field_that_lost_focus_stay_in_it() {
         let (mut ui, screen, mut input) = form(SIGN_IN);
         let mut ime = HostIme::default();
         let mut host = Fake::default();
@@ -598,9 +693,158 @@ mod tests {
         ui.focus(ui.node(screen, "pass").unwrap());
         host.type_in(false, "late", 4);
         ime.sync(&mut ui, &mut input, &mut host);
+        // The text stays in the field it was written to, and never reaches the other one.
         let model = ui.model();
-        assert_eq!(model.text(model.find("user").unwrap()), Some(""));
+        assert_eq!(model.text(model.find("user").unwrap()), Some("late"));
         assert_eq!(model.text(model.find("pass").unwrap()), Some(""));
         assert_eq!(host.text[0], "");
+    }
+
+    #[test]
+    fn an_edit_of_ordinary_text_is_stale_once_editing_ended() {
+        let (mut ui, screen, mut input) =
+            form(r#"{"text_input":{"id":"chat","bind":"user","style":{"size":[240,48]}}}"#);
+        let mut ime = HostIme::default();
+        let mut host = Fake::default();
+        ui.focus(ui.node(screen, "chat").unwrap());
+        ime.sync(&mut ui, &mut input, &mut host);
+        ui.end_editing();
+        for _ in 0..2 {
+            host.type_in(false, "late correction", 4);
+            ime.sync(&mut ui, &mut input, &mut host);
+        }
+        assert_eq!(values(&mut ui)[0], "");
+    }
+
+    #[test]
+    fn a_login_that_arrives_after_the_keyboard_left_lands_by_role() {
+        for user in [true, false] {
+            for refuses in [0, 2] {
+                let (mut ui, screen, mut input) = form(SIGN_IN);
+                let mut ime = HostIme::default();
+                let mut host = Fake {
+                    keeps_roles: true,
+                    ..Default::default()
+                };
+                let node = ui.node(screen, if user { "user" } else { "pass" }).unwrap();
+                ui.focus(node);
+                ime.sync(&mut ui, &mut input, &mut host);
+                // The password manager's sheet takes the keyboard, and gives it back.
+                host.dismissed = true;
+                host.refuses = refuses;
+                ime.sync(&mut ui, &mut input, &mut host);
+                assert!(!ui.is_editing());
+                host.keyboard = true;
+                ime.sync(&mut ui, &mut input, &mut host);
+                // The login may come in two parts.
+                host.type_in(!user, "player", 6);
+                ime.sync(&mut ui, &mut input, &mut host);
+                host.type_in(user, "hunter2", 7);
+                ime.sync(&mut ui, &mut input, &mut host);
+                assert_eq!(values(&mut ui), ["player", "hunter2"]);
+                // The game empties the form after signing in, and it stays empty.
+                for name in ["user", "pass"] {
+                    let slot = ui.model().find(name).unwrap();
+                    ui.model().set_text(slot, "");
+                }
+                ime.sync(&mut ui, &mut input, &mut host);
+                assert_eq!(values(&mut ui), ["", ""]);
+            }
+        }
+    }
+
+    /// Fills by role: the native index of a role depends on which field is edited.
+    fn fill(host: &mut Fake, editing_user: bool, user: &str, pass: &str) {
+        host.type_in(!editing_user, user, user.len() as u32);
+        host.type_in(editing_user, pass, pass.len() as u32);
+    }
+
+    fn values(ui: &mut Ui) -> [String; 2] {
+        ["user", "pass"].map(|name| {
+            let model = ui.model();
+            let slot = model.find(name).unwrap();
+            model.text(slot).unwrap_or_default().to_owned()
+        })
+    }
+
+    #[test]
+    fn a_login_lands_by_role_from_either_field_and_after_every_switch() {
+        let create = SIGN_IN.replace(
+            r#""password":true"#,
+            r#""password":true,"autofill":"new_password""#,
+        );
+        for (doc, keeps_roles) in [(SIGN_IN, true), (create.as_str(), true), (SIGN_IN, false)] {
+            for start_user in [true, false] {
+                let (mut ui, screen, mut input) = form(doc);
+                let mut ime = HostIme::default();
+                let mut host = Fake {
+                    keeps_roles,
+                    ..Default::default()
+                };
+                let nodes = ["user", "pass"].map(|name| ui.node(screen, name).unwrap());
+                let mut user = start_user;
+                for round in 0..4 {
+                    ui.focus(nodes[usize::from(!user)]);
+                    ime.sync(&mut ui, &mut input, &mut host);
+                    let login = [format!("name{round}"), format!("secret{round}")];
+                    fill(&mut host, user, &login[0], &login[1]);
+                    ime.sync(&mut ui, &mut input, &mut host);
+                    assert_eq!(values(&mut ui), login);
+                    // The next login arrives in the frame in which the player switches.
+                    let login = [format!("late{round}"), format!("word{round}")];
+                    fill(&mut host, user, &login[0], &login[1]);
+                    user = !user;
+                    ui.focus(nodes[usize::from(!user)]);
+                    ime.sync(&mut ui, &mut input, &mut host);
+                    assert_eq!(values(&mut ui), login);
+                    if keeps_roles {
+                        assert_eq!(host.text[usize::from(!user)], login[0]);
+                        assert_eq!(host.text[usize::from(user)], login[1]);
+                    }
+                }
+                assert_eq!(host.switched, if keeps_roles { 4 } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn editing_follows_a_fill_that_moves_the_keyboard_to_the_other_field() {
+        let (mut ui, screen, mut input) = form(SIGN_IN);
+        let mut ime = HostIme::default();
+        let mut host = Fake {
+            keeps_roles: true,
+            ..Default::default()
+        };
+        ui.focus(ui.node(screen, "user").unwrap());
+        ime.sync(&mut ui, &mut input, &mut host);
+        fill(&mut host, true, "player", "hunter2");
+        host.dismissed = true;
+        host.partner_keyboard = true;
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert_eq!(ui.editing_node(), ui.node(screen, "pass"));
+        assert_eq!(values(&mut ui), ["player", "hunter2"]);
+        assert_eq!((host.blurred, host.switched), (0, 1));
+    }
+
+    #[test]
+    fn a_value_the_game_clears_during_a_switch_leaves_the_native_field_too() {
+        let (mut ui, screen, mut input) = form(SIGN_IN);
+        let mut ime = HostIme::default();
+        let mut host = Fake {
+            keeps_roles: true,
+            ..Default::default()
+        };
+        ui.focus(ui.node(screen, "user").unwrap());
+        ime.sync(&mut ui, &mut input, &mut host);
+        fill(&mut host, true, "player", "hunter2");
+        ime.sync(&mut ui, &mut input, &mut host);
+        let pass = ui.model().find("pass").unwrap();
+        ui.focus(ui.node(screen, "pass").unwrap());
+        ui.model().replace_text(pass, "");
+        ui.layout([1280, 720]);
+        ime.sync(&mut ui, &mut input, &mut host);
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert_eq!(host.text, ["", "player"]);
+        assert_eq!(values(&mut ui), ["player", ""]);
     }
 }

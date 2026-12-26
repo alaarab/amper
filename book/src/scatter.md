@@ -48,7 +48,9 @@
    materials with the scene renderer. Keep the same `Arc<MultiMesh>`
    between frames. Call `group.submit(&mut scene, model, [0., 0.02, 0.1], None)`
    each frame. Replace the example errors with the local deviations of
-   the three authored levels. Missing levels use the nearest available
+   the three authored levels. The renderer bounds the error in pixels on
+   both axes for each cell, including the effect of depth changes near
+   the screen edges. Missing levels use the nearest available
    mesh. Each rigid mesh keeps one packed GPU stream. Replacing the Arc
    rebuilds it. Loading models does not. The two payload vectors hold colour
    and custom data. Use the main camera for this path. Budget 116 bytes

@@ -5,6 +5,8 @@
 1. Install a Vulkan driver and an OpenXR loader. Select your headset's active
    runtime. It needs Vulkan 1.2, `XR_KHR_vulkan_enable2`, stereo views and
    an sRGB color swapchain. The Rust `openxr` crate uses MIT or Apache-2.0.
+   The headset runtime, `amper_xr::native`, is not available on macOS and iOS,
+   where Amper draws with Metal. The other types of `amper_xr` compile there.
 2. Start the headset. Run `cargo run -p amper_xr --example grab`.
 3. Reach for the orange ball. The cyan and purple markers follow your grips.
    Squeeze either controller within 18 cm of the center. Use select on a

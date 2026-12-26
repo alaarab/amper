@@ -1,4 +1,5 @@
 //! Asset import, validation and packing for the command line.
+mod astc;
 
 use std::{
     ffi::OsString,
@@ -9,10 +10,9 @@ use std::{
     time::Duration,
 };
 
-use amper_assets::{
-    Model, Texture, TexturePacking, TextureUsage, read_model, read_zpak, write_zpak,
-};
+use amper_assets::{Model, Texture, TextureUsage, read_model, read_zpak, write_zpak};
 use amper_client_core::{DataPath, Error};
+pub(crate) use astc::ColorEncoding;
 use sha2::{Digest, Sha256};
 
 const HELP: &str = "Usage: amper pack [--check] [--allow-missing] [--report] [--out-dir DIR] [--sidecar JSON]\n\
@@ -23,6 +23,8 @@ const HELP: &str = "Usage: amper pack [--check] [--allow-missing] [--report] [--
     --report prints source bytes, packed bytes, import and pack times, and asset counts.\n\
     The built-in encoder writes BC7 for color and data, BC4 for scalar, and BC5 for normals.\n\
     --color-encoding bc7|legacy|rgba8 selects shipping, BC1/BC3, or golden capture output.\n\
+    --color-encoding astc|astc4x4 packs for phones: 5x5 blocks with 4x4 normal maps, or 4x4 for all.\n\
+    It runs Arm's astcenc from PATH or AMPER_ASTCENC, and packs BC7 with a warning without it.\n\
     --sidecar selects .anim.json or .export-report.json for one GLB.\n\
     --clips adds the clips of a clips file from amper retarget to one GLB; repeatable.\n\
     --dense compresses again for a smaller download. Packing takes longer; the content is the same.\n\
@@ -38,6 +40,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
         println!("{HELP}");
         return Ok(());
     };
+    let encoder = options.color_encoding.encoder();
     let mut total = 0u64;
     // Stage the output in memory until the whole requested budget can be verified.
     let mut outputs = Vec::new();
@@ -93,7 +96,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
             (None, Duration::ZERO)
         } else {
             let pack_start = import_clock();
-            let bytes = write_zpak(&model, options.max_texture_size, &options.texture_packing)?;
+            let bytes = write_zpak(&model, options.max_texture_size, &encoder)?;
             let bytes = if options.dense {
                 crate::export::desktop::packs::dense(&bytes)?
             } else {
@@ -177,16 +180,6 @@ pub(crate) fn check_round_trip(
         return Err(format!("{}: model data changed on pack round trip", input.display()).into());
     }
     Ok(())
-}
-
-/// The `--color-encoding` names.
-pub(crate) fn texture_packing(name: &str) -> Result<TexturePacking, Error> {
-    match name {
-        "bc7" => Ok(TexturePacking::Bc7),
-        "legacy" => Ok(TexturePacking::LegacyBc),
-        "rgba8" => Ok(TexturePacking::UncompressedColor),
-        _ => Err("unknown color encoding (expected bc7, legacy, or rgba8)".into()),
-    }
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -276,7 +269,7 @@ struct Options {
     out_dir: PathBuf,
     max_texture_size: u32,
     usage: TextureUsage,
-    texture_packing: TexturePacking,
+    color_encoding: ColorEncoding,
     budget: Option<u64>,
     dense: bool,
     check: bool,
@@ -293,7 +286,7 @@ impl Options {
             out_dir: PathBuf::from("."),
             max_texture_size: 1024,
             usage: TextureUsage::Color,
-            texture_packing: TexturePacking::default(),
+            color_encoding: ColorEncoding::BuiltIn(Default::default()),
             budget: None,
             dense: false,
             check: false,
@@ -318,8 +311,8 @@ impl Options {
                 Some("--max-texture-size") => options.max_texture_size = parse_number(value()?)?,
                 Some("--budget-bytes") => options.budget = Some(parse_number(value()?)?),
                 Some("--color-encoding") => {
-                    options.texture_packing =
-                        texture_packing(value()?.to_str().unwrap_or_default())?;
+                    options.color_encoding =
+                        ColorEncoding::from_name(value()?.to_str().unwrap_or_default())?;
                 }
                 Some("--usage") => {
                     options.usage =
