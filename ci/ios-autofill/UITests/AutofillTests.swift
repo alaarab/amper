@@ -69,17 +69,34 @@ final class AutofillTests: XCTestCase {
     func testFillFromTheUsername() { fillTwice(password: false) }
     func testFillFromThePassword() { fillTwice(password: true) }
 
-    /// iOS may not offer saved logins on a form for a new account. If it does, both halves go
-    /// where they belong, and if not, the form stays empty.
+    /// On a form for a new account iOS offers a strong password for the password, and no saved
+    /// logins for the username, as it does in a plain form.
     func testFillNewAccount() {
         game.launchEnvironment["AMPER_SIGN_IN_NEW"] = "1"
         start("new-account")
+        let strong = game.buttons["Fill Strong Password"]
+        let offered = strong.waitForExistence(timeout: 15)
+        picture("new-account-password")
+        tree("new-account-password", [game])
+        note("new-account: strong password offered: \(offered)")
+        XCTAssertTrue(offered)
+        if offered { strong.tap() }
+        sleep(3)
+        let filled = holds("")
+        note("new-account: after it \(filled)")
+        picture("new-account-strong")
+        XCTAssertTrue(filled.hasPrefix("username \"\", password "), filled)
+        XCTAssertFalse(filled.hasSuffix(" 0 characters"), filled)
+
         select(password: false)
-        let offered = game.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'password'")).count > 0
-        note("new-account: saved logins offered: \(offered)")
+        picture("new-account-username")
+        tree("new-account-username", [game])
         XCTAssertTrue(game.keyboards.firstMatch.exists)
-        if offered { fill(login: 0, label: "new-account") }
-        let wanted = offered ? filled[0] : "username \"\", password 0 characters"
+        let logins = game.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'password'"))
+        note("new-account: saved logins offered for the username: \(logins.count > 0)")
+        XCTAssertEqual(logins.count, 0)
+        game.typeText("new.player")
+        let wanted = filled.replacingOccurrences(of: "username \"\"", with: "username \"new.player\"")
         let got = holds(wanted)
         note("new-account: \(got)")
         XCTAssertEqual(got, wanted)
