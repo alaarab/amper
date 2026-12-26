@@ -97,6 +97,7 @@ change a JSON key.
 
 ### Fixed
 
+- After a touchscreen tap, the first click back in the window uses the mouse position again.
 - Releasing one Command key keeps movement going while the other Command key is held.
 - The first click after returning to a resized window or a new display scale no longer uses the old mouse position.
 - A saved gamepad button no longer prevents recovery of lost keyboard bindings, and vice versa.

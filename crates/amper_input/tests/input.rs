@@ -1324,6 +1324,24 @@ fn a_resize_or_scale_change_invalidates_the_remembered_mouse_position() {
 }
 
 #[test]
+fn a_tap_preserves_the_mouse_position_for_the_first_click_back() {
+    use amper_input::TouchPhase;
+    let mut input = with_mouse_button();
+    let mouse = Vec2::new(10.0, 20.0);
+    let tap = Vec2::new(80.0, 90.0);
+    input.queue_cursor(mouse);
+    input.queue_touch(1, TouchPhase::Started, tap);
+    input.queue_touch(1, TouchPhase::Ended, tap);
+    input.sample(FrameTime::default());
+    assert_eq!(input.cursor_pixels(), Some(tap));
+    assert_eq!(input.state().pressed(input.action("dash")), 1);
+
+    input.set_focused(false);
+    input.set_focused(true);
+    assert_click_at(&mut input, Some(mouse));
+}
+
+#[test]
 fn a_window_in_the_background_shows_the_mouse_after_playing_with_a_pad() {
     let mut input = pads();
     let pad = PadId(0);

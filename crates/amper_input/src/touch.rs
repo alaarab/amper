@@ -692,7 +692,6 @@ impl Input {
             self.pointer = Some(id);
         }
         if self.pointer == Some(id) {
-            self.mouse = None;
             self.cursor.pixels = Some(position);
             self.feed_button(MouseButton::Left, true, Some(point));
         }
