@@ -3249,6 +3249,8 @@ mod tests {
         id: ModelId,
         budget: Option<usize>,
         show: Show,
+        /// Another model the scene draws after `id`.
+        also: Option<ModelId>,
         uploaded: bool,
     }
 
@@ -3258,6 +3260,7 @@ mod tests {
         Ahead,
         Scene,
         Portrait,
+        Nothing,
     }
 
     #[cfg(target_os = "linux")]
@@ -3276,11 +3279,14 @@ mod tests {
                 lighting: None,
             };
             let scene = match self.show {
+                Show::Nothing => return,
                 Show::Ahead => return cx.render.upload_model(self.id),
                 Show::Scene => &mut *cx.scene,
                 Show::Portrait => cx.render_target(TargetId(0), [8, 8], view),
             };
-            scene.mesh(self.id, Affine3A::IDENTITY, &Look::default());
+            for id in [Some(self.id), self.also].into_iter().flatten() {
+                scene.mesh(id, Affine3A::IDENTITY, &Look::default());
+            }
         }
         fn ui(&mut self, _: &mut UiCx<'_>) {}
     }
@@ -3302,6 +3308,7 @@ mod tests {
                     id,
                     budget,
                     show,
+                    also: None,
                     uploaded: false,
                 })
             },
@@ -3361,6 +3368,36 @@ mod tests {
         target.step(1);
         assert_eq!(model_uploads(&target), [0, 1]);
         assert_eq!(target.assets().cpu_texture_bytes(), 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn large_models_drawn_together_upload_one_after_the_other() -> Result<(), Error> {
+        let mut client = large(Some(4 * MIB), Show::Scene)?;
+        let assets = client.runtime.assets_mut();
+        let second = assets.reserve_terrain()?;
+        assets.publish_terrain(second, large_model([20, 40, 220, 255]));
+        client.game().also = Some(second);
+        client.step(7);
+        // The frame that takes the meshes of the first begins the second.
+        assert_eq!(model_uploads(&client), [0, 0, 0, 1, 0, 0, 1]);
+        assert_eq!(client.assets().cpu_texture_bytes(), 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_large_model_that_left_the_scene_half_way_still_ends_its_upload() -> Result<(), Error> {
+        let mut client = large(Some(4 * MIB), Show::Scene)?;
+        client.step(1);
+        assert_eq!(client.assets().cpu_texture_bytes(), 8 * MIB);
+        client.game().show = Show::Nothing;
+        client.step(1);
+        assert_eq!(client.assets().cpu_texture_bytes(), 4 * MIB);
+        client.step(3);
+        assert!(client.game().uploaded);
+        assert_eq!(client.assets().cpu_texture_bytes(), 0);
         Ok(())
     }
 
