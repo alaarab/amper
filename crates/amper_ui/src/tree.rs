@@ -2178,6 +2178,10 @@ impl Ui {
     /// Loads a font file under a name of the game's choosing, so screens ask for a role
     /// (`"font": "display"`, `"font": "body"`) and the game decides which file plays it.
     /// Registering a name again repoints it; text laid out afterwards uses the new face.
+    ///
+    /// In a weight or slant the file lacks, the name draws the loaded file of the same family that
+    /// comes nearest, and its own file if no other comes nearer. It never takes a font of another
+    /// family for a letter these files have.
     pub fn load_font_as(&mut self, name: &str, path: &DataPath) -> Result<(), Error> {
         amper_client_core::heap_scope!(Ui);
         self.text.load_font_as(name, path)
@@ -2599,7 +2603,8 @@ impl Ui {
         self.text.bake_atlas(name, em, samples)
     }
 
-    /// Install imported glyphs after loading the named font.
+    /// Install imported glyphs after loading the named font. Names that play the same file share
+    /// the glyphs of all atlases installed for it.
     pub fn install_font_atlas(
         &mut self,
         name: &str,

@@ -124,7 +124,10 @@ change a JSON key.
 - World labels, bars and numbers no longer pile up in memory while the window is minimized or covered, or in
   `Headless::fast_forward`, and no longer all appear at once afterwards. What a game submits in such a frame is dropped,
   so a damage number that starts while the window is hidden can be missing unless the game submits it again.
-- Loading a font file again, for example when the language changes, no longer keeps another copy of it in memory.
+- Loading a font file again, for example when the language changes, no longer keeps another copy of it in memory. If
+  the name played that file already, text is not laid out again either.
+- When two names play the same font file, `Ui::install_font_atlas` for the second one adds its glyphs. It dropped those
+  of the first, which were then drawn during play.
 - On Windows with D3D12, a full shader store deletes its oldest shaders instead of never saving a new one again.
 - In browsers, a model whose streamed data still waits for its turn is no longer downloaded a second time.
 - In browsers other than Safari, assets keep loading during play in a game that nearly fills every frame. Idle time
@@ -152,6 +155,14 @@ change a JSON key.
 - Damage numbers in a theme's `number_style` keep their digits while they pop and from frame to frame. Each size of the
   pop drew the whole alphabet, and numbers with `features` were shaped again in every frame.
 - Rich text is sharp again when its rectangle or scroll position is not on a whole pixel.
+- At text quality Medium and High, a style with a `weight` and `[b]` in rich text draw a variable font at that weight.
+  The letters had the spacing of the bold and the shape of the regular weight.
+- A name given with `Ui::load_font_as` plays the file it was loaded from, also when two files share their family, weight
+  and style. The width of a face counts too, and loading a name again repoints it in that case as well. For a `weight`
+  or `[b]` that its file lacks, it takes a cut of the same family if one is loaded, and otherwise draws its own file. On
+  Linux, iOS and Windows such text could come out in a font of another family.
+- Text with fallback fonts whose `font` is a family name, or empty for the default face, takes every letter from that
+  font first. Digits and spaces came from the first fallback that had them.
 - A render target that is submitted once is drawn in the next frame that is drawn, also if the window was hidden or
   the renderer not ready, and its picture survives a change of the quality.
 - Native films with sound play silently to their end on a computer without a sound output instead of failing. When the

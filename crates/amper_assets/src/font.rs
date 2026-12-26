@@ -23,6 +23,14 @@ struct Outline {
     first: Point,
 }
 
+/// The whole weights the `wght` axis of a variable font reaches, or `None` for a font without one.
+pub fn weight_range(data: &[u8], index: u32) -> Option<[u16; 2]> {
+    let axes = FontRef::from_index(data, index).ok()?.axes();
+    let axis = axes.get_by_tag(skrifa::Tag::new(b"wght"))?;
+    let range = [axis.min_value().ceil(), axis.max_value().floor()].map(|weight| weight as u16);
+    (range[0] <= range[1]).then_some(range)
+}
+
 fn point(x: f32, y: f32) -> Point {
     Point::new(x.into(), y.into())
 }
@@ -216,6 +224,17 @@ impl FontAtlas {
                     && t.rgb.len() == (w * h * 3) as usize
                     && t.offset.iter().all(|v| v.is_finite() && v.abs() < 4096.)
             })
+    }
+    /// Adds the tiles of another atlas of the same font, face and resolution. Where both have a
+    /// glyph, the added one stays.
+    /// # Errors
+    /// Hands back an atlas of another font file, face or resolution.
+    pub fn extend(&mut self, other: Self) -> Result<(), Self> {
+        if (self.digest, self.index, self.em) != (other.digest, other.index, other.em) {
+            return Err(other);
+        }
+        self.tiles.extend(other.tiles);
+        Ok(())
     }
     /// Returns the baked resolution in pixels per em, 32 or 48 for a validated atlas.
     pub fn em(&self) -> u16 {

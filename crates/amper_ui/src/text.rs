@@ -447,8 +447,23 @@ pub(crate) struct Text {
 struct Face {
     id: fontdb::ID,
     family: String,
+    /// A family name that no other face has, so that a role finds its own file and no equal one.
+    own: String,
     weight: fontdb::Weight,
+    /// The weights a variable font draws.
+    weights: Option<[u16; 2]>,
+    stretch: fontdb::Stretch,
     style: fontdb::Style,
+}
+
+/// The weight nearest to `asked` that a face draws. The shaper leaves out a face without the exact
+/// weight and tries fonts of other families before it, a list that differs between platforms.
+fn drawn_weight(
+    asked: fontdb::Weight,
+    face: fontdb::Weight,
+    weights: Option<[u16; 2]>,
+) -> fontdb::Weight {
+    weights.map_or(face, |[min, max]| fontdb::Weight(asked.0.clamp(min, max)))
 }
 
 impl Default for Text {
@@ -481,11 +496,20 @@ impl Default for Text {
 /// What a style's `font` selects: a name the game registered, a loaded family (with a
 /// ` Semibold` or ` Bold` suffix for its weight), or the default face for no name. A name
 /// that matches nothing falls back to the default face in shaping.
-fn attributes<'a>(aliases: &'a IdMap<String, Face>, family: &'a str) -> Attrs<'a> {
-    if let Some(face) = aliases.get(family) {
+/// `weight` and `slant` replace those of the face.
+fn attributes<'a>(
+    db: &fontdb::Database,
+    aliases: &'a IdMap<String, Face>,
+    family: &'a str,
+    weight: Option<fontdb::Weight>,
+    slant: Option<fontdb::Style>,
+) -> Attrs<'a> {
+    let role = aliases.get(family);
+    let mut attrs = if let Some(face) = role {
         Attrs::new()
             .family(Family::Name(&face.family))
             .weight(face.weight)
+            .stretch(face.stretch)
             .style(face.style)
     } else if let Some(family) = family.strip_suffix(" Semibold") {
         Attrs::new()
@@ -499,7 +523,48 @@ fn attributes<'a>(aliases: &'a IdMap<String, Face>, family: &'a str) -> Attrs<'a
         Attrs::new().family(Family::Name(family))
     } else {
         Attrs::new().family(Family::SansSerif)
+    };
+    attrs.weight = weight.unwrap_or(attrs.weight);
+    attrs.style = slant.unwrap_or(attrs.style);
+    let Some(face) = role else {
+        return attrs;
+    };
+    // The family may have a bold or italic cut for what was asked. Without one the role keeps
+    // its own face and not an equal one.
+    let cut = (weight.is_some() || slant.is_some())
+        .then(|| best_match(db, &attrs))
+        .flatten()
+        .and_then(|id| db.face(id))
+        .filter(|cut| {
+            let own = face
+                .weights
+                .is_some_and(|[min, max]| (min..=max).contains(&attrs.weight.0));
+            (cut.weight, cut.stretch, cut.style) != (face.weight, face.stretch, face.style)
+                && (cut.weight == attrs.weight || !own)
+        });
+    if let Some(cut) = cut {
+        if cut.weight != attrs.weight {
+            let weights = db
+                .with_face_data(cut.id, amper_assets::font::weight_range)
+                .flatten();
+            attrs.weight = drawn_weight(attrs.weight, cut.weight, weights);
+        }
+    } else {
+        attrs.family = Family::Name(&face.own);
+        if attrs.weight != face.weight {
+            attrs.weight = drawn_weight(attrs.weight, face.weight, face.weights);
+        }
     }
+    attrs
+}
+
+fn best_match(db: &fontdb::Database, attrs: &Attrs<'_>) -> Option<fontdb::ID> {
+    db.query(&fontdb::Query {
+        families: &[attrs.family],
+        weight: attrs.weight,
+        stretch: attrs.stretch,
+        style: attrs.style,
+    })
 }
 
 fn fallback_spans<'a, 't>(
@@ -508,21 +573,31 @@ fn fallback_spans<'a, 't>(
     text: &'t str,
     family: &'a str,
     fallbacks: &'a [String],
-    attrs: impl Fn(&'a str) -> Attrs<'a>,
+    attrs: impl Fn(&fontdb::Database, &'a str) -> Attrs<'a>,
     spans: &mut Vec<(&'t str, Attrs<'a>)>,
 ) {
     if fallbacks.is_empty() {
-        spans.push((text, attrs(family)));
+        spans.push((text, attrs(fonts.db(), family)));
         return;
     }
+    // The first name can be a role, a loaded family or empty for the default face.
+    let first = aliases
+        .get(family)
+        .map(|face| (face.id, face.weight))
+        .or_else(|| {
+            let attrs = attrs(fonts.db(), family);
+            Some((best_match(fonts.db(), &attrs)?, attrs.weight))
+        })
+        .map(|(id, weight)| (family, id, weight));
     // Keep combining sequences together and coalesce adjacent clusters so
     // ligatures, joining and kerning see the complete run in each face.
-    let faces = std::iter::once(family)
-        .chain(fallbacks.iter().map(String::as_str))
-        .filter_map(|name| {
+    let faces = first
+        .into_iter()
+        .chain(fallbacks.iter().filter_map(|name| {
             let face = aliases.get(name)?;
-            Some((name, fonts.get_font(face.id, face.weight)?))
-        })
+            Some((name.as_str(), face.id, face.weight))
+        }))
+        .filter_map(|(name, id, weight)| Some((name, fonts.get_font(id, weight)?)))
         .collect::<Vec<_>>();
 
     let mut current = family;
@@ -539,13 +614,13 @@ fn fallback_spans<'a, 't>(
             .map_or(family, |(name, _)| *name);
         if current != selected {
             if start < i {
-                spans.push((&text[start..i], attrs(current)));
+                spans.push((&text[start..i], attrs(fonts.db(), current)));
             }
             start = i;
             current = selected;
         }
     }
-    spans.push((&text[start..], attrs(current)));
+    spans.push((&text[start..], attrs(fonts.db(), current)));
 }
 
 impl Text {
@@ -648,13 +723,54 @@ impl Text {
         if name.is_empty() {
             return Err(path.error("a font needs a name"));
         }
-        let face = self.load_face(path)?;
-        self.aliases.insert(name.to_owned(), face);
+        let (mut face, added) = self.load_face(path)?;
+        self.name_face(&mut face);
+        let same = self.aliases.get(name).is_some_and(|old| old.id == face.id);
+        if added || !same {
+            self.aliases.insert(name.to_owned(), face);
+            self.fonts_changed();
+        }
         Ok(())
     }
 
+    /// Gives the face a family name of its own beside the one in its file.
+    fn name_face(&mut self, face: &mut Face) {
+        let db = self.fonts.db_mut();
+        let Some(mut info) = db.face(face.id).cloned() else {
+            return;
+        };
+        // Another role may have named this face already. A zero in the file's own name is no mark.
+        let named = |name: &str| {
+            name.strip_prefix(&face.family)
+                .and_then(|rest| rest.strip_prefix('\0'))
+                .is_some_and(|number| number.parse::<u64>().is_ok())
+        };
+        if let Some((own, _)) = info.families.iter().find(|(name, _)| named(name)) {
+            face.own = own.clone();
+            return;
+        }
+        // A face that gets a name is new to its role, and that raises the revision.
+        let own = format!("{}\0{}", face.family, self.revision);
+        info.families.push((own.clone(), fontdb::Language::Unknown));
+        db.remove_face(face.id);
+        face.id = db.push_face_info(info);
+        face.own = own;
+    }
+
     pub(crate) fn load_font(&mut self, path: &DataPath) -> Result<(), Error> {
-        self.load_face(path).map(|_| ())
+        let (_, added) = self.load_face(path)?;
+        if added {
+            self.fonts_changed();
+        }
+        Ok(())
+    }
+
+    /// Has all text laid out again.
+    fn fonts_changed(&mut self) {
+        self.fast.clear();
+        self.warming.clear();
+        self.revision += 1;
+        self.sdf_family = None;
     }
 
     pub(crate) fn has_alias(&self, name: &str) -> bool {
@@ -665,7 +781,8 @@ impl Text {
         self.aliases.keys().cloned().collect()
     }
 
-    fn load_face(&mut self, path: &DataPath) -> Result<Face, Error> {
+    /// The first face of a font file, and whether the file was not loaded before.
+    fn load_face(&mut self, path: &DataPath) -> Result<(Face, bool), Error> {
         let bytes = path.read()?;
         // The database never lets go of a file, so one that is loaded again keeps its faces.
         let loaded = self
@@ -692,11 +809,17 @@ impl Text {
                 .ok_or_else(|| path.error("font has no usable faces"))?
         };
         let db = self.fonts.db_mut();
+        let weights = db
+            .with_face_data(first, amper_assets::font::weight_range)
+            .flatten();
         let Some(face) = db.face(first).and_then(|face| {
             Some(Face {
                 id: first,
                 family: face.families.first()?.0.clone(),
+                own: String::new(),
+                weights,
                 weight: face.weight,
+                stretch: face.stretch,
                 style: face.style,
             })
         }) else {
@@ -707,11 +830,7 @@ impl Text {
             // The first font loaded is the default face and the fallback for unknown names.
             db.set_sans_serif_family(face.family.clone());
         }
-        self.fast.clear();
-        self.warming.clear();
-        self.revision += 1;
-        self.sdf_family = None;
-        Ok(face)
+        Ok((face, loaded.is_none()))
     }
 
     #[cfg(feature = "dev")]
@@ -756,15 +875,18 @@ impl Text {
         } else {
             Wrap::None
         });
-        let attrs = |name| {
-            let mut face = attributes(&self.aliases, name);
-            if let Some(weight) = style.weight {
-                face.weight = fontdb::Weight(weight);
-            }
-            face.letter_spacing(spacing / size)
-                .font_features(style.features.clone())
+        let attrs = |db: &fontdb::Database, name| {
+            attributes(
+                db,
+                &self.aliases,
+                name,
+                style.weight.map(fontdb::Weight),
+                None,
+            )
+            .letter_spacing(spacing / size)
+            .font_features(style.features.clone())
         };
-        let primary = attrs(&style.family);
+        let primary = attrs(self.fonts.db(), &style.family);
         if style.fallbacks.is_empty() {
             self.shaping
                 .set_text(text, &primary, Shaping::Advanced, None);
@@ -1238,8 +1360,35 @@ impl Text {
         {
             return Err("stale or invalid font atlas".into());
         }
-        self.imports.insert((face.id, atlas.em()), atlas);
+        let key = (face.id, atlas.em());
+        // The atlas of a file that no name plays any more goes. Names with the same file share one.
+        let faces = &self.aliases;
+        self.imports
+            .retain(|(id, _), _| faces.values().any(|face| face.id == *id));
+        let replaced = match self.imports.get_mut(&key) {
+            Some(shared) => shared.extend(atlas).err(),
+            None => Some(atlas),
+        };
+        if let Some(atlas) = replaced {
+            self.imports.insert(key, atlas);
+        }
         Ok(())
+    }
+
+    /// Whether a variable font draws this glyph at another weight than its default. Fields hold
+    /// the default outline only.
+    fn other_weight(&mut self, key: CacheKey) -> bool {
+        self.fonts
+            .get_font(key.font_id, key.font_weight)
+            .is_some_and(|font| {
+                font.as_swash()
+                    .variations()
+                    .find_by_tag(u32::from_be_bytes(*b"wght"))
+                    .is_some_and(|axis| {
+                        let weight = f32::from(key.font_weight.0);
+                        weight.clamp(axis.min_value(), axis.max_value()) != axis.default_value()
+                    })
+            })
     }
 
     fn msdf(&mut self, mut key: CacheKey, em: u16) -> Option<Tile> {
@@ -1256,6 +1405,9 @@ impl Text {
         let cache = (key, u32::MAX);
         let tile = if let Some(cached) = self.atlas.glyphs.get(&cache) {
             (*cached)?
+        } else if self.other_weight(key) {
+            self.atlas.glyphs.insert(cache, None);
+            return None;
         } else {
             let tile = if let Some(([w, h], offset, rgb)) = self
                 .imports
@@ -1965,6 +2117,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_default_weight_of_a_variable_font_uses_a_distance_field() {
+        let mut variable = Text::default();
+        variable
+            .load_font(&crate::test_font("NotoSansArabic.ttf"))
+            .unwrap();
+        for (mut text, weight, field) in [
+            (variable, [None, Some(400), Some(700)], [true, true, false]),
+            (inter(), [None, Some(400), Some(700)], [true; 3]),
+        ] {
+            text.quality = amper_render::Preset::High;
+            let drawn = weight.map(|weight| {
+                let style = FontStyle {
+                    weight,
+                    ..Default::default()
+                };
+                let digit = text.ascii(b'1', &style, TextSize::new(20, 1.25)).unwrap();
+                let key = digit.glyph.unwrap().key;
+                let field = text.msdf(key, 48).is_some();
+                assert!(field || text.tile(key).unwrap().channels == 1);
+                field
+            });
+            assert_eq!(drawn, field);
+        }
+    }
+
+    #[test]
     fn distance_field_text_keeps_the_fraction_of_a_pixel() {
         let mut text = inter();
         let mut key = text
@@ -2142,6 +2320,292 @@ mod tests {
                 run.glyphs[0].key.font_id, text.aliases[expected].id,
                 "case {i}"
             );
+        }
+    }
+
+    #[test]
+    fn roles_with_the_same_file_share_its_face_and_its_atlas() {
+        let regular = crate::test_font("Inter-Regular.ttf")
+            .read()
+            .unwrap()
+            .into_owned();
+        // Equal in family, weight, width and slant, but other files.
+        let [second, third] = [1, 2].map(|zeros| {
+            let mut data = regular.clone();
+            data.resize(regular.len() + zeros, 0);
+            data
+        });
+        let file = |data: &Vec<u8>| DataPath::from_bytes("font.ttf", data.clone(), 0);
+        let mut text = Text::default();
+        for data in [&regular, &second, &third] {
+            text.load_font(&file(data)).unwrap();
+        }
+        let faces = text.fonts.db().len();
+        let glyph = |text: &mut Text, role: &str| {
+            let style = FontStyle {
+                family: role.into(),
+                ..Default::default()
+            };
+            let digit = text.ascii(b'A', &style, TextSize::new(20, 1.25)).unwrap();
+            digit.glyph.unwrap().key
+        };
+        let mut ids = Vec::new();
+        for (data, roles) in [
+            (&regular, ["display", "body"]),
+            (&second, ["title", "label"]),
+            (&third, ["number", "chat"]),
+        ] {
+            let [first, other] = roles;
+            text.load_font_as(first, &file(data)).unwrap();
+            let id = text.aliases[first].id;
+            let atlas = text.bake_atlas(first, 32, &["A"]).unwrap();
+            text.install_atlas(first, atlas).unwrap();
+            // A second name, and the first one loaded again.
+            for role in [other, first] {
+                text.load_font_as(role, &file(data)).unwrap();
+                assert_eq!(text.aliases[role].id, id, "{role}");
+                let key = glyph(&mut text, role);
+                assert_eq!(key.font_id, id, "{role}");
+                let baked = text.imports.get(&(key.font_id, 32u16)).unwrap();
+                assert!(baked.get(key.glyph_id).is_some(), "{role}");
+            }
+            ids.push((first, id));
+        }
+        assert_eq!(text.fonts.db().len(), faces);
+        for (role, id) in &ids {
+            assert_eq!(glyph(&mut text, role).font_id, *id, "{role} keeps its file");
+        }
+        assert!(ids[0].1 != ids[1].1 && ids[1].1 != ids[2].1 && ids[0].1 != ids[2].1);
+    }
+
+    #[test]
+    fn roles_play_their_own_file_of_one_family() {
+        let regular = crate::test_font("Inter-Regular.ttf")
+            .read()
+            .unwrap()
+            .into_owned();
+        let record = regular.windows(4).position(|tag| tag == b"OS/2").unwrap();
+        let start: [u8; 4] = regular[record + 8..record + 12].try_into().unwrap();
+        let start = u32::from_be_bytes(start) as usize;
+        // The width class, or the weight class, of a copy.
+        let copy = |field: usize, value: u16| {
+            let mut data = regular.clone();
+            data[start + field..start + field + 2].copy_from_slice(&value.to_be_bytes());
+            data
+        };
+        let mut other = regular.clone();
+        other.push(0);
+        let mut text = Text::default();
+        let load = |text: &mut Text, role: &str, data: Vec<u8>| {
+            text.load_font_as(role, &DataPath::from_bytes(role.to_owned(), data, 0))
+                .unwrap();
+            text.aliases[role].id
+        };
+        let drawn = |text: &mut Text, role: &str, weight| {
+            let style = FontStyle {
+                family: role.into(),
+                weight,
+                ..Default::default()
+            };
+            let digit = text.ascii(b'A', &style, TextSize::new(20, 1.25)).unwrap();
+            digit.glyph.unwrap().key.font_id
+        };
+        let body = load(&mut text, "body", regular.clone());
+        let narrow = load(&mut text, "narrow", copy(6, 3));
+        let same = load(&mut text, "same", other.clone());
+        for (role, id) in [("body", body), ("narrow", narrow), ("same", same)] {
+            assert_eq!(drawn(&mut text, role, None), id, "{role}");
+            assert_eq!(drawn(&mut text, role, Some(700)), id, "{role} in bold");
+        }
+        assert!(body != narrow && body != same && narrow != same);
+
+        // A bold cut of the family still serves all of its roles.
+        let bold = load(&mut text, "bold", copy(4, 700));
+        for role in ["body", "same", "bold"] {
+            assert_eq!(drawn(&mut text, role, Some(700)), bold, "{role}");
+        }
+        assert_eq!(drawn(&mut text, "same", None), same);
+
+        let moved = load(&mut text, "body", other);
+        assert_ne!(moved, body);
+        assert_eq!(drawn(&mut text, "body", None), moved);
+    }
+
+    /// Where a table of a font file starts, and where its tag stands in the directory.
+    fn table(data: &[u8], tag: &[u8; 4]) -> [usize; 2] {
+        let record = data.windows(4).position(|at| at == tag).unwrap();
+        let start: [u8; 4] = data[record + 8..record + 12].try_into().unwrap();
+        [u32::from_be_bytes(start) as usize, record]
+    }
+
+    fn role_glyph(text: &mut Text, role: &str, weight: u16) -> CacheKey {
+        let style = FontStyle {
+            family: role.into(),
+            weight: Some(weight),
+            ..Default::default()
+        };
+        let digit = text.ascii(b'1', &style, TextSize::new(20, 1.25)).unwrap();
+        digit.glyph.unwrap().key
+    }
+
+    #[test]
+    fn a_role_keeps_its_file_in_a_weight_the_file_lacks() {
+        // The variable font under a family name that the shaper tries first on Linux and iOS.
+        let mut noto = crate::test_font("NotoSansArabic.ttf")
+            .read()
+            .unwrap()
+            .into_owned();
+        let [names, _] = table(&noto, b"name");
+        let count = usize::from(noto[names + 3]);
+        for record in (0..count).map(|i| names + 6 + 12 * i) {
+            if noto[record + 7] == 1 {
+                let length = "Noto Sans".len() as u16 * 2;
+                noto[record + 8..record + 10].copy_from_slice(&length.to_be_bytes());
+            }
+        }
+        let mut text = inter();
+        text.load_font_as("body", &DataPath::from_bytes("noto.ttf", noto, 0))
+            .unwrap();
+        assert_eq!(text.aliases["body"].family, "Noto Sans");
+        for (role, weight, drawn) in [
+            ("display", 700, 400),
+            ("display", 100, 400),
+            ("body", 700, 700),
+            ("body", 1000, 900),
+        ] {
+            let key = role_glyph(&mut text, role, weight);
+            assert_eq!(key.font_id, text.aliases[role].id, "{role} {weight}");
+            assert_eq!(key.font_weight.0, drawn, "{role} {weight}");
+        }
+    }
+
+    #[test]
+    fn a_variable_role_keeps_its_file_beside_an_equal_one_and_a_semibold() {
+        let first = crate::test_font("NotoSansArabic.ttf")
+            .read()
+            .unwrap()
+            .into_owned();
+        let mut second = first.clone();
+        second.push(0);
+        // Without the table of its axes the font is a static one.
+        let mut semibold = first.clone();
+        let [os2, _] = table(&semibold, b"OS/2");
+        semibold[os2 + 4..os2 + 6].copy_from_slice(&600u16.to_be_bytes());
+        let [_, axes] = table(&semibold, b"fvar");
+        semibold[axes..axes + 4].copy_from_slice(b"fzzz");
+
+        let mut text = Text::default();
+        for (role, data) in [("body", first), ("label", second), ("semibold", semibold)] {
+            text.load_font_as(role, &DataPath::from_bytes(role, data, 0))
+                .unwrap();
+        }
+        assert!(text.aliases["semibold"].weights.is_none());
+        for (role, weight, file) in [
+            ("body", 700, "body"),
+            ("label", 700, "label"),
+            ("label", 600, "semibold"),
+            ("semibold", 700, "semibold"),
+        ] {
+            let key = role_glyph(&mut text, role, weight);
+            assert_eq!(key.font_id, text.aliases[file].id, "{role} {weight}");
+        }
+    }
+
+    #[test]
+    fn roles_with_the_same_file_add_to_one_atlas_until_the_file_is_replaced() {
+        let regular = crate::test_font("Inter-Regular.ttf");
+        let mut changed = regular.read().unwrap().into_owned();
+        changed.push(0);
+        let changed = DataPath::from_bytes("changed.ttf", changed, 0);
+        let mut text = Text::default();
+        for role in ["display", "body"] {
+            text.load_font_as(role, &regular).unwrap();
+        }
+        let install = |text: &mut Text, role: &str, sample: &str| {
+            let atlas = text.bake_atlas(role, 32, &[sample]).unwrap();
+            text.install_atlas(role, atlas).unwrap();
+            let style = FontStyle {
+                family: role.into(),
+                ..Default::default()
+            };
+            let digit = text.ascii(sample.as_bytes()[0], &style, TextSize::new(20, 1.25));
+            digit.unwrap().glyph.unwrap().key.glyph_id
+        };
+        let a = install(&mut text, "display", "A");
+        let b = install(&mut text, "body", "B");
+        let old = (text.aliases["body"].id, 32u16);
+        assert!(text.imports[&old].get(a).is_some(), "both atlases are kept");
+        assert!(text.imports[&old].get(b).is_some());
+
+        // One name still plays the old file, then none.
+        text.load_font_as("display", &changed).unwrap();
+        install(&mut text, "display", "A");
+        let new = (text.aliases["display"].id, 32u16);
+        assert!(text.imports.contains_key(&old) && text.imports[&new].get(b).is_none());
+        text.load_font_as("body", &changed).unwrap();
+        install(&mut text, "body", "B");
+        assert_eq!(text.imports.len(), 1, "the new atlas replaces the old");
+        assert!(text.imports[&new].get(a).is_some() && text.imports[&new].get(b).is_some());
+    }
+
+    #[test]
+    fn loading_the_same_file_again_lays_out_no_text() {
+        let [first, second] = ["Inter-Regular.ttf", "NotoSansArabic.ttf"].map(crate::test_font);
+        let mut text = Text::default();
+        text.load_font_as("body", &first).unwrap();
+        text.load_font(&second).unwrap();
+        let style = FontStyle {
+            family: "body".into(),
+            ..Default::default()
+        };
+        let mut run = Run::default();
+        text.layout(0, &style, 1., None, "text", &mut run);
+        let laid_out = text.laid_out;
+        for _ in 0..3 {
+            text.load_font_as("body", &first).unwrap();
+            text.load_font(&first).unwrap();
+            text.load_font(&second).unwrap();
+            text.layout(0, &style, 1., None, "text", &mut run);
+        }
+        assert_eq!(text.laid_out, laid_out);
+        // A new name, and one that moves to a file loaded before, show in the text.
+        text.load_font_as("title", &second).unwrap();
+        text.layout(0, &style, 1., None, "text", &mut run);
+        assert_eq!(text.laid_out, laid_out + 1);
+        text.load_font_as("body", &second).unwrap();
+        text.layout(0, &style, 1., None, "text", &mut run);
+        assert_eq!(text.laid_out, laid_out + 2);
+        let id = text.aliases["body"].id;
+        assert_eq!(role_glyph(&mut text, "body", 400).font_id, id);
+    }
+
+    #[test]
+    fn a_zero_in_the_family_name_of_a_file_is_not_a_private_name() {
+        let mut first = crate::test_font("Inter-Regular.ttf")
+            .read()
+            .unwrap()
+            .into_owned();
+        let [names, _] = table(&first, b"name");
+        let strings = names + usize::from(first[names + 4]) * 256 + usize::from(first[names + 5]);
+        let count = usize::from(first[names + 3]);
+        for record in (0..count).map(|i| names + 6 + 12 * i) {
+            if first[record + 7] == 1 {
+                let field = |at: usize| usize::from(first[at]) * 256 + usize::from(first[at + 1]);
+                let end = strings + field(record + 10) + field(record + 8);
+                first[end - 2..end].fill(0);
+            }
+        }
+        let mut second = first.clone();
+        second.push(0);
+        let mut text = Text::default();
+        for (role, data) in [("body", first), ("label", second)] {
+            text.load_font_as(role, &DataPath::from_bytes(role, data, 0))
+                .unwrap();
+        }
+        assert_eq!(text.aliases["label"].family, "Inte\0");
+        for role in ["body", "label"] {
+            let id = text.aliases[role].id;
+            assert_eq!(role_glyph(&mut text, role, 400).font_id, id, "{role}");
         }
     }
 
