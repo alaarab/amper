@@ -2,6 +2,10 @@
 
 Use the [art pipeline](art-pipeline.md) to produce a model, then check its mesh and animation data against the client spec.
 
+When glTF primitives share vertex data, each keeps its referenced vertices in source order.
+Bounds and texture coordinate ranges are local to that primitive. The decoded vertices, indices,
+second UVs and vertex colours together have a 256 MiB limit across the model.
+
 ## Browser downloads
 
 Serve assets with an `ETag` or a `Last-Modified` date. For cross-origin requests the browser hides the

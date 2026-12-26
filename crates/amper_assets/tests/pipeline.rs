@@ -356,6 +356,88 @@ fn glb(doc: Value, mut bin: Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
+fn shared_accessors_keep_referenced_vertices_in_source_order() {
+    use amper_assets::Indices;
+    let positions = [
+        [0_f32, 0., 0.],
+        [10., 0., 0.],
+        [1., 0., 0.],
+        [11., 0., 0.],
+        [0., 1., 0.],
+        [10., 1., 0.],
+    ];
+    let uv = [
+        [0_f32, 0.],
+        [2., 0.],
+        [1., 0.],
+        [3., 0.],
+        [0., 1.],
+        [2., 1.],
+    ];
+    let mut bin = bytemuck::cast_slice(&positions).to_vec();
+    bin.extend_from_slice(bytemuck::cast_slice(&uv));
+    for i in 0..6_u8 {
+        bin.extend([i, 0, 0, 255]);
+        bin.extend([i % 2, 1 - i % 2, 0, 0]);
+        bin.extend([255 - i, i, 0, 0]);
+    }
+    bin.extend([0, 2, 4, 0, 5, 1, 3, 0, 5, 1, 3, 0, 2, 4]);
+    let attributes =
+        json!({"POSITION":0,"TEXCOORD_0":1,"TEXCOORD_1":1,"COLOR_0":2,"JOINTS_0":3,"WEIGHTS_0":4});
+    let doc = json!({
+        "asset":{"version":"2.0"}, "nodes":[{"mesh":0,"skin":0},{},{}], "skins":[{"joints":[1,2]}],
+        "buffers":[{"byteLength":bin.len()}],
+        "bufferViews":[{"buffer":0,"byteLength":72},{"buffer":0,"byteOffset":72,"byteLength":48},
+            {"buffer":0,"byteOffset":120,"byteLength":72,"byteStride":12},
+            {"buffer":0,"byteOffset":192,"byteLength":14}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"count":6,"type":"VEC3","min":[0,0,0],"max":[11,1,0]},
+            {"bufferView":1,"componentType":5126,"count":6,"type":"VEC2"},
+            {"bufferView":2,"componentType":5121,"count":6,"type":"VEC4","normalized":true},
+            {"bufferView":2,"byteOffset":4,"componentType":5121,"count":6,"type":"VEC4"},
+            {"bufferView":2,"byteOffset":8,"componentType":5121,"count":6,"type":"VEC4","normalized":true},
+            {"bufferView":3,"componentType":5121,"count":3,"type":"SCALAR"},
+            {"bufferView":3,"byteOffset":4,"componentType":5121,"count":3,"type":"SCALAR"},
+            {"bufferView":3,"byteOffset":8,"componentType":5121,"count":6,"type":"SCALAR"}
+        ],
+        "meshes":[{"primitives":[{"attributes":attributes,"indices":5},{"attributes":attributes,"indices":6},
+            {"attributes":attributes,"indices":7},{"attributes":attributes}]}]
+    });
+    let model = import(&glb(doc, bin), None, |_| unreachable!()).unwrap();
+    let parts = &model.meshes[0].primitives;
+    assert_eq!(parts[0].indices, Indices::U16(vec![0, 1, 2]));
+    assert_eq!(parts[1].indices, Indices::U16(vec![2, 0, 1]));
+    assert_eq!(parts[2].indices, Indices::U16(vec![5, 1, 3, 0, 2, 4]));
+    assert_eq!(
+        parts[2]
+            .vertices
+            .iter()
+            .map(|v| v.position)
+            .collect::<Vec<_>>(),
+        positions
+    );
+    assert_eq!(parts[2].colors, parts[3].colors);
+    assert_eq!(parts[2].uv1, parts[3].uv1);
+    for (part, source) in parts.iter().zip([[0, 2, 4], [1, 3, 5]]) {
+        assert_eq!(part.vertices.len(), 3);
+        assert_eq!(part.bounds.min.to_array(), positions[source[0]]);
+        assert_eq!(
+            part.bounds.max.to_array(),
+            [positions[source[1]][0], 1., 0.]
+        );
+        assert_eq!(part.uv_scale, [uv[source[1]][0], 1.]);
+        assert_eq!(part.uv1.as_ref().unwrap(), &source.map(|i| uv[i]));
+        for (j, i) in source.into_iter().enumerate() {
+            let vertex = part.vertices[j];
+            assert_eq!(vertex.position, positions[i]);
+            assert_eq!(vertex.joints[0], (i % 2) as u8);
+            assert_eq!(vertex.weights, [255 - i as u8, i as u8, 0, 0]);
+            assert_eq!(part.colors[0][j], [i as u8, 0, 0, 255]);
+        }
+    }
+}
+
+#[test]
 fn rejects_invalid_index_and_position_accessors_instead_of_panicking() {
     let bin = bytemuck::cast_slice(&[0.0_f32; 12]).to_vec();
     let mut doc = json!({
