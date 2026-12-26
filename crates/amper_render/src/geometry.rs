@@ -791,7 +791,7 @@ struct LazyPipelineState {
 
 /// How often frames ask WebGL2 for a pipeline that is still compiling. Asking repeats part of
 /// its setup.
-const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
+pub(crate) const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[derive(Clone)]
 struct PipelineBuild {
