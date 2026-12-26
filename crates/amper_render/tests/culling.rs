@@ -71,6 +71,13 @@ fn square(half: f32) -> Model {
     }
 }
 
+// Unlike the shared source, this material never reads the instance index.
+const TINT_ONLY: &str = r"
+    @fragment fn tint(v: Fragment) -> @location(0) vec4<f32> {
+        return vec4(v.payload_a.rgb, 0.5);
+    }
+";
+
 const SOURCE: &str = r#"
     @fragment fn lit(v: Fragment) -> @location(0) vec4<f32> {
         return vec4(vec3(shadow_visibility(v.world)), 1.0);
@@ -584,13 +591,21 @@ fn alternating_windings_share_shadow_draws_per_cascade() -> Result<(), Error> {
     setup.register_model(SLAB, square(0.3));
     let mut slab = caster();
     slab.passes[1].fragment = Some("tint");
+    slab.source = TINT_ONLY.into();
     setup.set_material_module(SLAB, slab);
-    let mut stage = Stage::new(&setup)?;
-    let mut scene = Scene::default();
-    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
     // Off screen so every slab draw is a shadow draw.
     let place = at(-2., 0.);
     let mirror = Affine3A::from_scale(Vec3::new(-1., 1., 1.));
+    // The 32 plain copies would normally draw two runs from the uploaded
+    // world. An independent shadow needs just one draw for that winding.
+    let slabs = (0..33).map(|i| {
+        let transform = if i == 16 { place * mirror } else { place };
+        (transform, Look::default())
+    });
+    let cached = scene_of(setup.build_static_world(&world(slabs)));
+    let mut stage = Stage::new(&setup)?;
+    let mut scene = Scene::default();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
     let pair = |scene: &mut Scene| {
         scene.mesh(SLAB, place, &Look::default());
         scene.mesh(SLAB, place * mirror, &Look::default());
@@ -605,6 +620,10 @@ fn alternating_windings_share_shadow_draws_per_cascade() -> Result<(), Error> {
     assert_eq!(repeated.jobs, 17);
     assert_eq!(repeated.draws, reference.draws);
     assert_eq!(repeated.image, reference.image);
+    let kept = stage.shoot(&cached, Vec3::ZERO)?;
+    assert_eq!(kept.jobs, 34);
+    assert_eq!(kept.draws, reference.draws);
+    assert_eq!(kept.image, reference.image);
 
     // The same material also draws colour. A third run must still win a tie.
     let mut visible = Scene::default();
@@ -1169,14 +1188,8 @@ fn a_still_world_with_gaps_uploads_nothing_after_its_first_frame() -> Result<(),
     // Another slab in the place of the first: the later one shows, wherever the world keeps it.
     slabs.push((place(0), look([0.0, 0.0, 1.0])));
 
-    // The shared source names the instance index, and such a world keeps the order it was listed in.
     let mut material = tinted();
-    material.source = r"
-        @fragment fn tint(v: Fragment) -> @location(0) vec4<f32> {
-            return vec4(v.payload_a.rgb, 0.5);
-        }
-    "
-    .into();
+    material.source = TINT_ONLY.into();
     let mut setup = setup();
     setup.register_model(SLAB, square(0.05));
     setup.set_material_module(SLAB, material);
@@ -1213,12 +1226,7 @@ fn a_static_world_draws_gaps_in_each_winding_run_from_the_first_upload() -> Resu
     setup.register_model(SLAB, slab);
     let mut material = tinted();
     material.passes[0].cull = Some(Face::Back);
-    material.source = r"
-        @fragment fn tint(v: Fragment) -> @location(0) vec4<f32> {
-            return vec4(v.payload_a.rgb, 1.0);
-        }
-    "
-    .into();
+    material.source = TINT_ONLY.into();
     setup.set_material_module(SLAB, material);
 
     // In spatial order, three runs of 36 with one filtered slab in each.
