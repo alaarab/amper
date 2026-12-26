@@ -1,5 +1,8 @@
 # Write a game's rules in Koob
 
+**Koob is experimental.** Its language and `amper_koob` can change with any version. No other part of the engine needs
+it, and a game that does not depend on `amper_koob` does not build it.
+
 `amper_koob` runs rules in Koob, a compiled language with the syntax of TypeScript. One program has the rules
 of the whole game, and one call of its `update` is a step for all objects. The [Rhai scripts](scripting.md)
 stay as they are. Both can run in one game, on objects of their own.

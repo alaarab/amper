@@ -32,6 +32,7 @@ real time. Real time is only for `#[ignore]`d tests, which are listed below:
 | `amper_render` `scatter::scatter_100k` | Frame time for 100,000 instances and the size of their GPU buffer. | On an idle GPU with `cargo test -p amper_render --test scatter -- --include-ignored --nocapture`. |
 | `amper_render` `scene_pixels::pbr_lobes_frame_time` | Rotating highlights and wax with GPU readback. | On an idle GPU with `cargo test -p amper_render --test scene_pixels pbr_lobes_frame_time -- --ignored --nocapture`. |
 | `amper_tools` `editor::viewport::tests::rendered_reload_and_budget` | Model reload pixels, frame time and GPU memory across presets. | By hand on a GPU host before changing the standalone viewport. |
+| `amper_koob` `moments::cost` | Time of a tick, a save and a restore with up to 4,096 objects. | On an idle host with `cargo test --release --locked -p amper_koob --test moments cost -- --ignored --nocapture`. |
 | `amper_ui` `text::rich::tests::chat_frame_budget` | Cold shaping time and cached scrolling time for 2,000 chat lines. | By hand on an idle host with `cargo test -p amper_ui chat_frame_budget -- --ignored --nocapture`. |
 
 Use this list for tests that fail and then pass on the same commit. Record the

@@ -727,6 +727,7 @@ mod tests {
         let mut c = Capture::default();
         await_packet(&mut live, &mut c, |c| !c.nodes.is_empty());
         // The game never got this one. A snapshot of the user waits behind it.
+        // wall-clock: epoch for a wait that is not over.
         live.quiet = Some(Instant::now() + Duration::from_secs(60));
         live.command(json!({"op":"diagnostics"})).unwrap();
         live.poll(&mut c).unwrap();
@@ -751,6 +752,7 @@ mod tests {
         let (mut live, _) = DebugSession::browser().unwrap();
         let mut c = Capture::default();
         let mut reply = |live: &mut DebugSession, packet: Value| {
+            // wall-clock: epoch for a wait that is not over.
             live.quiet = Some(Instant::now() + Duration::from_secs(60));
             let packet = serde_json::from_value(packet).unwrap();
             live.sender.send(Event::Packet(Box::new(packet))).unwrap();

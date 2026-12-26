@@ -5,7 +5,7 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
-## [0.3.28]
+## [0.3.28] - 2026-12-26
 
 Games stall far less while they load. In our test, loading a 101 MB pack, the longest frame fell from 118 to 21 ms. That
 was on a computer with a software renderer, so other devices will show other numbers.
@@ -22,6 +22,9 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 - A program that calls `Renderer::encode` or `encode_with_targets` itself has to submit every encoder that comes back
   without an error, because later frames keep the lamp shadows in it. The client shell already does.
 - No public call was removed or renamed. `FrameStats` has two new fields.
+- An on-screen stick or button takes no finger while its action's context is off. A thumb that already lies on it when
+  the context comes on has to lift and press again.
+- A part of a model that needs more joints than its pose has is left out. Search the log for "palette has" once.
 - In a browser, a view texture is destroyed once a frame has replaced it. A `PassContributor` must use
   `SceneGpu::scene_depth` only in the frame that hands it over, and compare it before it reuses a bind group.
 - A web page that listens to `amper-restart` now also gets it before a reload on the same backend. Read
@@ -51,6 +54,8 @@ a phone. Tests check the counts of render passes, draws, uploads and bytes.
 
 ### Added
 
+- `Game::debug_rules` shows a game's own rules in the debugger's script panel. `Rules::inspect` in `amper_koob` returns
+  them for Koob, with the running World and the mistakes in the files, and `amper_edit::rules` has the format.
 - `app::android_asset` gives an Android game a packaged file as an ordinary path. The file is copied to private storage
   once for each installed version, by `amper_platform::android::unpack_asset`, so a pack no longer stays in memory for
   as long as the game runs. If the storage is full, the bytes stay in memory as before.
