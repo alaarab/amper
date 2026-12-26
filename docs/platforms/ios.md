@@ -93,8 +93,17 @@ property (`username`, `password`, `new_password`), and a masked field uses
 secure entry. When the edited field has a partner on the same screen (the
 password beside a username, or the username beside a password), a second
 native field sits over the partner without taking touches, so an AutoFill
-that fills both reaches both game fields. Name the fields this way on any
+that fills both reaches both game fields. Both lie beside the game's view in its
+window: inside a view that takes typed text itself, as the game's does, iOS fills
+only the edited field. Name the fields this way on any
 sign-in or create-account screen; the account and online screens do.
+
+A native field keeps its role. Moving between a form's two fields moves only
+the keyboard, and each new form gets new native fields. A password manager's
+sheet may take the keyboard away: editing goes on when it comes back, and a
+login that arrives late goes to the username and password fields it was meant
+for, whichever one is edited. `ci/ios-autofill.sh` checks this on a simulator
+with a stand-in password manager.
 
 For the app's own site's logins to be suggested first, give the app the
 Associated Domains entitlement `webcredentials:` plus the site's domain, and

@@ -9,22 +9,26 @@
 use amper_client::{
     DataPath, Error,
     app::{self, AppConfig, Game, InitCx, PresentCx, SimCx, UiCx},
-    ui::{Kind, SlotId},
+    ui::{Kind, MenuActions, ScreenId, SlotId, UiScale},
 };
 
 const FONT: &[u8] = include_bytes!("assets/Inter-Regular.ttf");
 
 const SCREEN: &[u8] = br#"{"screen":"sign_in","layer":"menu","default_focus":"password",
-  "root":{"box":{"style":{"size":["100%","100%"],"flex":"column","align":"center","gap":16,"padding":48},
+  "root":{"box":{"style":{"size":["100%","100%"],"flex":"column","align":"center","gap":8,"padding":16},
     "children":[
-      {"text":{"text":"Username","style":{"size":[480,40],"font_size":28}}},
+      {"box":{"style":{"size":["100%",48]}}},
+      {"text":{"text":"Username","style":{"size":[320,24],"font_size":18}}},
       {"text_input":{"id":"username","bind":"username","autofill":"username",
-        "style":{"size":[480,64],"font_size":30,"background":[0.16,0.2,0.26,1.0]}}},
-      {"text":{"text":"Password","style":{"size":[480,40],"font_size":28}}},
+        "style":{"size":[320,44],"font_size":18,"background":[0.16,0.2,0.26,1.0]}}},
+      {"text":{"text":"Password","style":{"size":[320,24],"font_size":18}}},
       {"text_input":{"id":"password","bind":"password","password":true,
-        "style":{"size":[480,64],"font_size":30,"background":[0.16,0.2,0.26,1.0]}}},
-      {"text":{"bind":"status","style":{"size":[480,80],"wrap":true,"font_size":24,"colour":[0.7,0.85,1.0,1.0]}}}
+        "style":{"size":[320,44],"font_size":18,"background":[0.16,0.2,0.26,1.0]}}},
+      {"text":{"bind":"status","style":{"size":[320,60],"wrap":true,"font_size":16,"colour":[0.7,0.85,1.0,1.0]}}}
     ]}}}"#;
+
+const ACTIONS: &[u8] = br#"{"contexts":{"menu":{"actions":{"ui_pointer":{"kind":"button",
+  "bindings":[{"device":"keyboard_mouse","control":"MouseLeft"}]}}}}}"#;
 
 fn main() {
     app::run(config(), SignIn::new);
@@ -42,26 +46,51 @@ struct SignIn {
     username: SlotId,
     password: SlotId,
     status: SlotId,
+    area: String,
+    screen: ScreenId,
+    menu: MenuActions,
+    fields: String,
 }
 
 impl SignIn {
     fn new(cx: &mut InitCx<'_>) -> Result<Self, Error> {
         cx.ui
             .load_font(&DataPath::from_bytes("Inter-Regular.ttf", FONT, 0))?;
+        cx.ui.set_scale_policy(UiScale::Auto);
         let model = cx.ui.model();
         let username = model.declare("username", Kind::Text);
         let password = model.declare("password", Kind::Text);
         let status = model.declare("status", Kind::Text);
-        model.set_text(username, "player");
-        let screen = cx
-            .ui
-            .load_screen(&DataPath::from_bytes("sign_in.screen.json", SCREEN, 0))?;
+        // The AutoFill check (ci/ios-autofill.sh) also starts with an empty form.
+        let user = std::env::var("AMPER_SIGN_IN_USER").unwrap_or_else(|_| "player".into());
+        model.set_text(username, &user);
+        // Set, the password is one being chosen, as on a create-account form.
+        let text = String::from_utf8_lossy(SCREEN);
+        let text = if std::env::var_os("AMPER_SIGN_IN_NEW").is_some() {
+            text.replace(
+                r#""password":true"#,
+                r#""password":true,"autofill":"new_password""#,
+            )
+        } else {
+            text.into_owned()
+        };
+        let screen = cx.ui.load_screen(&DataPath::from_bytes(
+            "sign_in.screen.json",
+            text.into_bytes(),
+            0,
+        ))?;
         cx.ui.push(screen);
+        cx.input
+            .load_actions(&DataPath::from_bytes("sign_in.actions.json", ACTIONS, 0))?;
         cx.render.set_clear_color([0.07, 0.10, 0.14, 1.0]);
         Ok(Self {
             username,
             password,
             status,
+            area: String::new(),
+            screen,
+            menu: MenuActions::new(cx.input),
+            fields: String::new(),
         })
     }
 }
@@ -72,6 +101,45 @@ impl Game for SignIn {
     fn present(&mut self, _: &mut PresentCx<'_>) {}
 
     fn ui(&mut self, cx: &mut UiCx<'_>) {
+        self.menu.dispatch(cx.input, cx.ui);
+        // The simulator check (ci/ios-autofill.sh) reads the safe area from this file.
+        let area = cx.ui.safe_area();
+        let [width, height] = cx.ui.viewport();
+        let area = format!(
+            "{} {} {} {} {}",
+            if width > height {
+                "sideways"
+            } else {
+                "upright"
+            },
+            area.top,
+            area.right,
+            area.bottom,
+            area.left
+        );
+        if area != self.area {
+            if let Some(path) = std::env::var_os("AMPER_SIGN_IN_AREA") {
+                let _ = std::fs::write(path, &area);
+            }
+            self.area = area;
+        }
+        // And the middle of each field, as parts of the view, to touch it there.
+        let fields: Vec<String> = ["username", "password"]
+            .iter()
+            .filter_map(|id| cx.ui.node_rect(cx.ui.node(self.screen, id)?))
+            .map(|rect| {
+                let x = (rect.min.x + rect.size.x / 2.0) / width as f32;
+                let y = (rect.min.y + rect.size.y / 2.0) / height as f32;
+                format!("{x} {y}")
+            })
+            .collect();
+        let fields = fields.join(" ");
+        if fields != self.fields {
+            if let Some(path) = std::env::var_os("AMPER_SIGN_IN_FIELDS") {
+                let _ = std::fs::write(path, &fields);
+            }
+            self.fields = fields;
+        }
         let model = cx.ui.model();
         let user = model.text(self.username).unwrap_or_default().to_owned();
         let chars = model
@@ -80,6 +148,12 @@ impl Game for SignIn {
             .chars()
             .count();
         let text = format!("username \"{user}\", password {chars} characters");
-        cx.ui.model().set_text(self.status, &text);
+        if cx.ui.model().text(self.status) != Some(&text) {
+            // The AutoFill check (ci/ios-autofill.sh) reads the form from this file.
+            if let Some(path) = std::env::var_os("AMPER_SIGN_IN_STATE") {
+                let _ = std::fs::write(path, &text);
+            }
+            cx.ui.model().set_text(self.status, &text);
+        }
     }
 }
