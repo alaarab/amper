@@ -134,6 +134,10 @@ change a JSON key.
   the film's position once the output works.
 - On Windows, films no longer open console windows when they start, seek or loop.
 - Seeking a native film to a point where only its sound goes on shows the last picture instead of failing.
+- Videos made with `VideoPipe` or `amper capture clip` keep the captured colours: they are converted with
+  the BT.709 matrix and carry matching colour tags, so strong reds and greens no longer shift in players.
+- `VideoPipe::finish` gives a slow encoder up to 70 seconds for the frames it still holds instead of always stopping it
+  after ten, and its error says when the video is incomplete.
 
 ## [0.3.26] - 2026-12-26
 
