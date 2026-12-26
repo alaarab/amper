@@ -19,8 +19,6 @@ change a JSON key.
   effects.
 - In a browser, a view texture is destroyed as soon as another replaces it. A `PassContributor` must use
   `SceneGpu::scene_depth` only in the frame that hands it over, and compare it before it reuses a bind group.
-- An effect recipe with a mesh box whose material the recipe does not have no longer loads, and the error names it. Such
-  a box was never drawn.
 
 ### Added
 
@@ -96,6 +94,7 @@ change a JSON key.
 
 ### Fixed
 
+- Effect recipes skip mesh boxes with unknown materials and warn once per recipe and material name.
 - A newly pushed screen scrolls the control requested with `Ui::focus` into view on its first layout.
 - A disabled navigation target no longer redirects focus to a slider that traps it in a single row.
 - A nested repeat that reads a root list now uses the fields declared for that list.

@@ -793,6 +793,33 @@ fn admit(
 }
 
 impl Recipe {
+    /// Strict validation also rejects unknown box materials in an unfiltered recipe.
+    fn validate(&self, path: &DataPath) -> Result<(), Error> {
+        if self.recipe.is_empty()
+            || self.anchor.is_empty()
+            || (self.layers.is_empty() && self.light_curve.is_none())
+            || self.light_curve.is_some_and(|curve| !curve.valid())
+            || self.decal_limit.is_some_and(|n| {
+                n == 0
+                    || self.looping
+                    || self.is_bound()
+                    || !self.layers.iter().all(|l| matches!(l, Layer::Decal(_)))
+            })
+            || self.layers.len() > MAX_LAYERS
+            || !self.life.is_finite()
+            || self.life <= 0.0
+            || self.release.is_some_and(|s| !s.is_finite() || s < 0.0)
+        {
+            return Err(path.error(format!("invalid VFX recipe {}", self.recipe)));
+        }
+        for layer in &self.layers {
+            layer
+                .validate()
+                .map_err(|e| path.error(format!("{}: {e}", self.recipe)))?;
+        }
+        Ok(())
+    }
+
     fn is_bound(&self) -> bool {
         self.state_bound
             || self
@@ -960,6 +987,7 @@ pub struct Vfx {
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     recipe_files: std::collections::BTreeSet<std::path::PathBuf>,
     recipes: IdMap<String, Recipe>,
+    warned_box_materials: std::collections::BTreeSet<(String, String)>,
     /// Whether [`Vfx::prepare_meshes`] has installed the models of the loaded recipes.
     meshes_prepared: bool,
     instances: Pool<Instance>,
@@ -1013,6 +1041,7 @@ impl Vfx {
             overlap: None,
             centers: Vec::new(),
             recipes: IdMap::new(),
+            warned_box_materials: Default::default(),
             meshes_prepared: false,
             instances: Pool::with_capacity(instances),
             active: Vec::with_capacity(instances),
@@ -1070,6 +1099,13 @@ impl Vfx {
                 .iter()
                 .map(|(name, recipe)| name.capacity() + recipe.cpu_bytes())
                 .sum::<usize>()
+            + self
+                .warned_box_materials
+                .iter()
+                .map(|(recipe, name)| {
+                    size_of::<(String, String)>() + recipe.capacity() + name.capacity()
+                })
+                .sum::<usize>()
             + self.batch.cpu_bytes()
     }
 
@@ -1088,6 +1124,7 @@ impl Vfx {
     /// in seconds. Only unbound, non-looping decal-only recipes can set a positive
     /// `decal_limit` count. Omit it for no per-recipe cap.
     ///
+    /// A mesh box with an unknown material is skipped with one warning per recipe and name.
     /// Mesh material slots default to `"blend":"additive"`. Use `alpha_over` for
     /// premultiplied surface colour and coverage, including dark smoke. The legacy
     /// `alpha` mode adds 0.30 to emission and still composites additively.
@@ -1110,39 +1147,30 @@ impl Vfx {
             Many(Vec<Recipe>),
             Bundle { recipes: Vec<Recipe> },
         }
-        let recipes = match path.json()? {
+        let mut recipes = match path.json()? {
             Document::One(recipe) => vec![recipe],
             Document::Many(recipes) | Document::Bundle { recipes } => recipes,
         };
-        for r in &recipes {
-            if r.recipe.is_empty()
-                || r.anchor.is_empty()
-                || (r.layers.is_empty() && r.light_curve.is_none())
-                || r.light_curve.is_some_and(|curve| !curve.valid())
-                || r.decal_limit.is_some_and(|n| {
-                    n == 0
-                        || r.looping
-                        || r.is_bound()
-                        || !r.layers.iter().all(|l| matches!(l, Layer::Decal(_)))
-                })
-                || r.layers.len() > MAX_LAYERS
-                || !r.life.is_finite()
-                || r.life <= 0.0
-                || r.release.is_some_and(|s| !s.is_finite() || s < 0.0)
-            {
-                return Err(path.error(format!("invalid VFX recipe {}", r.recipe)));
+        let mut skipped = std::collections::BTreeSet::new();
+        for r in &mut recipes {
+            for layer in &mut r.layers {
+                if let Layer::Mesh(mesh) = layer {
+                    mesh.skip_unknown_boxes(|name| {
+                        skipped.insert((r.recipe.clone(), name.to_owned()));
+                    });
+                }
             }
-            for layer in &r.layers {
-                layer
-                    .validate()
-                    .map_err(|e| path.error(format!("{}: {e}", r.recipe)))?;
-            }
+            r.validate(path)?;
         }
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
         if path.embedded_bytes().is_none() {
             self.recipe_files
                 .insert(std::path::absolute(path.as_path())?);
         }
+        for (recipe, name) in skipped.difference(&self.warned_box_materials) {
+            log::warn!("VFX recipe {recipe:?} skips mesh boxes with unknown material {name:?}");
+        }
+        self.warned_box_materials.extend(skipped);
         for mut r in recipes {
             if let Some(old) = self.recipes.get(&r.recipe) {
                 r.reuse_meshes(old, self.meshes_prepared);
@@ -2157,6 +2185,40 @@ fn effects_out_of_view_leave_the_lights_of_visible_ones() -> Result<(), Error> {
     vfx.update(FrameTime::default(), &Timelines::default(), &NoRigs);
     assert_eq!(vfx.lights.len(), LIGHT_CAPACITY + 1);
     assert!(vfx.lights.iter().any(|light| light.intensity < 2.));
+    Ok(())
+}
+
+#[test]
+fn a_box_with_an_unknown_material_is_an_error_that_names_it() {
+    let recipe = serde_json::json!({"recipe":"probe","anchor":"event","clock":"world","life":1,"priority":"minor",
+        "layers":[{"mesh":{"materials":{"glass":{"blend":"opaque"}},
+            "boxes":[{"material":"glas","center":[0,0,0],"size":[1,1,1]}]}}]});
+    let path = DataPath::from_bytes("test.json", recipe.to_string().into_bytes(), 0);
+    let recipe: Recipe = path.json().unwrap();
+    let error = recipe.validate(&path).unwrap_err();
+    let error = error.to_string();
+    assert!(
+        error.contains("probe") && error.contains("\"glas\""),
+        "{error}"
+    );
+}
+
+#[test]
+fn unknown_box_materials_warn_once_per_recipe_and_name() -> Result<(), Error> {
+    let mesh = serde_json::json!({"mesh":{"boxes":[
+        {"material":"old","center":[0,0,0],"size":[1,1,1]},
+        {"material":"gone","center":[0,0,0],"size":[1,1,1]}]}});
+    let recipes = ["one", "two"].map(|name| {
+        serde_json::json!({
+            "recipe":name,"anchor":"event","clock":"world","life":1,"priority":"minor",
+            "layers":[mesh, mesh]
+        })
+    });
+    let path = DataPath::from_bytes("test.json", serde_json::to_vec(&recipes)?, 0);
+    let mut fx = Vfx::with_capacity(1);
+    fx.load_recipes(&path)?;
+    fx.load_recipes(&path)?;
+    assert_eq!(fx.warned_box_materials.len(), 4);
     Ok(())
 }
 
