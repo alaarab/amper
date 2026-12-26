@@ -36,5 +36,8 @@
 
 ## Check the upload budget
 
+When `Assets::publish_terrain` replaces a streamed model, the renderer drops
+queued texture levels for the old revision even if decoding is paused.
+
 1. Call `LandscapeStream::draw` once per frame. Read `published_bytes()` after the call. It counts new vertex, index and paint data.
 2. Compare the count with `LandscapeStream::MAX_PAGE_BYTES` times the page limit. WebGL2 and Mobile allow one page, Medium allows two and High allows three. Extra work waits for later frames. The limit covers terrain replacements. Driver staging, device recovery and other assets can add traffic.

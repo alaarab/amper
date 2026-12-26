@@ -52,6 +52,7 @@ change a JSON key.
 - Thin GI boxes still block light in a second room when the first volume cannot run.
 - A page of streamed terrain no longer vanishes for some frames when it changes its detail while other models load.
   `Assets::publish_terrain` replaces the geometry that is drawn instead of unloading it first.
+- Replacing a streamed model with generated geometry no longer stalls other models when texture decoding is paused.
 - The interface gives picture memory back once enough pictures are unregistered, also in frames that draw no interface.
 - Resizing the window, or turning depth of field, motion blur or temporal anti-aliasing off and on again, no longer
   compiles their graphics pipelines again. The same holds for diffuse scattering after a resize.

@@ -260,6 +260,15 @@ const COMPILING_ASIDE: usize = 2;
 /// Total streamed texture bytes a main view may upload per submission.
 const STREAM_UPLOAD_BUDGET: usize = 4 << 20;
 
+fn stream_revision(event: &AssetEvent) -> Option<(ModelId, u64)> {
+    match event {
+        AssetEvent::GeometryReady { id, revision, .. }
+        | AssetEvent::MipReady { id, revision, .. }
+        | AssetEvent::Ready { id, revision } => Some((*id, *revision)),
+        _ => None,
+    }
+}
+
 /// Fixed-pass scene renderer. Browsers create material pipelines as the scene uses them.
 pub struct Renderer {
     manual_scale: Option<f32>,
@@ -2746,7 +2755,7 @@ impl Renderer {
 
     /// Applies queued streamed events until the frame's upload or decode budget is spent.
     /// The next mip can cross the budget, which lets large authored mips make progress.
-    fn pump_stream(&mut self, gpu: &GpuCx<'_>) {
+    fn pump_stream(&mut self, gpu: &GpuCx<'_>, assets: &Assets) {
         // Behind a warm-up `prepare_later` and `finish_drawn` do this.
         let waits = cfg!(not(target_arch = "wasm32")) && self.pending_warmup.is_some();
         if !waits && !self.pending_programs.is_empty() {
@@ -2756,6 +2765,16 @@ impl Renderer {
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
         self.poll_shaders(gpu);
         while let Some(event) = self.stream_deferred.front() {
+            // Generated geometry can replace a stream without an unload. Even at zero
+            // decode budget, its old mips must let later geometry through.
+            if let Some((id, revision)) = stream_revision(event)
+                && assets
+                    .revision(id)
+                    .is_some_and(|current| current > revision)
+            {
+                self.stream_deferred.pop_front();
+                continue;
+            }
             if matches!(event, AssetEvent::MipReady { .. }) && self.stream_budget_spent() {
                 break;
             }
@@ -2849,11 +2868,8 @@ impl Renderer {
             .retain(|&id, revision| !unloaded(id, *revision));
         self.reload_requests
             .retain(|id| self.requested_reloads.contains_key(&id.0));
-        self.stream_deferred.retain(|event| match event {
-            AssetEvent::GeometryReady { id, revision, .. }
-            | AssetEvent::MipReady { id, revision, .. }
-            | AssetEvent::Ready { id, revision } => !unloaded(id.0, *revision),
-            _ => true,
+        self.stream_deferred.retain(|event| {
+            stream_revision(event).is_none_or(|(id, revision)| !unloaded(id.0, revision))
         });
     }
 
@@ -3076,7 +3092,7 @@ impl Renderer {
         let prep = Instant::now();
         if !self.warming {
             self.discard_unloaded(main.assets);
-            self.pump_stream(gpu);
+            self.pump_stream(gpu, main.assets);
         }
         self.palette_upload_bytes = self.upload_shared_palette(gpu, main.frame.palettes);
         stats.record_cpu(FrameStage::Prep, prep.elapsed());
@@ -3416,7 +3432,7 @@ impl Renderer {
         let prep = Instant::now();
         if !self.warming {
             self.discard_unloaded(assets);
-            self.pump_stream(gpu);
+            self.pump_stream(gpu, assets);
         }
         self.palette_upload_bytes = self.upload_shared_palette(gpu, frame.palettes);
         stats.record_cpu(FrameStage::Prep, prep.elapsed());
@@ -8822,6 +8838,57 @@ pub(crate) mod shared_texture_tests {
             },
         )?;
         assert!(renderer.presentation_copy_bytes() >= before + 8192);
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_stream_cannot_hold_up_other_geometry_at_zero_budget() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut renderer = Renderer::new(
+            &gpu,
+            TextureFormat::Rgba8Unorm,
+            Preset::Medium,
+            &RenderSetup::default(),
+        )?;
+        let mut assets = Assets::default();
+        let page = assets.reserve_terrain()?;
+        let other = assets.reserve_terrain()?;
+        assets.publish_terrain(page, quad());
+        let revision = assets.revision(page).unwrap();
+        let geometry = |id| AssetEvent::GeometryReady {
+            id,
+            revision,
+            model: Arc::new(quad()),
+        };
+        renderer.asset_event(&gpu, geometry(page))?;
+        renderer.set_stream_decode_budget(0);
+        renderer.asset_event(
+            &gpu,
+            AssetEvent::MipReady {
+                id: page,
+                revision,
+                texture: 0,
+                level: 0,
+                layout: amper_assets::TextureLayout {
+                    width: 2,
+                    height: 2,
+                    levels: 1,
+                    format: amper_assets::TextureFormat::Rgba8,
+                },
+                mip: texture().mips.pop().unwrap(),
+                lease: None,
+            },
+        )?;
+        renderer.asset_event(&gpu, geometry(other))?;
+        renderer.pump_stream(&gpu, &assets);
+        assert_eq!(renderer.deferred_stream_events(), 2);
+        assert!(!renderer.models.contains_key(&other.0));
+
+        assets.publish_terrain(page, quad());
+        renderer.pump_stream(&gpu, &assets);
+        assert_eq!(renderer.deferred_stream_events(), 0);
+        assert_eq!(renderer.models[&other.0].0, revision);
         Ok(())
     }
 
