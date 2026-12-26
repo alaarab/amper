@@ -366,6 +366,8 @@ pub fn headless<G: amper_client::app::Game>(
                 create(req)?
             }
         };
+        // A setup that stopped halfway may have sent keys or pointer events. They wait for the next
+        // step, and no reset can take them back, so its client is not kept either.
         setup(&mut client, req)?;
         for _ in 0..req.frames {
             client
