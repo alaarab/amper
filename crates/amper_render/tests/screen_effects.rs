@@ -2764,6 +2764,43 @@ fn object_blur_ignores_the_camera_and_a_cut_clears_it() -> Result<(), Error> {
     Ok(())
 }
 
+#[test]
+fn a_cut_in_a_debug_view_clears_object_blur() -> Result<(), Error> {
+    use amper_render::DebugView;
+
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    unlit(
+        &mut setup,
+        "@fragment fn bar(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }",
+    );
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    renderer.set_camera_effects(amper_render::CameraEffects {
+        shutter_angle: 360.,
+        object_blur_only: true,
+        ..Default::default()
+    });
+    let mut shot = |scene: &Scene| capture(&gpu, &mut renderer, scene, SceneOverlays::default());
+    let from = bars(0.);
+    let to = bars(8. / 32.);
+    let sharp = shot(&to)?;
+    shot(&from)?;
+    assert!(
+        shot(&to)? != sharp,
+        "the moving bar should blur without a cut"
+    );
+    for view in [DebugView::Albedo, DebugView::ShadowMap0] {
+        shot(&from)?;
+        let mut debug = bars(0.);
+        debug.set_debug_view(view);
+        debug.cut_camera();
+        shot(&debug)?;
+        assert!(shot(&to)? == sharp, "blur survived a cut in {view:?}");
+    }
+    Ok(())
+}
+
 /// Unnamed draws of one model: another one comes first in the list, then goes again.
 #[test]
 fn still_objects_have_no_blur_when_another_joins_or_leaves() -> Result<(), Error> {

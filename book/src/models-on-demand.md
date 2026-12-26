@@ -50,6 +50,10 @@ These upload at once, whatever their size:
 - Not the bytes of a pack embedded with `DataPath::from_bytes`. Use files, or point the ID at a
   file path with `cx.assets.replace_source` until you load it again.
 
+Before the renderer starts, `RenderSetup::upload_ahead` can upload shared material textures.
+Changing a registration releases cached uploads whose source has no owners left.
+Textures still shared by other materials keep their uploads.
+
 ## Portraits
 
 Draw a portrait once with `cx.render_target` and show it with `Ui::register_target_image`. Then stop drawing it.

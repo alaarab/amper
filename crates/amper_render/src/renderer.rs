@@ -636,6 +636,13 @@ impl UploadedAhead {
     pub(crate) fn start_over(&mut self) {
         self.finished = 0;
         self.half = None;
+        self.forget_unowned();
+    }
+
+    /// Drops the views of textures that nobody holds any more.
+    fn forget_unowned(&mut self) {
+        self.textures
+            .retain(|_, (source, _)| source.strong_count() != 0);
     }
 }
 
@@ -676,10 +683,12 @@ impl crate::RenderSetup {
         let mut cache = ProgramCache::default();
         let mut finished = 0;
         let mut half = None;
-        if let Some(ahead) = slot
+        if let Some(mut ahead) = slot
             .take()
             .filter(|ahead| same_device(&ahead.device, ahead.token.as_ref(), gpu))
         {
+            // The game can let go of a replaced texture later than of its material.
+            ahead.forget_unowned();
             cache.take_ahead(ahead.textures);
             finished = ahead.finished;
             half = ahead.half;
@@ -3119,10 +3128,7 @@ impl Renderer {
                 gpu,
                 cube,
                 source,
-                view.lighting
-                    .or(frame.scene.frame_inputs.lighting)
-                    .unwrap_or(self.lighting)
-                    .sun,
+                self.view_lighting(frame.scene, Some(view)).sun,
                 frame.view_projection.inverse(),
             );
             let energy = frame.scene.environment.unwrap_or_default().ambient_energy;
@@ -3573,15 +3579,14 @@ impl Renderer {
             frame.view_projection,
         );
         self.allocate_local_shadows(gpu.device);
-        if normal_frame {
-            if let Some(effects) = frame.scene.camera_effects
-                && effects != self.camera_effects
-            {
-                self.set_camera_effects(effects);
-            }
-            if frame.scene.camera_cut {
-                self.reset_camera_history();
-            }
+        if normal_frame
+            && let Some(effects) = frame.scene.camera_effects
+            && effects != self.camera_effects
+        {
+            self.set_camera_effects(effects);
+        }
+        if !self.warming && frame.scene.camera_cut {
+            self.reset_camera_history();
         }
         let effects = self.camera_effects.effective();
         let active = normal_frame && !self.warming && effects != Default::default();
@@ -3610,6 +3615,7 @@ impl Renderer {
             frame
         };
         self.prepare_instances(gpu, frame, assets, None, stats, stable_projection)?;
+        let sun = self.view_lighting(frame.scene, None).sun;
         let mut vfx_prep = std::time::Duration::ZERO;
         if normal_frame {
             let targets = self.targets.as_ref().expect("targets allocated above");
@@ -3632,12 +3638,7 @@ impl Renderer {
                     gpu,
                     frame,
                     &SceneGpu {
-                        sun: frame
-                            .scene
-                            .frame_inputs
-                            .lighting
-                            .unwrap_or(self.lighting)
-                            .sun,
+                        sun,
                         points,
                         cones: &cones[..points.len()],
                         preset,
@@ -3670,18 +3671,7 @@ impl Renderer {
             let sky = self
                 .sky
                 .get_or_insert_with(|| crate::sky::Pass::new(gpu, preset, self.format.depth, cube));
-            sky.update(
-                gpu,
-                cube,
-                source,
-                frame
-                    .scene
-                    .frame_inputs
-                    .lighting
-                    .unwrap_or(self.lighting)
-                    .sun,
-                frame.view_projection.inverse(),
-            );
+            sky.update(gpu, cube, source, sun, frame.view_projection.inverse());
             if let Some(cube) = &self.main_sky {
                 crate::sky::copy_cube(encoder, cube, self.defaults.sky());
             }
@@ -3769,6 +3759,14 @@ impl Renderer {
         }
         stats.record_cpu(FrameStage::Prep, prep.elapsed().saturating_sub(vfx_prep));
 
+        // Both debug paths return before the capture pass, but can reuse its targets.
+        if let Some(mask) = self
+            .targets
+            .as_mut()
+            .and_then(|targets| targets.mask.as_mut())
+        {
+            mask.valid = normal_frame;
+        }
         let recording = amper_debug::active() && normal_frame && !self.warming;
         if !recording && !self.explicit_timings {
             self.timings = None;
@@ -4412,6 +4410,7 @@ impl Renderer {
                 ..Default::default()
             };
             let mut pass = stats.begin_pass(encoder, &desc, FrameStage::Opaque);
+            clip_scene(&mut pass, size);
             pass.set_bind_group(0, &self.frame_groups[0], &[]);
             total_draws += self.draw(gpu.cache, &mut pass, MaterialPhase::CaptureMask);
             if self.format.capture_vfx {
@@ -4463,6 +4462,14 @@ impl Renderer {
         Ok(game_uniform)
     }
 
+    fn view_lighting(&self, scene: &Scene, target: Option<&TargetView>) -> LightingFrame {
+        target
+            .and_then(|view| view.lighting)
+            .or(scene.frame_inputs.lighting)
+            .or(self.inputs.lighting)
+            .unwrap_or(self.lighting)
+    }
+
     /// The main view's shadow cascades.
     fn fitted_shadows(&self, frame: &FrameGpu<'_>) -> ShadowFrame {
         let inputs = &frame.scene.frame_inputs;
@@ -4473,7 +4480,7 @@ impl Renderer {
             .or(self.inputs.shadows)
             .filter(|shadows| shadows.count() <= self.settings.count)
             .unwrap_or_else(|| {
-                let sun = inputs.lighting.unwrap_or(self.lighting).sun;
+                let sun = self.view_lighting(frame.scene, None).sun;
                 let light = sun.direction.try_normalize().unwrap_or(Vec3::Y);
                 match self.settings.world_box {
                     Some([a, b]) if self.settings.world_box_in_view => {
@@ -4525,10 +4532,7 @@ impl Renderer {
                 (now, now, split_clock(frame.time.now))
             }
         };
-        let lighting = target
-            .and_then(|target| target.lighting)
-            .or(inputs.lighting)
-            .unwrap_or(self.lighting);
+        let lighting = self.view_lighting(frame.scene, target);
         let light = lighting.sun.direction.try_normalize().unwrap_or(Vec3::Y);
         let shadow = if target.is_some() {
             ShadowFrame::default()
@@ -5868,7 +5872,8 @@ impl Renderer {
 
     /// Class mask for the last submitted frame, at internal scene resolution.
     pub fn capture_mask(&self) -> Option<&Texture> {
-        self.targets.as_ref()?.mask.as_ref().map(|mask| &mask.image)
+        let mask = self.targets.as_ref()?.mask.as_ref()?;
+        mask.valid.then_some(&mask.image)
     }
 
     fn pass_labels(&self) -> [&'static str; 13] {
@@ -7725,6 +7730,7 @@ struct Targets {
 }
 
 struct MaskTarget {
+    valid: bool,
     image: Texture,
     view: TextureView,
     depth: TextureView,
@@ -7746,6 +7752,7 @@ impl MaskTarget {
             })
         );
         Self {
+            valid: false,
             view: image.create_view(&Default::default()),
             depth: target(device, "mask depth", size, depth, 1, TextureUsages::empty()),
             image,
@@ -9026,6 +9033,50 @@ pub(crate) mod shared_texture_tests {
             .map(|_| short.upload_ahead(&gpu, std::time::Duration::from_nanos(1)))
             .collect::<Result<Vec<_>, Error>>()?;
         assert!(calls.contains(&true));
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_a_registration_keeps_only_live_uploads_ahead() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut setup = RenderSetup::default();
+        let shared = Arc::new(texture());
+        let key = Arc::as_ptr(&shared) as usize;
+        setup.set_material_module_with_textures(ModelId(1), sampled_module(), vec![shared]);
+        assert!(setup.upload_ahead(&gpu, std::time::Duration::MAX)?);
+        let first = setup.ahead.lock().unwrap().as_ref().unwrap().textures[&key]
+            .1
+            .clone();
+
+        for _ in 0..4 {
+            setup.set_material_module_with_textures(
+                ModelId(2),
+                sampled_module(),
+                vec![Arc::new(texture())],
+            );
+            // One step suffices for the replacement. The first view stays bound.
+            let left = std::cell::Cell::new(true);
+            assert!(setup.upload_ahead_while(&gpu, || left.replace(false))?);
+            let ahead = setup.ahead.lock().unwrap();
+            let textures = &ahead.as_ref().unwrap().textures;
+            assert_eq!(textures.len(), 2);
+            assert_eq!(textures[&key].1, first);
+        }
+
+        let held = |setup: &RenderSetup| {
+            let ahead = setup.ahead.lock().unwrap();
+            ahead.as_ref().unwrap().textures.len()
+        };
+        let kept = Arc::new(texture());
+        for textures in [Arc::clone(&kept), Arc::new(texture())] {
+            setup.set_material_module_with_textures(ModelId(2), sampled_module(), vec![textures]);
+            assert!(setup.upload_ahead(&gpu, std::time::Duration::MAX)?);
+        }
+        assert_eq!(held(&setup), 3, "the game still holds the replaced texture");
+        drop(kept);
+        assert!(setup.upload_ahead(&gpu, std::time::Duration::MAX)?);
+        assert_eq!(held(&setup), 2);
         Ok(())
     }
 

@@ -62,6 +62,13 @@ change a JSON key.
 - Render targets and the main view share the texture of the same baked light. Each had its own copy.
 - A memory warning from iOS or Android now also frees the graphics buffers that the next frame can make again. Before,
   it freed only sounds.
+- Debug views no longer return the previous frame’s capture mask.
+- Capture masks now clip model classes and effects to the scene viewport.
+- A camera cut during a debug view clears the history of motion blur, temporal anti-aliasing and volumetric fog for the
+  next normal frame.
+- A render target uses the lighting of its own scene before that of the main scene.
+- Replacing a material or model now frees textures uploaded in advance once their sources have no owners left.
+- Scenes inherit changes to renderer lighting until the override is cleared.
 
 ## [0.3.26] - 2026-12-26
 
