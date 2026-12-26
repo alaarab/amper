@@ -1327,6 +1327,7 @@ impl<G: Game> Runtime<G> {
         let result = if minimized {
             self.vfx.update(time, &self.timelines, &self.anim);
             self.vfx.discard_immediate();
+            self.ui.world().discard_immediate();
             Ok(RenderSample::default())
         } else {
             self.anim.report_clipped_skins(|id, error| {
@@ -2292,6 +2293,8 @@ mod tests {
         spawn_failures: usize,
         suspended: u32,
         resumed: u32,
+        /// World bars to submit in each frame.
+        bars: usize,
     }
 
     impl Game for TestGame {
@@ -2316,6 +2319,15 @@ mod tests {
             ) == Handle::INVALID
             {
                 self.spawn_failures += 1;
+            }
+            let bar = crate::ui::Bar {
+                fill: 1.0,
+                trail: 1.0,
+                overlay: 0.0,
+                color: [0.2, 0.9, 0.4],
+            };
+            for _ in 0..self.bars {
+                cx.world_ui.bar(Vec3::new(0.0, 0.0, 0.5), &bar);
             }
         }
 
@@ -3083,6 +3095,46 @@ mod tests {
             },
         )?;
         assert_eq!(runtime.game.spawn_failures, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn minimized_frames_keep_no_world_ui_for_the_next_visible_one() -> Result<(), Error> {
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| {
+                Ok(TestGame {
+                    bars: 10,
+                    ..Default::default()
+                })
+            },
+        )?;
+        let mut clock = Clock::fixed(1.0 / 60.0);
+        let mut traces = Traces::default();
+        let mut frame = |minimized| -> Result<usize, Error> {
+            runtime.frame(
+                &mut clock,
+                &mut traces,
+                FrameOptions {
+                    draw_ui: true,
+                    ..frame_options(minimized)
+                },
+                &mut (),
+                |(), _| (),
+                |(), _| Ok(RenderSample::default()),
+            )?;
+            Ok(runtime.ui.stats().quads)
+        };
+        let ten_bars = frame(false)?;
+        assert!(ten_bars > 0);
+        for _ in 0..200 {
+            frame(true)?;
+        }
+        assert_eq!(frame(false)?, ten_bars);
         Ok(())
     }
 

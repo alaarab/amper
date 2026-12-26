@@ -652,19 +652,35 @@ impl Text {
     }
 
     fn load_face(&mut self, path: &DataPath) -> Result<Face, Error> {
-        let bytes = path.read()?.into_owned();
-        let capacity = bytes.capacity();
-        let ids = self
+        let bytes = path.read()?;
+        // The database never lets go of a file, so one that is loaded again keeps its faces.
+        let loaded = self
             .fonts
-            .db_mut()
-            .load_font_source(fontdb::Source::Binary(std::sync::Arc::new(bytes)));
-        let db = self.fonts.db_mut();
-        let [first, ..] = ids.as_slice() else {
-            return Err(path.error("font has no usable faces"));
+            .db()
+            .faces()
+            .filter(|face| {
+                matches!(&face.source, fontdb::Source::Binary(data)
+                    if AsRef::<[u8]>::as_ref(&**data) == &*bytes)
+            })
+            .min_by_key(|face| face.index)
+            .map(|face| face.id);
+        let mut added = 0;
+        let first = if let Some(id) = loaded {
+            id
+        } else {
+            let bytes = bytes.into_owned();
+            added = bytes.capacity();
+            let ids = self
+                .fonts
+                .db_mut()
+                .load_font_source(fontdb::Source::Binary(std::sync::Arc::new(bytes)));
+            *ids.first()
+                .ok_or_else(|| path.error("font has no usable faces"))?
         };
-        let Some(face) = db.face(*first).and_then(|face| {
+        let db = self.fonts.db_mut();
+        let Some(face) = db.face(first).and_then(|face| {
             Some(Face {
-                id: *first,
+                id: first,
                 family: face.families.first()?.0.clone(),
                 weight: face.weight,
                 style: face.style,
@@ -672,7 +688,7 @@ impl Text {
         }) else {
             return Err(path.error("font face has no family name"));
         };
-        self.font_file_bytes += capacity;
+        self.font_file_bytes += added;
         if self.revision == 0 {
             // The first font loaded is the default face and the fallback for unknown names.
             db.set_sans_serif_family(face.family.clone());
@@ -2032,6 +2048,28 @@ mod tests {
         assert!(run.caret(0) > run.caret("ع".len()));
         assert!(run.caret("ع".len()) > run.caret("عرب".len()));
         assert!(run.caret("عرب".len()).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_font_loaded_again_keeps_one_copy_and_still_repoints_its_role() {
+        let mut text = Text::default();
+        let fonts = ["Inter-Regular.ttf", "NotoSansArabic.ttf"].map(crate::test_font);
+        let mut load = |font| {
+            text.load_font_as("body", font).unwrap();
+            (
+                text.aliases["body"].id,
+                text.fonts.db().len(),
+                text.font_file_bytes,
+            )
+        };
+        let (inter, one, _) = load(&fonts[0]);
+        let (noto, two, bytes) = load(&fonts[1]);
+        assert_ne!(inter, noto);
+        assert!(two > one);
+        for _ in 0..3 {
+            assert_eq!(load(&fonts[0]), (inter, two, bytes));
+            assert_eq!(load(&fonts[1]), (noto, two, bytes));
+        }
     }
 
     #[test]
