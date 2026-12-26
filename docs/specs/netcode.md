@@ -730,7 +730,8 @@ loop:
   (`finish`, or `Replicate::ended`) the world and seat inputs stop. Player connections receive the final
   view on the keyframe stream and outstanding reliable events on the control stream. This happens on
   the ending step for `Replicate::ended` and the next scheduled step for an explicit `finish`. A complete
-  final datagram can arrive first with the same sequence. Tail steps retry an unacknowledged keyframe
+  final datagram can arrive first with the same sequence. Tail steps retry an unacknowledged or failed
+  final frame without dropping the player,
   and serve any newly admitted connection the final view with a fresh event sequence. The schedule tick
   keeps counting and spectator sources are still served, so a delayed replica plays out its tail. `next_snapshot_tick` is the snapshot phase.
 - **Stalled frames are not silence.** The client session leaves its transport a keepalive (`set_keepalive`): an

@@ -208,7 +208,9 @@ Check these in your game:
 - **Far groups on phones.** Registered instance groups more than 60 m away are no longer drawn on Mobile. Set
   `RenderSetup::draw_distance` to keep them. `Some(f32::INFINITY)` draws them all.
 - **The end of a match.** Advance a `ServerMatch` at least once after `finish`, and best until the players have
-  acknowledged the end. Those advances send the last state and events.
+  acknowledged the end. Those advances send the last state and events, in the step that ends the match and before
+  anything the game sends after `advance`. Keep passing the players' packets to the match, because they carry the
+  acknowledgement.
 - **Large commands.** A command that does not fit into a packet by itself is dropped at once and counted in
   `command_full`.
 - **Orthographic cameras.** Transparent quads and effects sort by depth instead of by the order they were added.

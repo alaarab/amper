@@ -15,7 +15,9 @@ The engine since 0.3.24: the fixes of a full review, and rules in Koob as an opt
   a custom native text host has to add.
 - The network packets, replay files and save files keep their format. Old replays still play.
 - A match server advances the match at least once after `ServerMatch::finish`, and best until the players have
-  acknowledged the end. Those advances send the last state and events.
+  acknowledged the end. Those advances send the last state and events, in the step that ends the match and before
+  anything the game sends after `advance`. Keep passing the players' packets to the match, because they carry the
+  acknowledgement.
 - A command that does not fit into a packet by itself is dropped at once and counted in `command_full`.
 - Set `RenderSetup::draw_distance` on phones if registered groups more than 60 m away have to stay visible.
   `Some(f32::INFINITY)` draws them all.
@@ -56,6 +58,7 @@ The engine since 0.3.24: the fixes of a full review, and rules in Koob as an opt
   other field, refused to close it, or gave it back after a system sheet or a pause.
 - The last state and the last events of a match now reach every player, also between two snapshots or after packet
   loss.
+- A match no longer drops a player because its last state could not be sent. The player stays attached for the result.
 - A recovery keyframe no longer makes other players' objects vanish for a moment.
 - Controls keep working when several large commands do not fit into one packet.
 - A delayed event that outgrows a snapshot no longer blocks the events behind it.

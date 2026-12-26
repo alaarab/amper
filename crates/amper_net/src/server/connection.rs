@@ -448,7 +448,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
                 .flush(|event| send_event(transport, peer, event))
                 .is_err()
             {
-                self.drop_peer(transport, Dropped::EventQueueFull);
+                // The peer stays for the host's result; the next step tries again.
                 return;
             }
             peer.terminal = true;
@@ -493,17 +493,19 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
                 .max(Duration::from_millis(250));
             if stationary || now.saturating_sub(keyframe.first) < KEYFRAME_REPLACE {
                 if now.saturating_sub(keyframe.last) >= resend {
-                    if transport
+                    let sent = transport
                         .send_frame(peer.conn, Channel::Keyframe, &self.keyframe[..keyframe.len])
-                        .is_ok()
-                    {
+                        .is_ok();
+                    if sent || terminal {
                         peer.keyframe = Some(Keyframe {
                             last: now,
                             ..keyframe
                         });
+                    }
+                    if sent {
                         self.counters.keyframes += 1;
                         self.counters.keyframe_bytes += keyframe.len as u64;
-                    } else {
+                    } else if !terminal {
                         self.drop_peer(transport, Dropped::KeyframeSendFailed);
                     }
                 }
@@ -673,7 +675,10 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             &view,
             &peer.config.wire,
         ) else {
-            self.drop_peer(transport, Dropped::KeyframeTooLarge);
+            // After the end the peer stays attached for the host's result.
+            if !peer.terminal {
+                self.drop_peer(transport, Dropped::KeyframeTooLarge);
+            }
             return;
         };
         let bytes = &self.keyframe[..len];
@@ -691,13 +696,14 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
                 "keyframe baseline must equal decoded view"
             );
         }
-        if transport
+        let sent = transport
             .send_frame(peer.conn, Channel::Keyframe, bytes)
-            .is_err()
-        {
+            .is_ok();
+        if !sent && !peer.terminal {
             self.drop_peer(transport, Dropped::KeyframeSendFailed);
             return;
         }
+        // A final keyframe that failed to go out waits for the next resend.
         self.baselines.clear();
         self.baselines.insert(Baseline {
             seq,
@@ -714,8 +720,10 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             last: now,
             len,
         });
-        self.counters.keyframes += 1;
-        self.counters.keyframe_bytes += len as u64;
+        if sent {
+            self.counters.keyframes += 1;
+            self.counters.keyframe_bytes += len as u64;
+        }
     }
 
     /// Close this connection's peer and leave the cause for the match to report.

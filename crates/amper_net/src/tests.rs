@@ -877,6 +877,100 @@ fn explicit_finish_delivers_the_last_step_once_without_advancing_the_world() {
     }
 }
 
+/// Refuses reliable frames while `refuse` is set, without closing the link.
+struct RefusingFrames {
+    inner: MemServer,
+    refuse: bool,
+}
+
+impl ServerTransport for RefusingFrames {
+    fn poll(&mut self, sink: &mut dyn FnMut(ConnId, crate::transport::ServerEvent<'_>)) {
+        self.inner.poll(sink);
+    }
+    fn send_datagram(&mut self, conn: ConnId, payload: &[u8]) -> Result<(), SendError> {
+        self.inner.send_datagram(conn, payload)
+    }
+    fn send_frame(
+        &mut self,
+        conn: ConnId,
+        channel: Channel,
+        payload: &[u8],
+    ) -> Result<(), SendError> {
+        if self.refuse {
+            return Err(SendError::TooLarge);
+        }
+        self.inner.send_frame(conn, channel, payload)
+    }
+    fn close(&mut self, conn: ConnId, code: u16, reason: &str) {
+        self.inner.close(conn, code, reason);
+    }
+    fn stats(&self, conn: ConnId) -> TransportStats {
+        self.inner.stats(conn)
+    }
+}
+
+#[test]
+fn a_failed_final_send_keeps_the_player_and_is_tried_again() {
+    // End on a pending join, with pending events, and once synchronized. Step
+    // 18 emits more events than the queue holds, which drops the player as in
+    // any other step when the overflow cannot be sent.
+    for end in [1, 17, 101] {
+        let mut server = RefusingFrames {
+            inner: MemServer::for_attached_sessions(),
+            refuse: false,
+        };
+        let (conn, mut link) = server.inner.connect();
+        let mut game = authority(4, false, false);
+        game.replicator().end = Some(end);
+        game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+        let mut player = session();
+        let mut received = Vec::new();
+        for step in 0..u64::from(end) + 60 {
+            let now = time(step);
+            server.refuse = (u64::from(end) - 1..u64::from(end) + 20).contains(&step);
+            server.inner.advance_to(now);
+            game.poll(&mut server, now, |_, _, _| {});
+            game.advance(&mut server, now);
+            assert_eq!(
+                game.role(conn),
+                Some(crate::server::Role::Seat(0)),
+                "step {step}"
+            );
+            assert_eq!(game.drain_closed().count(), 0, "step {step}");
+            player.frame(&mut link, now, neutral_sample, |_| {});
+            received.extend(player.events().iter().map(|due| due.event));
+        }
+        assert!(player.closed().is_none());
+        assert_eq!(player.snapshots().newest().unwrap().tick, end);
+        let mut expected: Vec<_> = (1..=end).collect();
+        if end >= 18 {
+            expected.splice(18..18, 1000..1000 + EVENT_CAPACITY as u32 + 3);
+        }
+        assert_eq!(received, expected);
+    }
+}
+
+#[test]
+fn a_player_who_left_after_the_end_is_not_closed_by_the_match() {
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, link) = server.connect();
+    let mut game = authority(2, false, false);
+    game.replicator().end = Some(6);
+    game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    for step in 0..6 {
+        server.advance_to(time(step));
+        game.advance(&mut server, time(step));
+    }
+    drop(link);
+    server.close(conn, 0, "left");
+    for step in 6..120 {
+        server.advance_to(time(step));
+        game.advance(&mut server, time(step));
+    }
+    // The transport tells the host about the close; the match adds nothing.
+    assert_eq!(game.drain_closed().count(), 0);
+}
+
 #[test]
 fn reliable_events_with_24_bit_ages_arrive_in_snapshots() {
     let mut server = MemServer::for_attached_sessions();
