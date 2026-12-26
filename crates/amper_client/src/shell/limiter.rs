@@ -48,10 +48,18 @@ impl Limiter {
         *samples[..self.observed].select_nth_unstable(index).1 + MARGIN
     }
 
+    /// When the next frame should start. A frame that takes longer than the interval cannot hold the
+    /// cap, so it starts at the last deadline. An earlier start would let the deadlines run ahead,
+    /// and the first frame after the slow ones leave the history would wait for all of that.
+    fn start(&self) -> Option<Instant> {
+        let predicted = self.predicted().min(self.interval?);
+        self.deadline?.checked_sub(predicted)
+    }
+
     /// Returns a winit wake time while there's a coarse wait remaining.
     /// Once it elapses, finishes the last half millisecond here.
     pub fn coarse_wake(&self) -> Option<Instant> {
-        let desired = self.deadline?.checked_sub(self.predicted())?;
+        let desired = self.start()?;
         let now = Instant::now();
         if let Some(coarse) = desired.checked_sub(SPIN)
             && now < coarse
@@ -80,5 +88,36 @@ impl Limiter {
                 }) + interval,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_frame_waits_for_the_lead_of_slow_frames() {
+        let slow = Duration::from_millis(100);
+        let fast = Duration::from_millis(5);
+        let mut limiter = Limiter::default();
+        limiter.set_cap(Some(60));
+        let interval = limiter.interval.unwrap();
+        // wall-clock: epoch for simulated frames.
+        let mut now = Instant::now();
+        let mut waits = Vec::new();
+        for cost in std::iter::repeat_n(slow, 20).chain(std::iter::repeat_n(fast, 200)) {
+            let start = limiter.start().map_or(now, |start| start.max(now));
+            waits.push(start - now);
+            now = start + cost;
+            limiter.record(start, now);
+        }
+        // The slow frames leave the history well before the end.
+        assert!(limiter.predicted() < interval);
+        let longest = waits.iter().max().unwrap();
+        assert!(*longest <= interval * 2, "waited {longest:?}");
+        // The fast frames are still held to the cap.
+        let last: Duration = waits[210..].iter().sum();
+        let expected = (interval - fast) * 10;
+        assert!(last.abs_diff(expected) < Duration::from_micros(10));
     }
 }

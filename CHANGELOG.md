@@ -10,6 +10,7 @@ change a JSON key.
 ### Fixed
 
 - With vsync on Vulkan, the picture no longer stops for good after the window was minimized or covered a few times.
+- With a frame cap, the game no longer stops for a moment about two seconds after loading or other slow frames.
 
 ## [0.3.25] - 2026-12-26
 
