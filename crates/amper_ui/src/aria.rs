@@ -98,7 +98,7 @@ impl Bridge {
             return;
         };
         let Some(body) = doc.body() else { return };
-        let tree = ui.accessibility_tree();
+        let tree = ui.browser_tree();
         self.navigating.set(true);
         let active = doc.active_element();
         let in_mirror = self

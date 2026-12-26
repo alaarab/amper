@@ -126,6 +126,8 @@ these functions are already there. Do not paste them twice.
   On an iPhone or iPad the element takes focus as the finger leaves the field, before the frame that starts editing,
   because the browser opens its keyboard for nothing later. So the keyboard does not open there when a game focuses a
   field by itself: let the player tap it.
+- **Screen readers follow the controls.** Moving a control leaves its hidden HTML element alone unless the move
+  changes what the player can reach or use.
 - **A press leaves the keyboard on the canvas.** Focus moved with keys goes to the control's HTML mirror, so a
   screen reader announces it. Focus moved with a mouse or a finger stays on the canvas, so the game's keys keep working.
 - **Smaller budgets.** Particle and quad capacities default lower on wasm32. A release build with the

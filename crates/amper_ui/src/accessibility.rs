@@ -83,6 +83,16 @@ impl Ui {
             &spec.accessible_name
         }
     }
+    // The browser uses fixed, hidden elements. Keep geometry for focusability and
+    // custom widgets, then discard it before comparing or storing mirror nodes.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn browser_tree(&self) -> TreeUpdate {
+        let mut tree = self.accessibility_tree();
+        for (_, node) in &mut tree.nodes {
+            node.clear_bounds();
+        }
+        tree
+    }
     pub fn accessibility_tree(&self) -> TreeUpdate {
         let mut nodes = vec![(ROOT, Node::new(Role::Window))];
         #[cfg(feature = "dev")]
@@ -1133,6 +1143,22 @@ mod tests {
         ui.push(screen);
         ui.layout([1920, 1080]);
         ui
+    }
+    #[test]
+    fn moving_a_control_alone_leaves_its_browser_attributes_unchanged() {
+        let mut ui = dialog();
+        let before = ui.accessibility_tree();
+        let mirror = ui.browser_tree();
+        let focused = ui.focused().unwrap();
+        let placed = ui
+            .placed
+            .iter_mut()
+            .find(|p| p.screen == focused.screen && p.i == focused.i)
+            .unwrap();
+        placed.rect.min.x += 1.;
+
+        assert_ne!(ui.accessibility_tree(), before);
+        assert_eq!(ui.browser_tree(), mirror);
     }
     #[test]
     fn focus_order_and_activation() {
