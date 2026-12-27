@@ -1882,8 +1882,8 @@ struct ScrollDrag {
     /// `None` for a mouse. For a finger, whether it scrolls: it does not until it has moved
     /// further than a tap may, unless the list was still coasting.
     finger: Option<bool>,
-    /// The furthest place such a finger was at, once that was further than a tap may go.
-    reach: Option<Vec2>,
+    /// Where such a finger first was further away than a tap may go.
+    left: Option<Vec2>,
 }
 
 /// The finger that moves the pointer.
@@ -4780,16 +4780,12 @@ impl Ui {
     }
 
     /// A place the finger passed since the last frame. The pointer skips it, but a finger that
-    /// comes back to where it went down has still scrolled.
+    /// set out along the list has scrolled, wherever it is by the end of the frame.
     pub(crate) fn finger_passed(&mut self, finger: &amper_input::TouchPoint) {
-        let distance = |at: Vec2| at.distance_squared(finger.start);
         if let Some(drag) = &mut self.scroll_drag
             && finger.dragged
-            && drag
-                .reach
-                .is_none_or(|reach| distance(reach) < distance(finger.position))
         {
-            drag.reach = Some(finger.position);
+            drag.left.get_or_insert(finger.position);
         }
     }
 
@@ -4808,11 +4804,15 @@ impl Ui {
             self.scroll_drag = Some(ScrollDrag { y: at.y, ..drag });
             return;
         }
-        // Back at its start, it went where it was furthest.
-        let went = drag.reach.filter(|_| !finger.away).unwrap_or(point);
-        let moved = (p.rotation.inverse(went) - p.rotation.inverse(finger.start)).abs();
+        let start = p.rotation.inverse(finger.start);
+        let along = |place: Vec2| {
+            let moved = (p.rotation.inverse(place) - start).abs();
+            moved.y > moved.x
+        };
+        // Near its start, the way it has gone says nothing.
+        let scrolls = finger.away && along(point) || drag.left.is_some_and(along);
         self.scroll_drag = None;
-        if moved.y > moved.x {
+        if scrolls {
             self.end_press();
             self.pressed = Some(drag.node);
             self.scroll_drag = Some(ScrollDrag {
@@ -4978,7 +4978,7 @@ impl Ui {
                         node,
                         y: list.rotation.inverse(self.pointer.unwrap()).y,
                         finger: Some(true),
-                        reach: None,
+                        left: None,
                     });
                     return true;
                 }
@@ -5007,7 +5007,7 @@ impl Ui {
                         node: self.instance(container).id,
                         y: container.rotation.inverse(self.pointer.unwrap()).y,
                         finger: self.finger.map(|_| false),
-                        reach: None,
+                        left: None,
                     });
                 }
                 if p.enabled {

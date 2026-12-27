@@ -23,8 +23,8 @@ change a JSON key.
   reload, so letting go activates nothing in the new screen.
 - Return no longer submits the wrong text field. When the player pressed Return in one field and tapped another within
   the same frame, the tapped field was submitted. Nothing is submitted now.
-- A finger that scrolls a list and comes back to where it started within one slow frame no longer presses the button
-  there.
+- A finger that scrolls a list and comes back within one slow frame no longer presses the button or moves the slider
+  there, also when it lifts a little to the side.
 - Screen readers, the browser's accessibility tree and `Ui::request_click` no longer press or change a control while a
   screen transition blocks input. The focus still moves.
 - On iPhone and iPad, a username or password field that appears while the other one is edited joins the form, so

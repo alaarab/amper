@@ -1945,6 +1945,47 @@ mod tests {
     }
 
     #[test]
+    fn a_swipe_that_ends_beside_its_start_leaves_the_control_alone() {
+        use TouchPhase::{Ended, Moved, Started};
+        let start = Vec2::new(100., 150.);
+        // Up and back, then lifted a little to the side.
+        let swipe = [
+            (1, Started, start),
+            (1, Moved, start - Vec2::new(0., 20.)),
+            (1, Moved, start - Vec2::new(0., 40.)),
+            (1, Moved, start + Vec2::new(12., 0.)),
+            (1, Ended, start + Vec2::new(12., 0.)),
+        ];
+        // Sideways first, then along the list to its end.
+        let turned = [
+            (1, Started, start),
+            (1, Moved, start + Vec2::new(12., 0.)),
+            (1, Moved, start + Vec2::new(12., -60.)),
+            (1, Ended, start + Vec2::new(12., -60.)),
+        ];
+        for kind in ["button", "slider"] {
+            let row = format!(
+                r#"{{"{kind}":{{"on":{{"activate":"used"}},"style":{{"size":[800,300],"shrink":0}}}}}}"#
+            );
+            let used = |frames: &[&[(u64, TouchPhase, Vec2)]]| {
+                let mut phone = Phone::new(&format!(
+                    r#"{{"scroll":{{"style":{{"size":["100%","100%"]}},"children":[{{"box":{{"style":{{"size":["100%","auto"],"flex":"column"}},"children":[{}]}}}}]}}}}"#,
+                    [row.as_str(); 8].join(",")
+                ));
+                frames
+                    .iter()
+                    .map(|events| phone.frame(events))
+                    .sum::<usize>()
+            };
+            for cut in 0..swipe.len() {
+                let frames = [&swipe[..cut], &swipe[cut..], &[]];
+                assert_eq!(used(&frames), 0, "{kind}, cut at {cut}");
+            }
+            assert_eq!(used(&[&turned]), 0, "{kind}");
+        }
+    }
+
+    #[test]
     fn a_list_coasts_when_the_lift_comes_a_frame_after_the_last_move() {
         use TouchPhase::{Ended, Moved, Started};
         // How far the list goes on after the lift, with `rest` frames in which the finger stays.
