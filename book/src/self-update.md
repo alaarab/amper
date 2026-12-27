@@ -104,6 +104,84 @@ Installing the game again over an unfinished update is safe: `recover` sees the 
 
 `apply` finds the running program by itself when it is inside the install directory. A launcher that updates another folder has no running program there, so its files are placed in the order of the manifest.
 
+## Publish a small file beside the release
+
+A list of servers or a message of the day changes more often than the build. `SideFile` signs such a file with the release key, and the game gets it only when the signature is good. It lies in the release directory as `side/<name>`, and the manifest does not list it. A game that does not ask for it notices nothing.
+
+Name the file the same way in the publish and in the game. The first part says which game, platform and channel the file is for, and the second is the file's name. Both are signed. So one key can sign for several releases, and none of them takes the file of another.
+
+When you publish, read the seed the way you do for `Manifest::sign` and never pass it on a command line:
+
+```rust,ignore
+let servers = amper_update::SideFile::new("my-game/windows/stable", "servers.json")?;
+let signed = servers.sign(counter, &std::fs::read("servers.json")?, &seed)?;
+std::fs::create_dir_all(release_dir.join("side"))?;
+std::fs::write(release_dir.join(servers.path()), signed)?;
+```
+
+`counter` is a whole number that you raise with every change. Keep it with your publish script. The game refuses a lower number, and also the same number with other content. So a counter that jumped too far by mistake cannot be lowered again. The signed file can have up to 1 MiB (`MAX_SIDE_FILE`).
+
+In the game, turn on the crate's `http` feature (`amper_update = { ..., features = ["http"] }`). Read the copy you stored, then ask for the file away from the main thread:
+
+```rust,ignore
+use amper_update::{SideAnswer, SideFile, http::HttpSource};
+
+let release = format!("my-game/{}/stable", amper_update::PLATFORM);
+let servers = SideFile::new(&release, "servers.json")?;
+// The stored file is checked like any other. SHIPPED is a signed copy built into the game.
+let stored = match std::fs::read(&stored_file) {
+    Ok(bytes) => bytes,
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => SHIPPED.to_vec(),
+    // It may be there and newer: do not replace it on this start.
+    Err(error) => return Err(error),
+};
+let mut current = None;
+for bytes in [&stored[..], SHIPPED] {
+    if let SideAnswer::New(copy) = servers.check(bytes, RELEASE_KEYS, current.as_ref()) {
+        current = Some(copy);
+    }
+}
+match HttpSource::for_game("my-game").side_file(&servers, RELEASE_KEYS, current.as_ref()) {
+    SideAnswer::New(copy) => {
+        // Rename over the old copy, so that a stop halfway leaves one of the two whole.
+        std::fs::write(&temporary_file, &copy.signed)?;
+        std::fs::rename(&temporary_file, &stored_file)?;
+        current = Some(copy);
+    }
+    SideAnswer::Unchanged(_) => {}
+    SideAnswer::Missing => log::info!("no server list is published"),
+    SideAnswer::Unreachable(error) => log::info!("server list: {error}"),
+    SideAnswer::Refused(why) => log::warn!("server list: {why}"),
+}
+// Go on with current: its content is the list.
+```
+
+| Answer | Meaning |
+|---|---|
+| `New` | The signature is good and the counter is higher than that of the copy you passed, or you passed none. |
+| `Unchanged` | It is the copy you passed. |
+| `Missing` | The host has no such file: HTTP 404 or 410. |
+| `Unreachable` | No connection, a body that was cut off, a redirect, or another HTTP status. Some storage hosts answer 403 for a file they do not have. |
+| `Refused` | A bad signature, an older counter, the same counter with other content, a file that is too large, or not a side file. |
+
+**Store `copy.signed`, the whole file as it was published**, in a place that an update or a new install does not clear. It holds the content and the counter together, so a stop at a bad moment cannot part them. A game with no stored copy and no shipped one accepts any file you ever signed for this name. The same holds for files newer than the shipped one when the stored copy is damaged: the example then starts from the shipped copy, so that one bad file does not turn the list off for good.
+
+When two copies of the game can run at once, hold a lock while you read the stored file again, pass it to `check` with the new `copy.signed`, and rename. Otherwise the slower copy could put an older file over a newer one.
+
+A host can still hold a newer file back and go on offering the one the game has; the signature cannot show that.
+
+With your own transport, call `SideFile::fetch` with a function that writes the body. It gets the path in the release directory, returns `io::ErrorKind::NotFound` when the host has no such file, and stops when a write fails, which happens after 1 MiB:
+
+```rust,ignore
+let answer = servers.fetch(RELEASE_KEYS, current.as_ref(), &mut |path, out| my_get(path, out));
+```
+
+`amper_update::Release` does not serve side files. On a game server, answer that request yourself with the file at `release_dir.join(servers.path())`.
+
+To test it, publish a file, change one letter in it on the host and check that the game gets `Refused` and keeps its copy.
+
+`AMPER_NO_UPDATE` does not turn side files off.
+
 ## Turn updates off for a test
 
 Set `AMPER_NO_UPDATE=1` to keep the build that is running. `plan` then returns an empty plan, so the game reports its build as current, and `download` and `apply` fail without changing the install. An empty value or `0` leaves updates on. The [Windows boot check](windows-boot-check.md) sets the variable, so a staged build cannot update itself to the release the server still offers. A game that never calls `plan` needs its own check: read `amper_update::updates_off()`.

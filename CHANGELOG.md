@@ -7,6 +7,14 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `amper_update::SideFile` signs a small extra file for a release, such as a list of servers, with the release key, and
+  checks it in the game. `HttpSource::side_file` fetches it, and `SideFile::fetch` does so with your own transport. An
+  older copy is refused. The answer tells a new file, an unchanged one, a missing one, an unreachable host and a refused
+  file apart. See "Publish a small file beside the release" on the self-update page. Nothing changes for a game that
+  does not use it.
+
 ### Upgrading from 0.3.29
 
 - `DisplayStatus::error` can be set from the first frame on, without a display change before it. Show it as you show a
