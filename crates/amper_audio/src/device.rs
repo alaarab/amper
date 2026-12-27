@@ -887,6 +887,37 @@ mod tests {
     }
 
     #[test]
+    fn a_device_switch_during_a_long_frame_does_not_revive_an_old_line() {
+        // The old device plays the first quarter second of a half-second line.
+        // Only the rest of the frame was silent.
+        for (now, resumes) in [(1.1, true), (5.0, false)] {
+            let fake = Fake::with("headset");
+            let mut audio = audio(&fake);
+            play(&mut audio, "line", Emit::Ui);
+            let mut samples = vec![0.0; 24_000];
+            fake.0
+                .lock()
+                .unwrap()
+                .stream
+                .as_mut()
+                .unwrap()
+                .0
+                .render(&mut samples, 2);
+            assert!(*samples.last().unwrap() > 0.1);
+            fake.unplug();
+            fake.plug("speaker", 44_100);
+            check(&mut audio);
+            frame(&mut audio, now);
+            assert!(!audio.has_output());
+            frame(&mut audio, now + 0.05);
+            assert!(audio.has_output());
+            let heard = fake.loud().unwrap();
+            assert_eq!(heard.iter().any(|s| s.abs() > 0.1), resumes, "at {now}");
+            assert_eq!(audio.active_voices(Bus::Master), usize::from(resumes));
+        }
+    }
+
+    #[test]
     fn a_one_shot_goes_on_if_a_device_plays_within_a_second() {
         // The second device plays in time, too late, and in time but with a frame that comes too late.
         for (plugged, seen, goes_on) in [(0.5, 1.0, true), (1.2, 1.3, false), (0.5, 5.0, false)] {

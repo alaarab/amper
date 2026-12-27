@@ -2411,7 +2411,17 @@ impl Audio {
     /// a sound device was playing first waits `DEVICE_GRACE` for another one, and goes on there.
     /// Running again: held loops and music start, and loops and music that were playing continue.
     fn output_running(&mut self, running: bool) {
-        if self.now >= self.cut_at {
+        // On recovery include any silence before the frame that noticed
+        // the loss. The score clock already accounts for samples played
+        // by the old device during that frame.
+        if self.now >= self.cut_at
+            || (running
+                && self.cut_at.is_finite()
+                && self
+                    .score
+                    .stopped
+                    .is_some_and(|stop| self.now - stop >= DEVICE_GRACE))
+        {
             self.cut_one_shots(false);
         }
         if running == self.ready {
