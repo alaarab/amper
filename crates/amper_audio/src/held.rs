@@ -5,7 +5,7 @@ use crate::{
     bank::{self, Bank, ClipBytes, ClipJob},
 };
 use amper_client_core::{DataPath, Error};
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 /// The encoded clips of one [`Audio::load_bank_on_demand`].
 pub(crate) struct Held {
@@ -272,10 +272,13 @@ impl Audio {
             return;
         }
         let mut held = std::mem::take(&mut self.held);
+        let decoding: BTreeSet<u32> = (self.decoding.iter())
+            .flat_map(|decoding| decoding.cues.iter().map(|(sound, _)| sound.0))
+            .collect();
         for bank in &mut held {
             // Asked for, not under way and still without samples: a clip failed. The cue stays silent.
             bank.cues.retain(|cue| {
-                !cue.asked || self.media_bytes(cue.sound) > 0 || self.is_decoding(cue.sound)
+                !cue.asked || self.media_bytes(cue.sound) > 0 || decoding.contains(&cue.sound.0)
             });
         }
         held.retain(|bank| !bank.cues.is_empty());

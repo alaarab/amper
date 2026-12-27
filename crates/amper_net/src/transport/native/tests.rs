@@ -1098,6 +1098,79 @@ async fn a_file_continues_from_a_server_too_old_for_offsets() {
     assert_eq!(old.await.unwrap(), [Some("offset=7".to_owned()), None]);
 }
 
+/// The endpoint acknowledges a short file by itself, so on a loaded computer the server can close
+/// the session before the client asks for the stream.
+#[tokio::test]
+async fn a_file_is_read_whole_after_the_server_closed_its_session() {
+    let mut listener = config(CertificateConfig::dev());
+    listener.files = Some(FileRoutes::new(|_| {
+        Some(FileReply::Bytes {
+            body: b"0123456789".to_vec(),
+            content_type: "text/plain",
+        })
+    }));
+    let server = QuicServer::bind(listener).unwrap();
+    let client = super::client::wt_client(server.cert_hash()).unwrap();
+    let url = format!("https://{}/file", server.local_addr());
+    let url = super::client::parse_url(&url, |request| request.url).unwrap();
+    let session = client.connect(url).await.unwrap();
+    timeout(WAIT, session.closed()).await.unwrap();
+    let mut body = Vec::new();
+    let read = super::fetch::read_session(&session, 10, &mut body).await;
+    assert_eq!(read.unwrap(), 10);
+    assert_eq!(body, b"0123456789");
+}
+
+/// HTTP/3 lets a server open other streams beside the file, and nothing orders their first bytes.
+#[tokio::test]
+async fn a_file_is_found_among_the_other_streams_of_its_connection() {
+    let certs = Arc::new(
+        super::cert::Certificates::new(CertificateConfig::dev(), Ipv4Addr::LOCALHOST.into())
+            .unwrap(),
+    );
+    let tls = certs.tls(true).unwrap();
+    let tls = web_transport_quinn::crypto::QuicServerConfig::try_from(tls).unwrap();
+    let mut quic = web_transport_quinn::crypto::server_config(Arc::new(tls)).unwrap();
+    quic.transport_config(Arc::new(quic_config()));
+    let endpoint =
+        quinn::Endpoint::server(quic, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let authority = endpoint.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        let request = web_transport_quinn::Request::accept(conn.clone()).await;
+        let session = request.unwrap().ok().await.unwrap();
+        let mut open = Vec::new();
+        // QPACK's two streams, half of a header, a header without an end, and another session's stream.
+        for head in [&[2][..], &[3], &[0x40], &[], &[0x40, 0x54, 4, 0, 0, 0]] {
+            let mut stream = conn.open_uni().await.unwrap();
+            stream.write_all(head).await.unwrap();
+            open.push(stream);
+        }
+        open[3].reset(1u32.into()).unwrap();
+        // The client's endpoint takes these before the file.
+        sleep(Duration::from_millis(50)).await;
+        let mut file = session.open_uni().await.unwrap();
+        file.write_all(&2u64.to_be_bytes()).await.unwrap();
+        file.write_all(b"hi").await.unwrap();
+        file.finish().unwrap();
+        // The end of the connection ends QPACK's streams, not the client.
+        for critical in &open[..2] {
+            let stopped = critical.stopped().await;
+            assert!(stopped.is_err(), "the client stopped it: {stopped:?}");
+        }
+    });
+    let pin = certs.hash().unwrap();
+    let body = tokio::task::spawn_blocking(move || {
+        let mut body = Vec::new();
+        webtransport_get(&authority, pin, "/file", 1 << 20, &mut body).map(|_| body)
+    });
+    let body = timeout(WAIT, body)
+        .await
+        .expect("the file waits for others");
+    assert_eq!(body.unwrap().unwrap(), b"hi");
+    timeout(WAIT, server).await.unwrap().unwrap();
+}
+
 /// More players update at once than the server sends files to: the rest wait their turn.
 #[tokio::test]
 async fn a_fetch_waits_out_a_server_busy_with_other_downloads() {

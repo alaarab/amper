@@ -551,6 +551,11 @@ impl Input {
                     point.start_logical = point.start / scale;
                 }
             }
+            for control in self.controls.iter_mut().flat_map(|set| &mut set.controls) {
+                if let Some(point) = self.touches.iter().find(|p| control.touch == Some(p.id)) {
+                    control.origin = point.start_logical;
+                }
+            }
         }
     }
 
@@ -906,4 +911,42 @@ fn density_change_rebases_active_touches() {
     assert_eq!(point.logical, Vec2::splat(25.));
     assert_eq!(point.start_logical, Vec2::splat(20.));
     assert_eq!(input.touches_started()[0].logical, point.start_logical);
+}
+
+#[test]
+fn a_density_change_does_not_move_a_held_drag_pad() {
+    let mut input = Input::default();
+    input.set_scale_factor(2.);
+    let mut controls = TouchControls::new();
+    let area = ControlArea::circle(Vec2::splat(100.), 80.);
+    let pad = controls.drag_pad(ActionId(0), area, 100.);
+    input.set_touch_controls(Some(controls));
+    let state = |input: &Input| input.touch_controls().unwrap().state(pad).unwrap();
+    input.queue_touch(7, TouchPhase::Started, Vec2::splat(200.));
+    input.queue_touch(7, TouchPhase::Moved, Vec2::splat(220.));
+    input.sample_touches();
+    assert_eq!(state(&input).value, Vec2::splat(10.));
+    input.set_scale_factor(4.);
+    input.sample_touches();
+    // The same 20 pixels are half as many points now.
+    assert_eq!(state(&input).value, Vec2::splat(5.));
+    assert_eq!(state(&input).axis, Vec2::splat(0.05));
+}
+
+#[test]
+fn a_density_change_leaves_a_resting_finger_at_exactly_nothing() {
+    for scale in [3., 1.1, 0.7] {
+        let mut input = Input::default();
+        let mut controls = TouchControls::new();
+        let area = ControlArea::circle(Vec2::splat(100.), 80.);
+        let pad = controls.drag_pad(ActionId(0), area, 100.);
+        input.set_touch_controls(Some(controls));
+        input.queue_touch(7, TouchPhase::Started, Vec2::splat(100.));
+        for scale in [scale, 1., scale] {
+            input.set_scale_factor(scale);
+            input.sample_touches();
+            let state = input.touch_controls().unwrap().state(pad).unwrap();
+            assert_eq!(state.axis, Vec2::ZERO, "at {scale}");
+        }
+    }
 }

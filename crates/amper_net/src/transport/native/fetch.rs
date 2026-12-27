@@ -14,9 +14,11 @@ use crate::{
     status::{STATUS_LIMIT, STATUS_PATH, ServerStatus},
     transport::DialFailure,
 };
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use rustls::{CertificateError, pki_types::ServerName};
 use std::{
     fmt, io,
+    pin::Pin,
     sync::{Arc, mpsc},
     thread,
 };
@@ -313,23 +315,96 @@ fn session_get(
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
             .map_err(session_refused)?;
-        let result = read_stream(&session, limit, sink).await;
-        if result.is_ok() {
-            // The last bytes are acknowledged while this waits; the server then closes.
-            let _ = timeout(CLOSE_GRACE, session.closed()).await;
-        }
-        session.close(u32::from(result.is_err()), b"");
-        result
+        read_session(&session, limit, sink).await
     })
 }
 
-async fn read_stream(
+/// Reads the one file of `session` and closes it.
+pub(super) async fn read_session(
     session: &Session,
     limit: u64,
     sink: &mut dyn io::Write,
 ) -> Result<u64, FetchError> {
-    let mut stream =
-        stalled(async { session.accept_uni().await.map_err(io::Error::other) }).await?;
+    let mut open = Streams::default();
+    let result = read_stream(session, &mut open, limit, sink).await;
+    if result.is_ok() {
+        // The last bytes are acknowledged while this waits; the server then closes.
+        let _ = timeout(CLOSE_GRACE, session.closed()).await;
+    }
+    session.close(u32::from(result.is_err()), b"");
+    result
+}
+
+/// The server's stream. [Session::accept_uni] reports a close before a stream that came first, so
+/// it loses a short file whose session is already closed. The connection still has the stream.
+/// `open` keeps what must stay open beside the file.
+async fn accept_stream(session: &Session, open: &mut Streams) -> io::Result<quinn::RecvStream> {
+    let connection: &quinn::Connection = session;
+    let mut closed = None;
+    loop {
+        tokio::select! {
+            stream = connection.accept_uni(), if closed.is_none() => match stream {
+                Ok(stream) => open.heads.push(Box::pin(head(stream))),
+                Err(error) => closed = Some(error),
+            },
+            Some(head) = open.heads.next() => match head {
+                Ok((WEBTRANSPORT, stream)) => return Ok(stream),
+                Ok((QPACK_ENCODER | QPACK_DECODER, stream)) => open.critical.push(stream),
+                // Another type, another session, or a stream without a whole header.
+                _ => {}
+            },
+            else => return Err(io::Error::other(closed.expect("the connection still opens streams"))),
+        }
+    }
+}
+
+/// The type of a WebTransport stream. The session's number follows it.
+const WEBTRANSPORT: u64 = 0x54;
+const QPACK_ENCODER: u64 = 2;
+const QPACK_DECODER: u64 = 3;
+
+type Head = io::Result<(u64, quinn::RecvStream)>;
+
+/// The server's other streams on a connection, 16 at most ([super::quic_config]). Dropping one stops it, and
+/// HTTP/3 ends a connection whose QPACK streams stop.
+#[derive(Default)]
+struct Streams {
+    /// Those whose first bytes have not come yet.
+    heads: FuturesUnordered<Pin<Box<dyn Future<Output = Head> + Send>>>,
+    critical: Vec<quinn::RecvStream>,
+}
+
+/// Reads the type of a stream, and of a WebTransport stream the session's number.
+async fn head(mut stream: quinn::RecvStream) -> Head {
+    let kind = varint(&mut stream).await?;
+    // The number is that of the stream which opened the session: the connection's first.
+    if kind == WEBTRANSPORT && varint(&mut stream).await? != 0 {
+        return Err(bad("a stream of another session"));
+    }
+    Ok((kind, stream))
+}
+
+/// QUIC's integer, whose first two bits give its length.
+async fn varint(stream: &mut quinn::RecvStream) -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    let read = stream.read_exact(&mut bytes[..1]).await;
+    read.map_err(io::Error::other)?;
+    let length = 1 << (bytes[0] >> 6);
+    bytes[0] &= 0x3f;
+    let read = stream.read_exact(&mut bytes[1..length]).await;
+    read.map_err(io::Error::other)?;
+    Ok(bytes[..length]
+        .iter()
+        .fold(0, |value, &byte| value << 8 | u64::from(byte)))
+}
+
+async fn read_stream(
+    session: &Session,
+    open: &mut Streams,
+    limit: u64,
+    sink: &mut dyn io::Write,
+) -> Result<u64, FetchError> {
+    let mut stream = stalled(accept_stream(session, open)).await?;
     let mut length = [0; 8];
     stalled(async {
         stream

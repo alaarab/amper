@@ -415,7 +415,7 @@ impl Input {
         self.touch_axis.fill(Vec2::ZERO);
         self.touch_parked.fill(false);
         self.platform_actions.clear();
-        self.platform_context_changed = self.platform_gamepad;
+        self.platform_context_changed |= self.platform_gamepad;
         self.platform_held.fill(false);
         self.scripted.fill(None);
         self.state = ActionState::default();
@@ -863,7 +863,8 @@ impl Input {
         let set = self.map.active_gamepad_set();
         let next = &mut self.next_platform_actions;
         next.clear();
-        let claimed = poll(set, next) && set.is_some();
+        let without_set = set.is_none();
+        let claimed = poll(set, next) && !without_set;
         if claimed {
             if !self.platform_gamepad {
                 self.gamepads = None;
@@ -930,8 +931,11 @@ impl Input {
         if std::mem::take(&mut self.platform_gamepad) {
             self.controller_changed();
             self.platform_actions.clear();
-            self.platform_controller = None;
-            self.platform_context_changed = false;
+            // Without an active set, what this controller holds is still held when the next one begins.
+            self.platform_context_changed = without_set;
+            if !without_set {
+                self.platform_controller = None;
+            }
             self.platform_held.fill(false);
             self.release_gamepad();
         }
