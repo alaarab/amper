@@ -86,12 +86,8 @@ impl Manifest {
             .signature
             .as_deref()
             .and_then(unhex::<64>)
-            .map(|bytes| ed25519_dalek::Signature::from_bytes(&bytes))
             .ok_or_else(|| invalid("manifest is not signed"))?;
-        let bytes = self.signed_bytes();
-        keys.iter()
-            .filter_map(|key| ed25519_dalek::VerifyingKey::from_bytes(key).ok())
-            .any(|key| key.verify_strict(&bytes, &signature).is_ok())
+        signed_by(keys, &self.signed_bytes(), &signature)
             .then_some(())
             .ok_or_else(|| invalid("manifest signature does not match a release key"))
     }
@@ -184,8 +180,16 @@ impl Manifest {
     }
 }
 
+/// Whether one of `keys` made this signature over `bytes`.
+pub(crate) fn signed_by(keys: &[[u8; 32]], bytes: &[u8], signature: &[u8; 64]) -> bool {
+    let signature = ed25519_dalek::Signature::from_bytes(signature);
+    keys.iter()
+        .filter_map(|key| ed25519_dalek::VerifyingKey::from_bytes(key).ok())
+        .any(|key| key.verify_strict(bytes, &signature).is_ok())
+}
+
 /// The updater's own files, which a release never lists.
-fn reserved(path: &str) -> bool {
+pub(crate) fn reserved(path: &str) -> bool {
     // Windows takes other capitals for the same name.
     let path = &path.to_ascii_lowercase();
     [
@@ -275,7 +279,7 @@ pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
+pub(crate) fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
     if text.len() != N * 2 || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }

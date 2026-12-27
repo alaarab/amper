@@ -9,6 +9,11 @@ change a JSON key.
 
 ### Added
 
+- `amper_update::SideFile` signs a small extra file for a release, such as a list of servers, with the release key, and
+  checks it in the game. `HttpSource::side_file` fetches it, and `SideFile::fetch` does so with your own transport. An
+  older copy is refused. The answer tells a new file, an unchanged one, a missing one, an unreachable host and a refused
+  file apart. See "Publish a small file beside the release" on the self-update page. Nothing changes for a game that
+  does not use it.
 - `settings::cache_dir()` names the folder for files that can be made again. On iOS and Android it is outside the
   player's backup.
 
