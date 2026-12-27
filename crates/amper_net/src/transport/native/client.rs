@@ -180,6 +180,20 @@ async fn run(
     io.finish(Close::CONNECTION_LOST);
 }
 
+// Before the handshake completes QUIC masks the server's application close as 0x0c.
+// A local timeout, in contrast, says nothing about the other addresses.
+fn server_handshake_timeout(error: &ClientError) -> bool {
+    match error {
+        ClientError::Connection(quinn::ConnectionError::ConnectionClosed(close)) => {
+            u64::from(close.error_code) == 0x0c
+        }
+        ClientError::Connection(quinn::ConnectionError::ApplicationClosed(close)) => {
+            close.error_code == HANDSHAKE_TIMED_OUT
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn wt_failure(error: &(dyn std::error::Error + 'static), pinned: bool) -> DialFailure {
     match error.downcast_ref::<ClientError>() {
         Some(ClientError::InvalidDnsName(_)) => DialFailure::Dns,
@@ -188,18 +202,7 @@ pub(super) fn wt_failure(error: &(dyn std::error::Error + 'static), pinned: bool
         {
             DialFailure::Refused
         }
-        // The server gave up: before the handshake was done QUIC hides why, after it the code
-        // tells.
-        Some(ClientError::Connection(quinn::ConnectionError::ConnectionClosed(close)))
-            if u64::from(close.error_code) == 0x0c =>
-        {
-            DialFailure::TimedOut
-        }
-        Some(ClientError::Connection(quinn::ConnectionError::ApplicationClosed(close)))
-            if close.error_code == HANDSHAKE_TIMED_OUT =>
-        {
-            DialFailure::TimedOut
-        }
+        Some(error) if server_handshake_timeout(error) => DialFailure::TimedOut,
         Some(ClientError::Connection(quinn::ConnectionError::TimedOut)) => DialFailure::TimedOut,
         Some(ClientError::Connection(quinn::ConnectionError::TransportError(error))) => {
             use rustls::AlertDescription::*;
@@ -370,6 +373,7 @@ pub(super) async fn wt_connect(
         );
         let failure = wt_failure(error, cert_hash.is_some());
         refused
+            || server_handshake_timeout(error)
             || matches!(
                 failure,
                 DialFailure::CertificateHashMismatch

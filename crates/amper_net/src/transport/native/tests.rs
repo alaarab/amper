@@ -3349,6 +3349,31 @@ async fn a_lost_early_datagram_does_not_end_the_join_on_a_slow_line() {
     futures_util::future::join_all(joins).await;
 }
 
+#[tokio::test]
+async fn a_server_handshake_timeout_wins_over_failed_and_silent_addresses() {
+    let mut settings = config(CertificateConfig::dev());
+    settings.handshake_timeout = Duration::from_millis(500);
+    let server = QuicServer::bind(settings).unwrap();
+    let line = SlowLine::new(server.local_addr(), SLOW, |_| false).await;
+    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let invalid = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let addresses = vec![invalid, silent.local_addr().unwrap(), line.address];
+    let mut endpoint = ConnectConfig::new(nat64::tests::localhost_at(addresses));
+    endpoint.cert_hash = server.cert_hash();
+    let mut client = connect_webtransport(&endpoint);
+    let report = timeout(CONNECT_TIMEOUT, dial_report(&mut client))
+        .await
+        .expect("the server's timeout should end the dial while another address is silent");
+    assert_eq!(
+        report.failed[0],
+        Some((
+            TransportKind::WebTransport,
+            crate::transport::DialFailure::TimedOut
+        ))
+    );
+    assert_eq!(server.admission_stats().webtransport.handshake_timeouts, 1);
+}
+
 /// The server gives up while the QUIC handshake is unfinished (its answer was lost), and after it,
 /// before the match request. The client hears of both and does not wait for its own limit.
 #[tokio::test]
