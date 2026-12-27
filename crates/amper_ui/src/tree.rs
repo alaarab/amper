@@ -4329,6 +4329,15 @@ impl Ui {
             })
     }
 
+    /// Whether `node` belongs to a screen that is open, shown or not.
+    #[cfg(any(test, target_os = "ios"))]
+    pub(crate) fn on_stack(&self, node: NodeRef) -> bool {
+        self.stack.iter().any(|&id| {
+            let screen = self.screen(id).unwrap();
+            !self.exiting(id) && screen.dom.instances.iter().any(|i| i.id == node)
+        })
+    }
+
     /// Input uses the last placement, but the model may already have dropped its row.
     fn row_removed(&mut self, p: Placed) -> bool {
         let screen = self.screens.get_index(p.screen.0 as usize).unwrap().1;

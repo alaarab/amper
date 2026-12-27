@@ -28,7 +28,7 @@ change a JSON key.
 - Screen readers, the browser's accessibility tree and `Ui::request_click` no longer press or change a control while a
   screen transition blocks input. The focus still moves.
 - On iPhone and iPad, a username or password field that appears while the other one is edited joins the form, so
-  AutoFill fills both.
+  AutoFill fills both. A password that is filled in while the game hides its field appears when the field does.
 - A frame that lays out the UI but draws none, as with `Gpu::None`, no longer keeps the quads and rich text of
   `Ui::immediate` and `Ui::rich_text`. They piled up for as long as the run lasted. A test that reads
   `ui.immediate().quads` after such a frame now finds it empty.
