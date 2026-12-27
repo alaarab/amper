@@ -740,11 +740,15 @@ loop:
   keeps counting and spectator sources are still served, so a delayed replica plays out its tail. `next_snapshot_tick` is the snapshot phase.
 - **The end reaches every client.** A keyframe has no flags. If the game set `finished`, tail steps therefore repeat
   the flags once the client has acknowledged the final view: eight 8-byte datagrams, at least 100 ms apart (133 ms for
-  a spectator with four ticks between snapshots), with the sequence of that view. A client takes only `finished` from a
-  datagram whose view it already holds as its newest. An older client counts a duplicate and ignores it. Once a client
-  knows that the match finished, that stays until a rejoin, and its predicted world goes back to the final checkpoint.
+  a spectator with four ticks between snapshots), with the sequence of that view. There are none if the final view is
+  larger than a keyframe can be. The first datagram with `finished` whose view a client already holds as its newest
+  gives it the flags of that view. An older client counts a duplicate and ignores it. Once a client knows that the match
+  finished, that stays until a rejoin, and its predicted world goes back to the final checkpoint.
 - **A finish right after a snapshot.** An explicit `finish` can follow a snapshot of the same tick. The final keyframe
-  then has that snapshot's sequence and tick. The client takes it if its view differs from the one it holds.
+  then has that snapshot's sequence and tick. The client takes it if its view differs from the snapshot it holds. If it
+  holds a keyframe with that sequence, it takes only one with more entities, because the two can arrive in either order.
+  An acknowledgement can be for either view, so the server sends a keyframe that differs at least four times, at the
+  resend interval.
 - **Stalled frames are not silence.** The client session leaves its transport a keepalive (`set_keepalive`): an
   input packet with the newest ack, one neutral held input at a tick the server has already stepped, no presses
   or requests. The transport sends it once the game has sent no datagram for 250 ms and every 250 ms after, so a

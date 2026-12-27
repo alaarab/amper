@@ -63,6 +63,12 @@ impl<F: Default, U, X, const NU: usize, const NX: usize> Default for Frame<F, U,
 }
 
 impl<F: Delta, U: Entity, X: Entity, const NU: usize, const NX: usize> Frame<F, U, X, NU, NX> {
+    /// How many units and effects the view has.
+    pub(crate) fn entity_count(&self) -> usize {
+        self.units.entities.iter().flatten().count()
+            + self.effects.entities.iter().flatten().count()
+    }
+
     pub fn same(&self, other: &Self) -> bool {
         self.fixed.same(&other.fixed)
             && same_table(&self.units, &other.units)

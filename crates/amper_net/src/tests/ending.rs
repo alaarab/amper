@@ -169,6 +169,177 @@ fn a_late_datagram_does_not_undo_the_finish() {
 }
 
 #[test]
+fn a_newer_snapshot_does_not_undo_the_finish() {
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, mut link) = server.connect();
+    let mut game = authority(1, false, false);
+    game.replicator().flags = |tick| SnapshotFlags::new().with_finished(tick == END);
+    game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    let mut player = session();
+    for step in 0..u64::from(END) + 60 {
+        pump(&mut game, &mut server, &mut link, &mut player, step);
+        let newest = player.snapshots().newest().map_or(0, |view| view.tick);
+        assert_eq!(player.flags().finished, newest >= END, "{newest}");
+    }
+    assert!(player.snapshots().newest().unwrap().tick > END);
+}
+
+#[test]
+fn a_finish_brings_the_flags_of_the_final_view() {
+    // A bot plays the seat up to the last step, and the datagram of that step is lost.
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, mut link) = server.connect_with(MAX_DATAGRAM, |packet| {
+        if packet.direction == Direction::ToClient
+            && packet.channel.is_none()
+            && packet.now == time(u64::from(END) - 1)
+        {
+            MemAction::Drop
+        } else {
+            MemAction::DeliverAfter(Duration::ZERO)
+        }
+    });
+    let mut game = authority(1, false, false);
+    game.replicator().end = Some(END);
+    game.replicator().flags = |tick| finished(tick).with_bot(tick < END);
+    game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    let mut player = session();
+    for step in 0..u64::from(END) + 60 {
+        pump(&mut game, &mut server, &mut link, &mut player, step);
+    }
+    assert_eq!(player.flags(), finished(END));
+    assert_eq!(player.predictor().unwrap().world().tick(), END);
+}
+
+#[test]
+fn an_older_acknowledgement_does_not_stop_the_completed_final_view() {
+    // The final keyframe reuses the sequence of a snapshot whose acknowledgement is on its way.
+    let mut server = RefusingFrames {
+        inner: MemServer::for_attached_sessions(),
+        refuse: false,
+        refuse_keyframes: false,
+        refuse_datagrams: false,
+    };
+    let (conn, mut link) = server.inner.connect();
+    let mut game = authority(1, false, true);
+    game.replicator().relief = Some(END);
+    game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    let mut player = session();
+    for step in 0..u64::from(END) + 120 {
+        if step == u64::from(END) {
+            game.finish();
+        }
+        let now = time(step);
+        server.refuse_keyframes = (u64::from(END)..u64::from(END) + 10).contains(&step);
+        server.inner.advance_to(now);
+        game.poll(&mut server, now, |_, _, _| {});
+        game.advance(&mut server, now);
+        player.frame(&mut link, now, neutral_sample, |_| {});
+    }
+    assert!(shows(&player, 33));
+    // It went out a fixed number of times, not for ever.
+    let sent = server.inner.stats(conn).bytes_sent;
+    for step in u64::from(END) + 120..u64::from(END) + 240 {
+        let now = time(step);
+        server.inner.advance_to(now);
+        game.poll(&mut server, now, |_, _, _| {});
+        game.advance(&mut server, now);
+        player.frame(&mut link, now, neutral_sample, |_| {});
+    }
+    assert_eq!(server.inner.stats(conn).bytes_sent, sent);
+}
+
+fn shows(player: &Session, id: u32) -> bool {
+    let newest = player.snapshots().newest();
+    newest.is_some_and(|last| {
+        last.view
+            .units
+            .entities
+            .iter()
+            .flatten()
+            .any(|unit| unit.0 == id)
+    })
+}
+
+#[test]
+fn a_late_keyframe_does_not_undo_the_final_view() {
+    // The client's datagrams stop, so the server falls back to a keyframe. The first run finds its
+    // tick. In the second one, that keyframe has no room for a new unit, comes late, and the match
+    // finishes right after it.
+    let mut fallback: Option<Tick> = None;
+    for _ in 0..2 {
+        let late = fallback.map(|tick| time(u64::from(tick) - 1));
+        let mut server = MemServer::for_attached_sessions();
+        let (conn, mut link) = server.connect_with(MAX_DATAGRAM, move |packet| {
+            match (packet.direction, packet.channel) {
+                (Direction::ToServer, None) if packet.now > time(20) => MemAction::Drop,
+                (_, Some(Channel::Keyframe)) if Some(packet.now) == late => {
+                    MemAction::DeliverAfter(time(8))
+                }
+                _ => MemAction::DeliverAfter(Duration::ZERO),
+            }
+        });
+        let mut game = authority(1, false, true);
+        game.replicator().relief = fallback;
+        game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+        let mut player = session();
+        let mut completed = 0;
+        for step in 0..200 {
+            if fallback.is_some_and(|tick| step == u64::from(tick)) {
+                game.finish();
+            }
+            pump(&mut game, &mut server, &mut link, &mut player, step);
+            if fallback.is_none() && player.counters().keyframes == 2 {
+                break;
+            }
+            completed += u32::from(shows(&player, 33));
+            assert_eq!(shows(&player, 33), completed > 0, "step {step}");
+        }
+        let newest = player.snapshots().newest().unwrap().tick;
+        if let Some(tick) = fallback {
+            assert_eq!((newest, completed > 0), (tick, true));
+        }
+        fallback = Some(newest);
+    }
+}
+
+#[test]
+fn a_final_view_too_large_to_send_is_not_announced() {
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, mut link) = server.connect();
+    let mut game = ServerMatch::<World, Fixture, 4096, 4>::new(
+        World::default(),
+        Fixture {
+            end: Some(END),
+            interval: 1,
+            disorder: false,
+            crowd: false,
+            unsupplied: (0, 0),
+            flags: finished,
+            relief: None,
+            flood: Some(END),
+        },
+        CONFIG.protocol.generation,
+        1,
+        Duration::ZERO,
+    );
+    game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    let mut player = ClientSession::<World, Fixture, 4096, 4>::new(
+        CONFIG,
+        Some((World::default(), 0, 1)),
+        Bounds::default(),
+    );
+    for step in 0..u64::from(END) + 60 {
+        let now = time(step);
+        server.advance_to(now);
+        game.poll(&mut server, now, |_, _, _| {});
+        game.advance(&mut server, now);
+        player.frame(&mut link, now, neutral_sample, |_| {});
+    }
+    assert_eq!(player.snapshots().newest().unwrap().tick, END - 1);
+    assert!(!player.flags().finished);
+}
+
+#[test]
 fn a_match_finished_before_its_first_step_says_so() {
     let mut server = MemServer::for_attached_sessions();
     let (conn, mut link) = server.connect();
@@ -189,6 +360,7 @@ fn a_finish_the_transport_refused_is_sent_later() {
     let mut server = RefusingFrames {
         inner: MemServer::for_attached_sessions(),
         refuse: false,
+        refuse_keyframes: false,
         refuse_datagrams: false,
     };
     let (conn, mut link) = server.inner.connect();

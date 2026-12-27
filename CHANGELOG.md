@@ -29,6 +29,8 @@ change a JSON key.
 - A player learns that the match finished even if the last datagram is lost, comes late or was never sent, and also after
   a reconnect. For this the server sends 8 datagrams of 8 bytes to each client, at least 100 ms apart, once the client
   has acknowledged the final view, if the game sets the `finished` flag. Older clients ignore them.
+- The final view arrives whole if a host calls `finish` right after a snapshot, also with acknowledgements or keyframes
+  that come late. If it differs from that snapshot, the server sends its keyframe at least four times.
 - `finished` stays set until a rejoin, and the predicted world of a finished match goes back to the server's last state.
 - Spectators receive the final view and all reliable events of a match, also when the last datagram is lost. This costs
   one keyframe for each spectator at the end.

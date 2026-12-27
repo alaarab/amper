@@ -153,6 +153,8 @@ pub struct ClientSession<
     clock: Clock,
     baselines: Baselines<View<R, P, NU, NX>>,
     latest_ack: Option<Ack>,
+    /// The sequence of the newest view that came as a keyframe.
+    last_keyframe: Option<u16>,
     remote: Box<Remote<R, P, NU, NX>>,
     decode: Box<Decoded<R, P, NU, NX>>,
     bounds: Bounds,
@@ -214,6 +216,7 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
             clock,
             baselines: Baselines::default(),
             latest_ack: None,
+            last_keyframe: None,
             remote: Box::default(),
             decode: Box::default(),
             bounds,
@@ -282,6 +285,7 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
         self.clock.reset();
         self.baselines.clear();
         self.latest_ack = None;
+        self.last_keyframe = None;
         self.remote.clear();
         self.flags = SnapshotFlags::default();
         self.close = None;
@@ -575,7 +579,7 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
                     .newest()
                     .is_some_and(|entry| entry.seq == prefix.seq)
             {
-                self.flags.finished = true;
+                self.flags = prefix.flags;
                 self.forget_prediction();
                 self.apply_checkpoint(false);
             }
@@ -704,9 +708,14 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
         )?;
         if let Some(latest) = self.baselines.newest() {
             // A match that ends right after a snapshot sends its view again under the same
-            // sequence, with what the snapshot had to leave out.
-            let completes =
-                (seq, tick) == (latest.seq, latest.tick) && !self.decode.view.same(&latest.view);
+            // sequence, with what the snapshot had to leave out. If that was a keyframe too, the
+            // two can change places on the way.
+            let completes = (seq, tick) == (latest.seq, latest.tick)
+                && if self.last_keyframe == Some(seq) {
+                    self.decode.view.entity_count() > latest.view.entity_count()
+                } else {
+                    !self.decode.view.same(&latest.view)
+                };
             if !completes && !newer(seq, latest.seq) {
                 self.counters.duplicates += 1;
                 return Ok(false);
@@ -717,6 +726,7 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
         }
         self.baselines.clear();
         self.store(seq, tick);
+        self.last_keyframe = Some(seq);
         self.counters.keyframes += 1;
         self.last_feedback_issue = Some(arrived);
         self.last_snapshot = self.last_snapshot.max(Some(arrived));

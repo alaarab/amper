@@ -669,6 +669,7 @@ fn a_delayed_spectator_is_sent_the_final_frame_on_the_tick_the_match_names() {
             unsupplied: (0, 0),
             flags: no_flags,
             relief: None,
+            flood: None,
         },
         GENERATION,
         1,

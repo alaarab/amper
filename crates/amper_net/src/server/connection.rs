@@ -25,6 +25,10 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(1);
 /// the interval apart; a spectator's come on its snapshot ticks.
 const FINISHED_NOTICES: u8 = 8;
 const FINISHED_NOTICE_INTERVAL: Duration = Duration::from_millis(100);
+/// How often a final keyframe goes out at least if it completes a view sent under the same
+/// sequence. An acknowledgement can be for either, and a client that is not polling can drop a
+/// keyframe.
+const COMPLETING_SENDS: u8 = 4;
 
 /// Why the match closed a connection it was serving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +176,15 @@ struct Keyframe {
     first: Duration,
     last: Duration,
     len: usize,
+    acknowledged: bool,
+    /// Sends still to come before an acknowledgement counts.
+    sends: u8,
+}
+
+impl Keyframe {
+    fn delivered(&self) -> bool {
+        self.acknowledged && self.sends == 0
+    }
 }
 
 pub(super) struct Peer {
@@ -183,6 +196,8 @@ pub(super) struct Peer {
     input_seen: u64,
     pub released: bool,
     pub terminal: bool,
+    /// The final view went out, or waits in `keyframe`.
+    final_view: bool,
     finished_notices: u8,
     last_finished_notice: Option<Duration>,
     pub camera: Option<QPos>,
@@ -274,6 +289,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             input_seen: 0,
             released: false,
             terminal: false,
+            final_view: false,
             finished_notices: 0,
             last_finished_notice: None,
             camera,
@@ -374,12 +390,12 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
                 self.events.acknowledge(last);
             }
             peer.last_ack_progress = Some(now);
-            if peer
-                .keyframe
-                .is_some_and(|pending| pending.seq == baseline.seq)
+            if let Some(pending) = &mut peer.keyframe
+                && pending.seq == baseline.seq
             {
-                peer.keyframe = None;
+                pending.acknowledged = true;
             }
+            peer.keyframe = peer.keyframe.filter(|pending| !pending.delivered());
         });
         Ok(())
     }
@@ -511,8 +527,10 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
                     if sent || terminal {
                         peer.keyframe = Some(Keyframe {
                             last: now,
+                            sends: keyframe.sends.saturating_sub(sent.into()),
                             ..keyframe
-                        });
+                        })
+                        .filter(|pending| !pending.delivered());
                     }
                     if sent {
                         self.counters.keyframes += 1;
@@ -687,6 +705,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
     ) {
         let Some(peer) = &mut self.peer else { return };
         if !flags.finished
+            || !peer.final_view
             || peer.finished_notices == FINISHED_NOTICES
             || peer
                 .last_finished_notice
@@ -765,6 +784,10 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             self.drop_peer(transport, Dropped::KeyframeSendFailed);
             return;
         }
+        let completes = self
+            .baselines
+            .get(seq)
+            .is_some_and(|sent| !sent.view.same(&view));
         // A final keyframe that failed to go out waits for the next resend.
         self.baselines.clear();
         self.baselines.insert(Baseline {
@@ -776,11 +799,18 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         });
         self.priority.clear();
         peer.next = seq.wrapping_add(1);
+        peer.final_view = peer.terminal;
         peer.keyframe = Some(Keyframe {
             seq,
             first: now,
             last: now,
             len,
+            acknowledged: false,
+            sends: if completes {
+                COMPLETING_SENDS - u8::from(sent)
+            } else {
+                0
+            },
         });
         if sent {
             self.counters.keyframes += 1;

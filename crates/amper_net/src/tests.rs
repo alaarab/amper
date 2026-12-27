@@ -155,6 +155,8 @@ struct Fixture {
     flags: fn(Tick) -> SnapshotFlags,
     /// From this tick on, a crowd's first unit is gone and a new one stands in for it.
     relief: Option<Tick>,
+    /// From this tick on, there are more units than a keyframe can hold.
+    flood: Option<Tick>,
 }
 
 impl Replicate<World> for Fixture {
@@ -185,7 +187,9 @@ impl Replicate<World> for Fixture {
     fn fill(&mut self, world: &World, recipient: Recipient, out: &mut Source<World, Self>) {
         out.fixed = (Some(world.0), Some(recipient.input_acks.request));
         let position = world.0 as i32;
-        if self.crowd {
+        if self.flood.is_some_and(|tick| world.0 >= tick) {
+            out.units.extend((1..4096).map(|id| (id, position)));
+        } else if self.crowd {
             let first = 1 + u32::from(self.relief.is_some_and(|tick| world.0 >= tick));
             out.units
                 .extend((first..first + 32).map(|id| (id, position)));
@@ -317,6 +321,7 @@ fn authority_with_seats(interval: u8, disorder: bool, crowd: bool, seats: usize)
             unsupplied: (0, 0),
             flags: no_flags,
             relief: None,
+            flood: None,
         },
         CONFIG.protocol.generation,
         seats,
@@ -893,11 +898,12 @@ fn explicit_finish_delivers_the_last_step_once_without_advancing_the_world() {
     }
 }
 
-/// Refuses reliable frames while `refuse` is set and datagrams while `refuse_datagrams` is,
-/// without closing the link.
+/// Refuses reliable frames while `refuse` is set, keyframes while `refuse_keyframes` is and
+/// datagrams while `refuse_datagrams` is, without closing the link.
 struct RefusingFrames {
     inner: MemServer,
     refuse: bool,
+    refuse_keyframes: bool,
     refuse_datagrams: bool,
 }
 
@@ -917,7 +923,7 @@ impl ServerTransport for RefusingFrames {
         channel: Channel,
         payload: &[u8],
     ) -> Result<(), SendError> {
-        if self.refuse {
+        if self.refuse || self.refuse_keyframes && channel == Channel::Keyframe {
             return Err(SendError::TooLarge);
         }
         self.inner.send_frame(conn, channel, payload)
@@ -939,6 +945,7 @@ fn a_failed_final_send_keeps_the_player_and_is_tried_again() {
         let mut server = RefusingFrames {
             inner: MemServer::for_attached_sessions(),
             refuse: false,
+            refuse_keyframes: false,
             refuse_datagrams: false,
         };
         let (conn, mut link) = server.inner.connect();
@@ -2818,6 +2825,7 @@ mod join_loopback {
                 unsupplied: (0, 0),
                 flags: no_flags,
                 relief: None,
+                flood: None,
             },
             CONFIG.protocol.generation,
             2,
@@ -3015,6 +3023,7 @@ fn replication_crosses_24_bits_and_resumes_from_a_restored_world() {
                 unsupplied: (0, 0),
                 flags: no_flags,
                 relief: None,
+                flood: None,
             },
             CONFIG.protocol.generation,
             1,
