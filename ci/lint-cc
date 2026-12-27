@@ -1,0 +1,15 @@
+#!/bin/sh
+# Stands in for the C compiler where only Rust is linted: it leaves an empty object where one is asked for.
+# Nothing is linked, so nobody reads the object. Never use it for a program that runs.
+out=
+for arg; do
+    case $arg in
+        # The `cc` crate asks what kind of compiler this is.
+        -E | -v | --version) exec clang "$@" ;;
+        -o) out=next ;;
+        *) [ "$out" != next ] || out=$arg ;;
+    esac
+done
+# It also tries a flag that only Microsoft's compiler knows, and takes success for a yes.
+[ -n "$out" ] && [ "$out" != next ] || exit 1
+: > "$out"
