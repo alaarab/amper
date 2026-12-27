@@ -217,7 +217,9 @@ impl Placement {
         asked.chosen = chosen.filter(|_| chosen != asked.size);
         let given = match (&mut self.substitute, position) {
             (Some(at_rest), Some(at)) => maximized || *at_rest.get_or_insert(at) == at,
-            _ => false,
+            // No position tells us nothing about whether the player moved the window.
+            (Some(_), None) => true,
+            (None, _) => false,
         };
         let position = if given {
             let before = self.place.as_ref();
@@ -375,6 +377,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_unknown_position_does_not_confirm_a_substitute() {
+        let display = windowed(Some([1600, 900]), Some((1, "Right")));
+        let size = [1600, 900];
+        let saved = [2100, 200];
+        let mut placement = left_at(&display, size, saved);
+        placement.opened_elsewhere(Instant::now());
+        for at in [None, Some([100, 77]), None, Some([100, 77])] {
+            placement.record(&display, None, size, at, false);
+            assert_eq!(placement.place().unwrap().position, Some(saved));
+        }
+        placement.record(&display, None, size, Some([300, 90]), false);
+        assert_eq!(placement.place().unwrap().position, Some([300, 90]));
     }
 
     #[test]
