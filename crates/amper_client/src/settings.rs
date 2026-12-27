@@ -1309,9 +1309,9 @@ pub fn data_local_dir() -> Option<std::path::PathBuf> {
 
 /// The folder for files the engine or a game can make again, such as the pipeline cache. On iOS
 /// it is the app's `Library/Caches`, which the system may empty. On Android it is the app's
-/// private storage outside the player's backup: Android backs up nothing of an app that holds
-/// more than 25 MB, so a large cache beside the saves would keep them out as well. Elsewhere it is
-/// [`data_local_dir`]. The folder may not exist yet.
+/// private storage outside the player's backup: Android backs up nothing at all when the files in
+/// the backup come to more than 25 MB, so a large cache beside the saves would keep them out as
+/// well. Elsewhere it is [`data_local_dir`]. The folder may not exist yet.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn cache_dir() -> Option<std::path::PathBuf> {
     if let Some(dir) = profile_dir("local") {
