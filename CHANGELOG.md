@@ -21,6 +21,8 @@ change a JSON key.
   took its place in the new screen got it, and the held one went on dragging.
 - Return no longer submits the wrong text field. When the player pressed Return in one field and tapped another within
   the same frame, the tapped field was submitted. Nothing is submitted now.
+- A finger that scrolls a list and comes back to where it started within one slow frame no longer presses the button
+  there.
 
 ## [0.3.29] - 2026-12-26
 

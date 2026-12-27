@@ -130,7 +130,13 @@ impl MenuActions {
         // Moves only matter through the edge or the sampled position after them. One by one they
         // would leave a lift without the travel that lets a list coast.
         let edges_in_order = || input.pointer_events().iter().filter(|e| e.button.is_some());
-        for event in edges_in_order() {
+        for event in input.pointer_events() {
+            if event.button.is_none() {
+                if let Some(finger) = &event.touch {
+                    ui.finger_passed(finger);
+                }
+                continue;
+            }
             if let Some(finger) = &event.touch
                 && finger.phase == amper_input::TouchPhase::Started
             {
@@ -1894,6 +1900,44 @@ mod tests {
             assert!(submit(&mut phone, Some(b)).is_empty(), "{doc}");
             assert_eq!(phone.ui.editing_node(), phone.ui.node(phone.screen, "b"));
             assert_eq!(submit(&mut phone, None), ["send_b"], "{doc}");
+        }
+    }
+
+    #[test]
+    fn a_swipe_that_returns_to_its_button_presses_nothing_however_its_events_share_frames() {
+        use TouchPhase::{Ended, Moved, Started};
+        let row = r#"{"button":{"on":{"activate":"buy"},"style":{"size":[800,300],"shrink":0}}}"#;
+        let start = Vec2::new(100., 150.);
+        let there_and_back = |way: Vec2, end: Vec2| {
+            [
+                (1, Started, start),
+                (1, Moved, start + way * 0.5),
+                (1, Moved, start + way),
+                (1, Moved, end),
+                (1, Ended, end),
+            ]
+        };
+        for momentum in [false, true] {
+            let fired = |events: &[(u64, TouchPhase, Vec2)], cut: usize| {
+                let mut phone = Phone::new(&format!(
+                    r#"{{"scroll":{{"momentum":{momentum},"style":{{"size":["100%","100%"]}},"children":[{{"box":{{"style":{{"size":["100%","auto"],"flex":"column"}},"children":[{row},{row},{row},{row},{row},{row},{row},{row}]}}}}]}}}}"#
+                ));
+                phone.frame(&events[..cut]) + phone.frame(&events[cut..]) + phone.frame(&[])
+            };
+            let mut wrong = Vec::new();
+            for end in [start, start + Vec2::new(4., 2.)] {
+                let swipe = there_and_back(Vec2::new(0., -40.), end);
+                let tapped = there_and_back(Vec2::new(0., -6.), end);
+                let sideways = there_and_back(Vec2::new(-40., 0.), end);
+                for cut in 0..swipe.len() {
+                    if fired(&swipe, cut) != 0 {
+                        wrong.push((end, cut));
+                    }
+                    assert_eq!(fired(&tapped, cut), 1, "a shaky tap, cut at {cut}");
+                    assert_eq!(fired(&sideways, cut), 1, "sideways, cut at {cut}");
+                }
+            }
+            assert!(wrong.is_empty(), "bought with a swipe: {wrong:?}");
         }
     }
 

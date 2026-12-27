@@ -1877,6 +1877,19 @@ struct ScrollDrag {
     /// `None` for a mouse. For a finger, whether it scrolls: it does not until it has moved
     /// further than a tap may, unless the list was still coasting.
     finger: Option<bool>,
+    /// The furthest place such a finger was at, once that was further than a tap may go.
+    reach: Option<Vec2>,
+}
+
+/// The finger that moves the pointer.
+#[derive(Clone, Copy)]
+struct Finger {
+    /// Where it went down.
+    start: Vec2,
+    /// Whether it has moved further than a tap may.
+    dragged: bool,
+    /// Whether it is so far away now.
+    away: bool,
 }
 
 /// Loaded screens and the retained UI runtime. Load a screen, push it on a layer, feed input
@@ -1947,9 +1960,8 @@ pub struct Ui {
     touched: Option<Vec2>,
     pointer_captured: bool,
     scroll_drag: Option<ScrollDrag>,
-    /// The finger that moves the pointer this frame, if it is one: where it went down, and
-    /// whether it has moved further than a tap may.
-    finger: Option<(Vec2, bool)>,
+    /// The finger that moves the pointer this frame, if it is one.
+    finger: Option<Finger>,
     stats: UiStats,
     /// The inspector overlay, while a game has it on.
     #[cfg(feature = "dev")]
@@ -4715,7 +4727,25 @@ impl Ui {
 
     /// The finger that moves the pointer this frame, before the frame's pointer events.
     pub(crate) fn set_finger(&mut self, finger: Option<&amper_input::TouchPoint>) {
-        self.finger = finger.map(|finger| (finger.start, finger.dragged));
+        self.finger = finger.map(|finger| Finger {
+            start: finger.start,
+            dragged: finger.dragged,
+            away: finger.delta().length() > amper_input::DRAG_SLOP,
+        });
+    }
+
+    /// A place the finger passed since the last frame. The pointer skips it, but a finger that
+    /// comes back to where it went down has still scrolled.
+    pub(crate) fn finger_passed(&mut self, finger: &amper_input::TouchPoint) {
+        let distance = |at: Vec2| at.distance_squared(finger.start);
+        if let Some(drag) = &mut self.scroll_drag
+            && finger.dragged
+            && drag
+                .reach
+                .is_none_or(|reach| distance(reach) < distance(finger.position))
+        {
+            drag.reach = Some(finger.position);
+        }
     }
 
     /// Decides what a finger on a list does once it has moved further than a tap: along the
@@ -4724,16 +4754,18 @@ impl Ui {
         let Some(drag) = self.scroll_drag.filter(|drag| drag.finger == Some(false)) else {
             return;
         };
-        let Some((p, (start, dragged))) = self.placed_node(drag.node).zip(self.finger) else {
+        let Some((p, finger)) = self.placed_node(drag.node).zip(self.finger) else {
             return;
         };
         let at = p.rotation.inverse(point);
-        if !dragged {
+        if !finger.dragged {
             // The list starts to move from here, without a jump.
             self.scroll_drag = Some(ScrollDrag { y: at.y, ..drag });
             return;
         }
-        let moved = (at - p.rotation.inverse(start)).abs();
+        // Back at its start, it went where it was furthest.
+        let went = drag.reach.filter(|_| !finger.away).unwrap_or(point);
+        let moved = (p.rotation.inverse(went) - p.rotation.inverse(finger.start)).abs();
         self.scroll_drag = None;
         if moved.y > moved.x {
             self.end_press();
@@ -4883,6 +4915,7 @@ impl Ui {
                         node,
                         y: list.rotation.inverse(self.pointer.unwrap()).y,
                         finger: Some(true),
+                        reach: None,
                     });
                     return true;
                 }
@@ -4911,6 +4944,7 @@ impl Ui {
                         node: self.instance(container).id,
                         y: container.rotation.inverse(self.pointer.unwrap()).y,
                         finger: self.finger.map(|_| false),
+                        reach: None,
                     });
                 }
                 if p.enabled {
