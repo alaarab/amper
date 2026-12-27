@@ -21,6 +21,8 @@ change a JSON key.
   that waits for the game to close. `apply` returns an error there and leaves the update alone.
 - An update that gives the game's program another name is now refused also in an install without an applied manifest,
   such as one copied from an archive. It used to go through, and the old program then ran with the new files.
+- On Linux and macOS a program or script that an update adds, or brings back, can be started. Only one that replaced an
+  existing program could.
 
 ## [0.3.29] - 2026-12-26
 

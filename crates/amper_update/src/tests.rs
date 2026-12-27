@@ -1303,6 +1303,38 @@ fn a_replaced_executable_stays_executable() {
     assert_eq!(mode & 0o777, 0o755);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_program_that_is_new_in_a_release_can_be_started() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = [
+        ("helper", "\u{7f}ELF helper"),
+        ("run.sh", "#!/bin/sh\n"),
+        ("data.pak", "data"),
+        ("x", "#"),
+    ];
+    let (v1, _) = release(&files, "v1");
+    let install = Dir::new();
+    let dir = &install.0;
+    let runs = |path: &str| {
+        let mode = fs::metadata(dir.join(path)).unwrap().permissions().mode();
+        mode & 0o111 != 0
+    };
+    update(dir, &v1.0).unwrap();
+    assert!(runs("helper") && runs("run.sh"));
+    assert!(!runs("data.pak") && !runs("x"));
+
+    // An engine before this one installed it without the permission.
+    fs::set_permissions(dir.join("helper"), fs::Permissions::from_mode(0o600)).unwrap();
+    let (v2, _) = release(&[("helper", "\u{7f}ELF newer")], "v2");
+    update(dir, &v2.0).unwrap();
+    let mode = fs::metadata(dir.join("helper"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700, "only for those who may read it");
+}
+
 #[test]
 fn region_lists_follow_the_documented_format_and_hide_nothing_they_need() {
     let pin = "a".repeat(64);

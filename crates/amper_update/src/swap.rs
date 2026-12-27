@@ -22,7 +22,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{self, File, TryLockError},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
@@ -264,6 +264,7 @@ impl Swap {
                 step()?;
                 fs::create_dir_all(parent)?;
             }
+            let starts = is_startable(&staged)?;
             if file.replaces {
                 // The new copy keeps the permissions of the file it replaces: an executable
                 // stays one.
@@ -282,6 +283,9 @@ impl Swap {
                         patient(|| fs::rename(&target, &old))?;
                     }
                 }
+            }
+            if starts {
+                let_start(&staged)?;
             }
             if n + 1 == self.journal.files.len() {
                 // The last one says that the others are there.
@@ -873,6 +877,40 @@ pub(crate) fn check_staged(dir: &Path, plan: &Plan) -> io::Result<()> {
             return Err(invalid("a download is missing or damaged; update again"));
         }
     }
+    Ok(())
+}
+
+/// Whether the system could start this file as a program, by its first bytes: a manifest does not
+/// say which files of a release are programs.
+fn is_startable(path: &Path) -> io::Result<bool> {
+    if !cfg!(unix) {
+        return Ok(false);
+    }
+    let mut head = Vec::new();
+    File::open(path)?.take(4).read_to_end(&mut head)?;
+    let formats: [&[u8]; 7] = [
+        b"#!",
+        b"\x7fELF",
+        // Mach-O: one architecture in either byte order, and several.
+        b"\xcf\xfa\xed\xfe",
+        b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xfe\xed\xfa\xce",
+        b"\xca\xfe\xba\xbe",
+    ];
+    Ok(formats.iter().any(|format| head.starts_with(format)))
+}
+
+/// Lets everyone who may read this file start it.
+#[cfg(unix)]
+fn let_start(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)?.permissions().mode();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode | (mode & 0o444) >> 2))
+}
+
+#[cfg(not(unix))]
+fn let_start(_: &Path) -> io::Result<()> {
     Ok(())
 }
 
