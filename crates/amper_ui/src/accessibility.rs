@@ -538,12 +538,13 @@ impl Ui {
             .collect()
     }
     /// Presses a control as assistive technology would, on the next frame. False when the control
-    /// is gone, disabled or takes no press.
+    /// is gone, disabled or takes no press, and while a screen transition blocks input.
     pub fn request_click(&mut self, node: u64) -> bool {
         let target_node = NodeId(node);
-        let pressable = self.accessibility_tree().nodes.iter().any(|(key, node)| {
-            *key == target_node && node.supports_action(Action::Click) && !node.is_disabled()
-        });
+        let pressable = !self.blocked()
+            && self.accessibility_tree().nodes.iter().any(|(key, node)| {
+                *key == target_node && node.supports_action(Action::Click) && !node.is_disabled()
+            });
         if pressable {
             self.receive_accessibility(std::iter::once(ActionRequest {
                 action: Action::Click,
@@ -617,6 +618,10 @@ impl Ui {
                     }
                 }
             }
+        }
+        // As for a pointer or a key. The focus may move: a screen reader or a browser already did.
+        if self.blocked() && request.action != Action::Focus {
+            return false;
         }
         if request.target_node.0 >> 61 == 1 && request.action == Action::Click {
             let index = (request.target_node.0 & ((1 << 29) - 1)) as usize;
@@ -1369,6 +1374,70 @@ mod tests {
         ui.pop(crate::LayerName::Modal);
         assert!(!ui.accessibility_action(click()));
     }
+    #[test]
+    fn a_blocking_transition_takes_no_assistive_action() {
+        let mut ui = Ui::default();
+        let volume = ui.model().declare("volume", crate::Kind::Float);
+        let screen = ui
+            .load_screen(&DataPath::from_bytes(
+                "shop.json",
+                &br#"{"screen":"shop","layer":"menu","enter":{"duration":1,"fade":true},"root":{"box":{"style":{"flex":"column"},"children":[
+                    {"button":{"id":"buy","on":{"activate":"buy"},"style":{"size":[200,100]}}},
+                    {"slider":{"id":"volume","bind":"volume","style":{"size":[200,40]}}}]}}}"#[..],
+                0,
+            ))
+            .unwrap();
+        ui.push(screen);
+        let [buy, slider] = ["buy", "volume"].map(|name| id(ui.node(screen, name).unwrap()));
+        let request = |target_node, action| ActionRequest {
+            target_tree: TreeId::ROOT,
+            target_node,
+            action,
+            data: None,
+        };
+        let mut fired = |now: f64| {
+            ui.update(
+                amper_client_core::FrameTime {
+                    now,
+                    ..Default::default()
+                },
+                &NoRigs,
+                glam::Mat4::IDENTITY,
+            );
+            ui.layout([1280, 720]);
+            ui.clear_actions();
+            let clicked = ui.request_click(buy.0);
+            ui.receive_accessibility(
+                [
+                    request(buy, Action::Click),
+                    request(slider, Action::Increment),
+                    request(buy, Action::Focus),
+                ]
+                .into_iter(),
+            );
+            ui.dispatch_accessibility();
+            // The focus alone may move: a screen reader or the browser already did.
+            assert_eq!(ui.focused().map(|p| id(ui.instance(p).id)), Some(buy));
+            (clicked, ui.actions().len(), ui.model().f32(volume))
+        };
+        assert_eq!(fired(0.5), (false, 0, Some(0.)));
+        assert_eq!(fired(1.1), (true, 2, Some(0.05)));
+    }
+
+    struct NoRigs;
+    impl amper_client_core::Sockets for NoRigs {
+        fn socket(
+            &self,
+            _: amper_client_core::RigId,
+            _: amper_client_core::SocketId,
+        ) -> Option<glam::Affine3A> {
+            None
+        }
+        fn root(&self, _: amper_client_core::RigId) -> Option<glam::Affine3A> {
+            None
+        }
+    }
+
     #[test]
     fn only_a_pointer_press_leaves_the_browser_focus_on_the_canvas() {
         let mut ui = dialog();

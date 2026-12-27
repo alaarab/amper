@@ -2411,7 +2411,7 @@ impl Ui {
         self.screen(id).is_none_or(|s| s.playback.is_none())
     }
 
-    fn blocked(&self) -> bool {
+    pub(crate) fn blocked(&self) -> bool {
         self.stack
             .iter()
             .any(|&id| self.screen(id).unwrap().playback.is_some_and(|p| p.blocked))

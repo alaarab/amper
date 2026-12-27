@@ -105,7 +105,8 @@ Times and scale must be finite and nonnegative. Slide travels one safe area widt
 Scale uses the top left corner. Easing accepts `linear` (default), `ease_out` and `ease_in_out`.
 A positive stagger applies the animation to direct children in place of the parent. A child's own animation takes
 precedence and still gets the stagger delay. Any blocking animation (the default) consumes UI events
-through the end of that screen's phase. With `allow`, input follows the active stack.
+through the end of that screen's phase. A screen reader can move the focus meanwhile, but not press.
+With `allow`, input follows the active stack.
 Reduced motion skips delays and caps duration at 50 ms. A new phase restarts from its declared endpoint.
 ## Styling a focusable row
 

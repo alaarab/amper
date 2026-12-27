@@ -23,6 +23,8 @@ change a JSON key.
   the same frame, the tapped field was submitted. Nothing is submitted now.
 - A finger that scrolls a list and comes back to where it started within one slow frame no longer presses the button
   there.
+- Screen readers, the browser's accessibility tree and `Ui::request_click` no longer press or change a control while a
+  screen transition blocks input. The focus still moves.
 
 ## [0.3.29] - 2026-12-26
 
