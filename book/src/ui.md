@@ -105,7 +105,8 @@ Times and scale must be finite and nonnegative. Slide travels one safe area widt
 Scale uses the top left corner. Easing accepts `linear` (default), `ease_out` and `ease_in_out`.
 A positive stagger applies the animation to direct children in place of the parent. A child's own animation takes
 precedence and still gets the stagger delay. Any blocking animation (the default) consumes UI events
-through the end of that screen's phase. With `allow`, input follows the active stack.
+through the end of that screen's phase. A screen reader can move the focus meanwhile, but not press.
+With `allow`, input follows the active stack.
 Reduced motion skips delays and caps duration at 50 ms. A new phase restarts from its declared endpoint.
 ## Styling a focusable row
 
@@ -156,8 +157,8 @@ when several taps arrive between frames. `Input::pointer_events` exposes
 their positions and touch IDs. A cancelled touch never activates a button.
 
 On a touch screen every scroll and list node follows a finger, also one that goes down on a button. A finger that
-moves more than 10 logical pixels along the list scrolls it and presses nothing. One that stays, or moves sideways,
-presses when it lifts. A slider in such a list keeps its value while the finger scrolls; a tap or a sideways
+moves more than 10 logical pixels along the list scrolls it and presses nothing, also when it comes back. One that
+stays, or moves sideways, presses when it lifts. A slider in such a list keeps its value while the finger scrolls; a tap or a sideways
 move sets it. This needs `MenuActions::dispatch`; a mouse still drags rows only in a list with `momentum`.
 
 Load `amper_ui::DIALOG_SCREEN` with `DataPath::from_bytes("dialog.json", DIALOG_SCREEN, 0)`.

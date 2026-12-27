@@ -116,6 +116,77 @@ fn a_reload_keeps_the_chosen_tab_while_the_screen_has_it() {
 }
 
 #[test]
+fn a_reload_during_a_press_ends_it_for_the_widget_that_was_pressed() {
+    use amper_ui::{Draw2d, Model, NodeView, UiAction, Widget};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Knob(&'static str, Rc<RefCell<Vec<(&'static str, UiInput)>>>);
+    impl Widget for Knob {
+        fn measure(&self, _: &NodeView<'_>, _: Vec2) -> Vec2 {
+            Vec2::splat(200.)
+        }
+
+        fn draw(&self, _: &NodeView<'_>, _: &Model, _: &mut Draw2d<'_>) {}
+
+        fn input(&mut self, _: &NodeView<'_>, event: &UiInput) -> Option<UiAction> {
+            if !matches!(event, UiInput::Pointer(_)) {
+                self.1.borrow_mut().push((self.0, *event));
+            }
+            None
+        }
+    }
+
+    let dir = Scratch::new("press");
+    let doc = |widget: &str| {
+        format!(
+            r#"{{"screen":"hud","layer":"hud","root":{{"scroll":{{"id":"list","momentum":true,"style":{{"size":[400,300]}},"children":[
+                {{"custom":{{"id":"knob","widget":"{widget}","interactive":true,"on":{{"activate":"turned"}}}}}},
+                {{"box":{{"style":{{"size":[200,2000],"shrink":0}}}}}}]}}}}}}"#
+        )
+    };
+    for (next, moves) in [("b", false), ("b", true), ("a", false), ("a", true)] {
+        let path = dir.write("screens/hud.json", &doc("a"));
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let mut ui = Ui::default();
+        ui.set_live_reload(true);
+        for name in ["a", "b"] {
+            ui.register_widget(name, Box::new(Knob(name, heard.clone())));
+        }
+        let hud = ui.load_screen(&DataPath::new(&path)).unwrap();
+        ui.push(hud);
+        ui.layout(REFERENCE);
+        let knob = ui.node(hud, "knob").unwrap();
+        let at = ui.node_rect(knob).unwrap().center();
+        ui.input(UiInput::Pointer(at));
+        ui.input(UiInput::Press);
+
+        dir.write("screens/hud.json", &doc(next).replace("2000", "2100"));
+        assert!(ui.reload_files(&[&path]).failed.is_empty());
+        ui.layout(REFERENCE);
+        assert_eq!(ui.node(hud, "knob"), Some(knob), "the node keeps its id");
+        if moves {
+            // Nothing drags the list either.
+            ui.input(UiInput::Pointer(at - Vec2::new(0., 30.)));
+            ui.layout(REFERENCE);
+            assert_eq!(ui.node_rect(knob).unwrap().center(), at);
+        }
+        ui.input(UiInput::Release);
+        assert_eq!(
+            heard.take(),
+            [("a", UiInput::Press), ("a", UiInput::PointerLeft)],
+            "{next}"
+        );
+        assert!(ui.actions().is_empty());
+        ui.input(UiInput::Press);
+        ui.input(UiInput::Release);
+        assert_eq!(
+            heard.take(),
+            [(next, UiInput::Press), (next, UiInput::Release)]
+        );
+    }
+}
+
+#[test]
 fn a_reload_keeps_focus_scroll_and_the_text_being_edited_by_id() {
     let dir = Scratch::new("state");
     let path = dir.write("screens/menu.json", MENU);

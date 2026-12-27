@@ -123,13 +123,20 @@ impl MenuActions {
     pub fn dispatch(&self, input: &Input, ui: &mut Ui) -> bool {
         let mut edges = input.state().get(self.pointer).edges;
         let was_editing = ui.is_editing();
+        let edited = ui.editing_node();
         let mut consumed = false;
         let mut starts = input.touches_started().iter();
         let mut lifted = false;
         // Moves only matter through the edge or the sampled position after them. One by one they
         // would leave a lift without the travel that lets a list coast.
         let edges_in_order = || input.pointer_events().iter().filter(|e| e.button.is_some());
-        for event in edges_in_order() {
+        for event in input.pointer_events() {
+            if event.button.is_none() {
+                if let Some(finger) = &event.touch {
+                    ui.finger_passed(finger);
+                }
+                continue;
+            }
             if let Some(finger) = &event.touch
                 && finger.phase == amper_input::TouchPhase::Started
             {
@@ -142,11 +149,14 @@ impl MenuActions {
                 }
             }
             ui.set_finger(event.touch.as_ref());
-            consumed |= ui.input(
-                event
-                    .position
-                    .map_or(UiInput::PointerLeft, UiInput::Pointer),
-            );
+            let at = event
+                .position
+                .map_or(UiInput::PointerLeft, UiInput::Pointer);
+            consumed |= if event.button == Some((self.pointer, false)) {
+                ui.input_at_lift(at)
+            } else {
+                ui.input(at)
+            };
             if let Some((id, down)) = event.button
                 && id == self.pointer
             {
@@ -188,10 +198,11 @@ impl MenuActions {
             consumed |= ui.input(UiInput::Release);
         }
         let editing = ui.is_editing();
-        // Return belonged to the field that a tap has just closed. It must not open one again.
-        let closed = was_editing && !editing;
+        // Return belonged to the field that a tap or Tab has just left. It must not open one again,
+        // nor submit the one that is edited now.
+        let left = |ui: &Ui| was_editing && (!ui.is_editing() || ui.editing_node() != edited);
         for (id, event) in self.map {
-            if closed && matches!(event, UiInput::Accept) {
+            if event == UiInput::Accept && left(ui) {
                 continue;
             }
             if (!editing || matches!(event, UiInput::Accept | UiInput::Back | UiInput::Tab { .. }))
@@ -202,6 +213,9 @@ impl MenuActions {
         }
         if editing {
             for (id, event) in self.text_controls {
+                if event == UiInput::Accept && left(ui) {
+                    continue;
+                }
                 if input.state().pressed(id) > 0 {
                     consumed |= ui.input(event);
                 }
@@ -1837,6 +1851,239 @@ mod tests {
             later < lifted - 5.,
             "the list stopped at {later}, lifted at {lifted}"
         );
+    }
+
+    #[test]
+    fn return_never_submits_the_field_that_a_tap_opens_in_the_same_frame() {
+        let mouse = r#""ui_pointer":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"MouseLeft"}]}"#;
+        let enter =
+            r#"{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"Enter"}]}"#;
+        let escape =
+            r#"{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"Escape"}]}"#;
+        let menu = format!(r#"{{"menu":{{"actions":{{{mouse},"ui_accept":{enter}}}}}}}"#);
+        let text = format!(
+            r#"{{"pointer":{{"actions":{{{mouse}}}}},"menu":{{"actions":{{"ui_accept":{enter}}}}},"text":{{"active":false,"actions":{{"ui_text_accept":{enter},"ui_text_back":{escape}}}}}}}"#
+        );
+        for contexts in [menu, text] {
+            let mut phone = Phone::new(
+                r#"{"box":{"style":{"flex":"column"},"children":[
+                {"text_input":{"id":"a","on":{"submit":"send_a"},"style":{"size":[400,80]}}},
+                {"text_input":{"id":"b","on":{"submit":"send_b"},"style":{"size":[400,80]}}}]}}"#,
+            );
+            let doc = format!(r#"{{"contexts":{contexts}}}"#);
+            phone
+                .input
+                .load_actions(&DataPath::from_bytes(
+                    "actions.json",
+                    doc.clone().into_bytes(),
+                    0,
+                ))
+                .unwrap();
+            phone.actions = MenuActions::new(&phone.input);
+            phone.edit("a");
+            phone.actions.set_contexts(&mut phone.input, true, &[]);
+            phone.frame(&[]);
+            let submit = |phone: &mut Phone, tap: Option<Vec2>| {
+                phone.input.queue_key(KeyCode::Enter, true);
+                phone.input.queue_key(KeyCode::Enter, false);
+                match tap {
+                    Some(at) => {
+                        phone.frame(&[(1, TouchPhase::Started, at), (1, TouchPhase::Ended, at)])
+                    }
+                    None => phone.frame(&[]),
+                };
+                let ui = &phone.ui;
+                ui.actions()
+                    .iter()
+                    .map(|action| ui.action_name(action.name).unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(submit(&mut phone, None), ["send_a"], "{doc}");
+            let b = phone.at("b");
+            assert!(submit(&mut phone, Some(b)).is_empty(), "{doc}");
+            assert_eq!(phone.ui.editing_node(), phone.ui.node(phone.screen, "b"));
+            assert_eq!(submit(&mut phone, None), ["send_b"], "{doc}");
+        }
+    }
+
+    #[test]
+    fn return_never_submits_the_field_that_tab_opens_in_the_same_frame() {
+        let key = |name: &str| {
+            format!(
+                r#"{{"kind":"button","bindings":[{{"device":"keyboard_mouse","control":"{name}"}}]}}"#
+            )
+        };
+        let doc = format!(
+            r#"{{"contexts":{{"menu":{{"actions":{{"ui_accept":{},"ui_tab_next":{}}}}}}}}}"#,
+            key("Enter"),
+            key("F6")
+        );
+        let mut phone = Phone::new(
+            r#"{"box":{"style":{"flex":"column"},"children":[
+            {"text_input":{"id":"a","on":{"submit":"send_a"},"style":{"size":[400,80]}}},
+            {"text_input":{"id":"b","on":{"submit":"send_b"},"style":{"size":[400,80]}}}]}}"#,
+        );
+        phone
+            .input
+            .load_actions(&DataPath::from_bytes("actions.json", doc.into_bytes(), 0))
+            .unwrap();
+        phone.actions = MenuActions::new(&phone.input);
+        phone.edit("a");
+        for code in [KeyCode::F6, KeyCode::Enter] {
+            phone.input.queue_key(code, true);
+            phone.input.queue_key(code, false);
+        }
+        assert_eq!(phone.frame(&[]), 0);
+        assert_eq!(phone.ui.editing_node(), phone.ui.node(phone.screen, "b"));
+    }
+
+    #[test]
+    fn a_swipe_that_returns_to_its_button_presses_nothing_however_its_events_share_frames() {
+        use TouchPhase::{Ended, Moved, Started};
+        let row = r#"{"button":{"on":{"activate":"buy"},"style":{"size":[800,300],"shrink":0}}}"#;
+        let start = Vec2::new(100., 150.);
+        let there_and_back = |way: Vec2, end: Vec2| {
+            [
+                (1, Started, start),
+                (1, Moved, start + way * 0.5),
+                (1, Moved, start + way),
+                (1, Moved, end),
+                (1, Ended, end),
+            ]
+        };
+        for momentum in [false, true] {
+            let fired = |events: &[(u64, TouchPhase, Vec2)], cut: usize| {
+                let mut phone = Phone::new(&format!(
+                    r#"{{"scroll":{{"momentum":{momentum},"style":{{"size":["100%","100%"]}},"children":[{{"box":{{"style":{{"size":["100%","auto"],"flex":"column"}},"children":[{row},{row},{row},{row},{row},{row},{row},{row}]}}}}]}}}}"#
+                ));
+                phone.frame(&events[..cut]) + phone.frame(&events[cut..]) + phone.frame(&[])
+            };
+            let mut wrong = Vec::new();
+            for end in [start, start + Vec2::new(4., 2.)] {
+                let swipe = there_and_back(Vec2::new(0., -40.), end);
+                let tapped = there_and_back(Vec2::new(0., -6.), end);
+                let sideways = there_and_back(Vec2::new(-40., 0.), end);
+                for cut in 0..swipe.len() {
+                    if fired(&swipe, cut) != 0 {
+                        wrong.push((end, cut));
+                    }
+                    assert_eq!(fired(&tapped, cut), 1, "a shaky tap, cut at {cut}");
+                    assert_eq!(fired(&sideways, cut), 1, "sideways, cut at {cut}");
+                }
+            }
+            assert!(wrong.is_empty(), "bought with a swipe: {wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_swipe_that_ends_beside_its_start_leaves_the_control_alone() {
+        use TouchPhase::{Ended, Moved, Started};
+        let start = Vec2::new(100., 150.);
+        // Up and back, then lifted a little to the side.
+        let swipe = [
+            (1, Started, start),
+            (1, Moved, start - Vec2::new(0., 20.)),
+            (1, Moved, start - Vec2::new(0., 40.)),
+            (1, Moved, start + Vec2::new(12., 0.)),
+            (1, Ended, start + Vec2::new(12., 0.)),
+        ];
+        // Sideways first, then along the list to its end.
+        let turned = [
+            (1, Started, start),
+            (1, Moved, start + Vec2::new(12., 0.)),
+            (1, Moved, start + Vec2::new(12., -60.)),
+            (1, Ended, start + Vec2::new(12., -60.)),
+        ];
+        for kind in ["button", "slider"] {
+            let row = format!(
+                r#"{{"{kind}":{{"on":{{"activate":"used"}},"style":{{"size":[800,300],"shrink":0}}}}}}"#
+            );
+            let used = |frames: &[&[(u64, TouchPhase, Vec2)]]| {
+                let mut phone = Phone::new(&format!(
+                    r#"{{"scroll":{{"style":{{"size":["100%","100%"]}},"children":[{{"box":{{"style":{{"size":["100%","auto"],"flex":"column"}},"children":[{}]}}}}]}}}}"#,
+                    [row.as_str(); 8].join(",")
+                ));
+                frames
+                    .iter()
+                    .map(|events| phone.frame(events))
+                    .sum::<usize>()
+            };
+            for cut in 0..swipe.len() {
+                let frames = [&swipe[..cut], &swipe[cut..], &[]];
+                assert_eq!(used(&frames), 0, "{kind}, cut at {cut}");
+            }
+            assert_eq!(used(&[&turned]), 0, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_list_coasts_when_the_lift_comes_a_frame_after_the_last_move() {
+        use TouchPhase::{Ended, Moved, Started};
+        // How far the list goes on after the lift, with `rest` frames in which the finger stays.
+        let coasts = |rest: usize, aside: f32| {
+            let mut phone = Phone::new(
+                r#"{"scroll":{"momentum":true,"style":{"size":["100%","100%"]},"children":[
+                {"box":{"id":"long","style":{"size":["100%",9000],"shrink":0}}}]}}"#,
+            );
+            let at = |y| Vec2::new(50., y);
+            phone.frame(&[(1, Started, at(400.))]);
+            phone.frame(&[(1, Moved, at(370.))]);
+            phone.frame(&[(1, Moved, at(340.))]);
+            for _ in 0..rest {
+                phone.frame(&[]);
+            }
+            phone.frame(&[(1, Ended, at(340.) + Vec2::new(aside, 0.))]);
+            let lifted = phone.at("long").y;
+            for _ in 0..10 {
+                phone.frame(&[]);
+            }
+            lifted - phone.at("long").y
+        };
+        for aside in [0., 1.] {
+            assert_eq!(coasts(1, aside), 0., "a finger that rests stops the list");
+            assert!(coasts(0, aside) > 5., "the list stopped with the lift");
+        }
+    }
+
+    #[test]
+    fn a_list_coasts_when_the_mouse_lets_go_a_pixel_aside() {
+        use winit::event::{DeviceId, MouseButton};
+        for turn in [0, 90] {
+            let mut phone = Phone::new(&format!(
+                r#"{{"scroll":{{"momentum":true,"style":{{"size":[1000,1000],"rotate":{turn}}},"children":[
+                {{"box":{{"id":"long","style":{{"size":["100%",9000],"shrink":0}}}}}}]}}}}"#
+            ));
+            // Along the list, and across it.
+            let (along, across) = if turn == 0 {
+                (Vec2::Y, Vec2::X)
+            } else {
+                (Vec2::NEG_X, Vec2::Y)
+            };
+            let at = |along_by: f32| Vec2::splat(250.) - along * along_by;
+            let button = |state| WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                state,
+                button: MouseButton::Left,
+            };
+            let mut frame = |place: Vec2, event: Option<WindowEvent>| {
+                phone.input.queue_cursor(place);
+                if let Some(event) = event {
+                    phone.input.queue_window_event(&event);
+                }
+                phone.frame(&[]);
+                phone.at("long").y
+            };
+            frame(at(0.), Some(button(ElementState::Pressed)));
+            frame(at(30.), None);
+            frame(at(60.), None);
+            let end = at(60.) + across;
+            let lifted = frame(end, Some(button(ElementState::Released)));
+            let later = (0..10).fold(0., |_, _| frame(end, None));
+            assert!(
+                later < lifted - 5.,
+                "turned by {turn}: stopped at {later}, lifted at {lifted}"
+            );
+        }
     }
 
     #[test]

@@ -1501,6 +1501,7 @@ impl<G: Game> Runtime<G> {
                 // Nothing draws, but node rects and hit-testing still follow the frame size.
                 self.ui.set_scale(self.settings.ui.scale);
                 self.ui.layout(options.size);
+                self.ui.discard_immediate();
             }
             if let Some(span) = &mut span {
                 span.row.vfx_instances = self.vfx.active_count();
@@ -2435,6 +2436,8 @@ mod tests {
         resumed: u32,
         /// World bars to submit in each frame.
         bars: usize,
+        /// Whether to draw a quad in each frame.
+        quad: bool,
     }
 
     impl Game for TestGame {
@@ -2471,7 +2474,15 @@ mod tests {
             }
         }
 
-        fn ui(&mut self, _: &mut UiCx<'_>) {}
+        fn ui(&mut self, cx: &mut UiCx<'_>) {
+            if self.quad {
+                cx.ui.immediate().quads.push(crate::ui::Quad {
+                    at: crate::glam::Vec2::ZERO,
+                    size: crate::glam::Vec2::ONE,
+                    color: [1.0; 3],
+                });
+            }
+        }
 
         fn shell_event(&mut self, event: &ShellEvent, _: &mut ShellCx<'_>) {
             self.last_event = Some(*event);
@@ -3483,6 +3494,36 @@ mod tests {
             frame(true)?;
         }
         assert_eq!(frame(false)?, ten_bars);
+        Ok(())
+    }
+
+    #[test]
+    fn frames_without_ui_drawing_keep_no_quads() -> Result<(), Error> {
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| {
+                Ok(TestGame {
+                    quad: true,
+                    ..Default::default()
+                })
+            },
+        )?;
+        let mut clock = Clock::fixed(1.0 / 60.0);
+        for _ in 0..3 {
+            runtime.frame(
+                &mut clock,
+                &mut Traces::default(),
+                frame_options(false),
+                &mut (),
+                |(), _| (),
+                |(), _| Ok(RenderSample::default()),
+            )?;
+        }
+        assert_eq!(runtime.ui.immediate().quads.len(), 0);
         Ok(())
     }
 

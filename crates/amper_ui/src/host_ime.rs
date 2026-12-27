@@ -129,6 +129,8 @@ mod mirror {
         mirror: String,
         selection: (u32, u32),
         partner_mirror: String,
+        /// What the platform filled into a field of the form while the game did not show it.
+        late: Option<(NodeRef, String)>,
         batch: BrowserBatch,
     }
 
@@ -151,7 +153,17 @@ mod mirror {
                 }
             }
             let focused = ui.editing_node();
-            if focused != self.focused {
+            // The other half of the form came later. AutoFill finds it only in a new form.
+            let joined = focused.is_some()
+                && ui
+                    .autofill_partner()
+                    .is_some_and(|(node, ..)| self.partner != Some(node))
+                && !host.composing();
+            if joined && focused == self.focused {
+                // The new native field starts from the game's caret, so that takes over the player's.
+                self.exchange(ui, host);
+            }
+            if focused != self.focused || joined {
                 let old = (self.focused, self.partner);
                 self.left = [None; 2];
                 self.focused = focused;
@@ -229,7 +241,22 @@ mod mirror {
             }
         }
 
+        /// Fills a field of the form, or keeps the text until the game shows the field.
+        fn fill(late: &mut Option<(NodeRef, String)>, ui: &mut Ui, node: NodeRef, text: &str) {
+            let filled = ui.fill_text(node, text);
+            if !filled {
+                *late = Some((node, text.to_owned()));
+            } else if late.as_ref().is_some_and(|(waits, _)| *waits == node) {
+                *late = None;
+            }
+        }
+
         fn pull(&mut self, ui: &mut Ui, input: &mut Input, host: &mut dyn TextHost) {
+            if let Some((node, text)) = &self.late
+                && (ui.fill_text(*node, text) || !ui.on_stack(*node))
+            {
+                self.late = None;
+            }
             let returned = host.take_return();
             let editing = ui.editing_node();
             if self.focused.is_none() || editing != self.focused {
@@ -246,7 +273,7 @@ mod mirror {
                     if let Some(node) = node
                         && let Some(text) = host.changed(second)
                     {
-                        ui.fill_text(node, text);
+                        Self::fill(&mut self.late, ui, node, text);
                     }
                 }
                 return;
@@ -267,7 +294,7 @@ mod mirror {
             if let Some(partner) = self.partner
                 && let Some(text) = host.changed(true)
             {
-                ui.fill_text(partner, text);
+                Self::fill(&mut self.late, ui, partner, text);
                 self.partner_mirror.clear();
                 self.partner_mirror.push_str(text);
             }
@@ -355,6 +382,9 @@ mod tests {
         partner_keyboard: bool,
         /// How many times the platform still refuses to drop the keyboard.
         refuses: u32,
+        /// How many forms were started.
+        focuses: u32,
+        composes: bool,
     }
 
     impl Fake {
@@ -370,6 +400,7 @@ mod tests {
 
     impl TextHost for Fake {
         fn focus(&mut self, field: &HostField<'_>, partner: Option<&HostField<'_>>) {
+            self.focuses += 1;
             self.focused = Some((field.autofill, field.password, partner.map(|p| p.autofill)));
             self.text = Default::default();
             self.dirty = [false; 2];
@@ -426,7 +457,7 @@ mod tests {
             std::mem::take(&mut self.dismissed)
         }
         fn composing(&mut self) -> bool {
-            false
+            self.composes
         }
     }
 
@@ -436,6 +467,7 @@ mod tests {
             .unwrap();
         ui.model().declare("user", crate::Kind::Text);
         ui.model().declare("pass", crate::Kind::Text);
+        ui.model().declare("known", crate::Kind::Bool);
         let doc = format!(
             r#"{{"screen":"sign_in","layer":"menu","root":{{"box":{{"style":{{"flex":"column"}},"children":[{fields}]}}}}}}"#
         );
@@ -552,6 +584,162 @@ mod tests {
         ui.layout([1280, 720]);
         ime.sync(&mut ui, &mut input, &mut host);
         assert_eq!((host.blurred, host.focused), (1, None));
+    }
+
+    #[test]
+    fn a_password_field_that_appears_later_joins_the_form() {
+        let doc = SIGN_IN.replace(r#""bind":"pass""#, r#""bind":"pass","visible":"known""#);
+        assert_ne!(doc, SIGN_IN);
+        let (mut ui, screen, mut input) = form(&doc);
+        let known = ui.model().find("known").unwrap();
+        ui.layout([1280, 720]);
+        let mut ime = HostIme::default();
+        let mut host = Fake::default();
+        ui.focus(ui.node(screen, "user").unwrap());
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert_eq!(host.focused, Some((Autofill::Username, false, None)));
+        host.type_in(false, "ada", 1);
+        ime.sync(&mut ui, &mut input, &mut host);
+
+        ui.model().set_bool(known, true);
+        ui.layout([1280, 720]);
+        // The last letter arrives in the same frame.
+        host.type_in(false, "adam", 2);
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert_eq!(
+            host.focused,
+            Some((Autofill::Username, false, Some(Autofill::Password)))
+        );
+        assert_eq!((host.text[0].as_str(), host.selection), ("adam", (2, 2)));
+        assert_eq!((host.focuses, host.blurred), (2, 0));
+        fill(&mut host, true, "player", "hunter2");
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert_eq!(values(&mut ui), ["player", "hunter2"]);
+
+        // A field that hides and comes back is still the partner of the same form.
+        for shown in [false, true] {
+            ui.model().set_bool(known, shown);
+            ui.layout([1280, 720]);
+            ime.sync(&mut ui, &mut input, &mut host);
+        }
+        assert_eq!(host.focuses, 2);
+    }
+
+    #[test]
+    fn a_form_that_grows_keeps_the_caret_that_the_player_moved() {
+        let doc = SIGN_IN.replace(r#""bind":"pass""#, r#""bind":"pass","visible":"known""#);
+        let (mut ui, screen, mut input) = form(&doc);
+        let known = ui.model().find("known").unwrap();
+        ui.layout([1280, 720]);
+        let mut ime = HostIme::default();
+        let mut host = Fake::default();
+        ui.focus(ui.node(screen, "user").unwrap());
+        ime.sync(&mut ui, &mut input, &mut host);
+        host.type_in(false, "adam", 4);
+        ime.sync(&mut ui, &mut input, &mut host);
+
+        ui.model().set_bool(known, true);
+        ui.layout([1280, 720]);
+        host.selection = (1, 3);
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert_eq!(host.focuses, 2);
+        assert_eq!((host.text[0].as_str(), host.selection), ("adam", (1, 3)));
+        assert_eq!(ui.edit_value(), Some(("adam", 1..3)));
+    }
+
+    #[test]
+    fn a_password_filled_while_its_field_is_hidden_waits_for_it() {
+        let doc = SIGN_IN.replace(r#""bind":"pass""#, r#""bind":"pass","visible":"known""#);
+        // What happens to the form before the field shows again.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            KeepsEditing,
+            StopsEditing,
+            /// The keyboard went before the password came.
+            StoppedEditing,
+            EditsThePassword,
+            Closes,
+        }
+        use Then::*;
+        for then in [
+            KeepsEditing,
+            StopsEditing,
+            StoppedEditing,
+            EditsThePassword,
+            Closes,
+        ] {
+            let (mut ui, screen, mut input) = form(&doc);
+            let known = ui.model().find("known").unwrap();
+            let mut ime = HostIme::default();
+            let mut host = Fake::default();
+            let filled = std::cell::Cell::new(false);
+            let mut show = |ui: &mut Ui, host: &mut Fake, shown: bool| {
+                ui.model().set_bool(known, shown);
+                ui.layout([1280, 720]);
+                if shown && filled.get() && then == EditsThePassword {
+                    ui.focus(ui.node(screen, "pass").unwrap());
+                }
+                ime.sync(ui, &mut input, host);
+            };
+            ui.model().set_bool(known, true);
+            ui.layout([1280, 720]);
+            ui.focus(ui.node(screen, "user").unwrap());
+            show(&mut ui, &mut host, true);
+            show(&mut ui, &mut host, false);
+            if then == StoppedEditing {
+                ui.end_editing();
+                show(&mut ui, &mut host, false);
+            }
+            fill(&mut host, true, "player", "hunter2");
+            filled.set(true);
+            show(&mut ui, &mut host, false);
+            assert_eq!(values(&mut ui), ["player", ""], "{then:?}");
+            if then == StopsEditing {
+                ui.end_editing();
+            }
+            if then == Closes {
+                ui.pop(crate::LayerName::Menu);
+            }
+            for _ in 0..3 {
+                show(&mut ui, &mut host, false);
+            }
+            if then == Closes {
+                ui.push(screen);
+            }
+            for _ in 0..2 {
+                show(&mut ui, &mut host, true);
+            }
+            let pass = if then == Closes { "" } else { "hunter2" };
+            assert_eq!(values(&mut ui), ["player", pass], "{then:?}");
+            if then == KeepsEditing {
+                assert_eq!(host.text, ["player", "hunter2"]);
+            }
+            // It is filled once: the game may clear the field.
+            let slot = ui.model().find("pass").unwrap();
+            ui.model().set_text(slot, "");
+            show(&mut ui, &mut host, true);
+            assert_eq!(values(&mut ui)[1], "", "{then:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_partner_waits_until_the_input_method_has_finished() {
+        let doc = SIGN_IN.replace(r#""bind":"pass""#, r#""bind":"pass","visible":"known""#);
+        let (mut ui, screen, mut input) = form(&doc);
+        let known = ui.model().find("known").unwrap();
+        ui.layout([1280, 720]);
+        let mut ime = HostIme::default();
+        let mut host = Fake::default();
+        ui.focus(ui.node(screen, "user").unwrap());
+        ime.sync(&mut ui, &mut input, &mut host);
+        ui.model().set_bool(known, true);
+        ui.layout([1280, 720]);
+        host.composes = true;
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert_eq!(host.focuses, 1);
+        host.composes = false;
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert_eq!(host.focuses, 2);
     }
 
     #[test]

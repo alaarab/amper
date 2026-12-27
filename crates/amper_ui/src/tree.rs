@@ -1659,6 +1659,9 @@ struct Placed {
     mask: Option<Mask>,
     /// How many of the elements that follow are inside this one.
     inside: usize,
+    /// The nearest scroll container around it: its instance, and its place among all elements as
+    /// they were laid out. That place is wrong once a screen before it is gone.
+    scroll: Option<(usize, usize)>,
 }
 
 /// Something a finger can land on, copied out of the layout for a browser event that comes
@@ -1829,6 +1832,7 @@ impl Placement<'_> {
                 .or_else(|| spec.visual.explicit_colour.then_some(spec.visual.colour))
                 .or(parent.foreground),
             inside: 0,
+            scroll: parent.scroll,
         };
         let slot = self.out.len();
         // Keep the high-water capacity across frames, including newly expanded rows.
@@ -1848,6 +1852,7 @@ impl Placement<'_> {
                 .clamp(0.0, (content - layout.size.height).max(0.0));
             offset.y = -scroll * scale;
             child.clip = child.clip.intersect(child.rotation.bounds(rect));
+            child.scroll = Some((i, slot));
         }
         for place in instance.children.clone() {
             self.walk(screen, screen.dom.children[place], child, offset);
@@ -1877,6 +1882,19 @@ struct ScrollDrag {
     /// `None` for a mouse. For a finger, whether it scrolls: it does not until it has moved
     /// further than a tap may, unless the list was still coasting.
     finger: Option<bool>,
+    /// Where such a finger first was further away than a tap may go.
+    left: Option<Vec2>,
+}
+
+/// The finger that moves the pointer.
+#[derive(Clone, Copy)]
+struct Finger {
+    /// Where it went down.
+    start: Vec2,
+    /// Whether it has moved further than a tap may.
+    dragged: bool,
+    /// Whether it is so far away now.
+    away: bool,
 }
 
 /// Loaded screens and the retained UI runtime. Load a screen, push it on a layer, feed input
@@ -1904,6 +1922,8 @@ pub struct Ui {
     #[cfg(feature = "dev")]
     previews: Vec<crate::draw::Instance>,
     placed: Vec<Placed>,
+    #[cfg(test)]
+    pub(crate) placed_looked_at: std::cell::Cell<usize>,
     /// Scrollbars waiting for their content to be painted, each with the place in its screen
     /// where that content ends.
     scrollbars: Vec<(usize, Placed)>,
@@ -1947,9 +1967,8 @@ pub struct Ui {
     touched: Option<Vec2>,
     pointer_captured: bool,
     scroll_drag: Option<ScrollDrag>,
-    /// The finger that moves the pointer this frame, if it is one: where it went down, and
-    /// whether it has moved further than a tap may.
-    finger: Option<(Vec2, bool)>,
+    /// The finger that moves the pointer this frame, if it is one.
+    finger: Option<Finger>,
     stats: UiStats,
     /// The inspector overlay, while a game has it on.
     #[cfg(feature = "dev")]
@@ -1984,6 +2003,8 @@ impl Default for Ui {
             #[cfg(feature = "dev")]
             previews: Vec::new(),
             placed: Vec::with_capacity(8192),
+            #[cfg(test)]
+            placed_looked_at: Default::default(),
             scrollbars: Vec::new(),
             renderer: None,
             target: wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -2139,6 +2160,25 @@ impl Ui {
             .as_deref()
             .and_then(|name| screen.named(name, class))
             .map(|i| screen.dom.instances[i].id);
+        // A press on the old screen ends here: the new one may have another widget in its place,
+        // and after a live reload under the same id.
+        let old = self.screens.get_index_of(&name);
+        let on_old = |node: NodeRef| {
+            old.and_then(|index| self.screens.get_index(index))
+                .is_some_and(|(_, old)| old.dom.instances.iter().any(|i| i.id == node))
+        };
+        let held_on_old = self.held.is_some_and(|p| old == Some(p.screen.0 as usize));
+        let pressed = self.pressed.filter(|&node| held_on_old || on_old(node));
+        if self.scroll_drag.is_some_and(|drag| on_old(drag.node)) {
+            self.scroll_drag = None;
+        }
+        if let Some(pressed) = pressed {
+            self.pressed = None;
+            self.focus_on_lift = false;
+            if let Some(held) = self.held.take() {
+                self.widget_input(held, pressed, &UiInput::PointerLeft);
+            }
+        }
         let (index, _) = self.screens.insert_full(name, screen);
         let id = ScreenId(index as u32);
         self.placed.retain(|node| node.screen != id);
@@ -2368,6 +2408,11 @@ impl Ui {
             blocked,
             reduced,
         });
+        if duration > 0. && blocked {
+            // The transition can be over before the next frame hands these on.
+            self.access_requests
+                .retain(|request| request.action == accesskit::Action::Focus);
+        }
         if duration > 0. && (blocked || exit) {
             self.end_press();
             self.hover = None;
@@ -2391,7 +2436,7 @@ impl Ui {
         self.screen(id).is_none_or(|s| s.playback.is_none())
     }
 
-    fn blocked(&self) -> bool {
+    pub(crate) fn blocked(&self) -> bool {
         self.stack
             .iter()
             .any(|&id| self.screen(id).unwrap().playback.is_some_and(|p| p.blocked))
@@ -2658,6 +2703,20 @@ impl Ui {
         Draw2d {
             quads: &mut self.immediate,
         }
+    }
+
+    /// Drops the quads, rich text and world UI queued for this frame. The client calls it in a
+    /// frame that draws no UI, so that nothing piles up until the next one that does.
+    pub fn discard_immediate(&mut self) {
+        self.world.discard_immediate();
+        self.discard_queued();
+    }
+
+    fn discard_queued(&mut self) {
+        self.immediate.clear();
+        self.text.discard_rich();
+        #[cfg(feature = "dev")]
+        self.previews.clear();
     }
 
     /// The player's saved UI scale. The client applies it every frame.
@@ -3080,6 +3139,7 @@ impl Ui {
                 foreground: None,
                 mask: None,
                 inside: 0,
+                scroll: None,
             };
             let focus = screen.focus;
             let entering = screen.playback.is_some_and(|play| !play.exit);
@@ -3146,6 +3206,7 @@ impl Ui {
             self.world_range = 0..0;
             self.ui_range = 0..0;
             self.paint.clear();
+            self.discard_queued();
             self.stats = UiStats::default();
             return;
         }
@@ -3925,7 +3986,11 @@ impl Ui {
 
     /// Where instance `i` of a screen was placed.
     fn placed_instance(&self, screen: ScreenId, i: usize) -> Option<&Placed> {
-        self.placed.iter().find(|p| p.screen == screen && p.i == i)
+        self.placed.iter().find(|p| {
+            #[cfg(test)]
+            self.placed_looked_at.update(|count| count + 1);
+            p.screen == screen && p.i == i
+        })
     }
 
     fn instance(&self, p: Placed) -> &Instance {
@@ -3954,13 +4019,18 @@ impl Ui {
 
     /// Placed scroll containers around `p`, nearest first.
     fn scroll_ancestors(&self, p: Placed) -> impl Iterator<Item = Placed> + '_ {
-        let instances = &self.screen(p.screen).unwrap().dom.instances;
-        std::iter::successors(instances[p.i].parent, |&i| instances[i].parent).filter_map(
-            move |i| {
-                let ancestor = *self.placed_instance(p.screen, i)?;
-                self.spec(ancestor).kind.scrolls().then_some(ancestor)
-            },
-        )
+        let around = |p: &Placed| {
+            let (i, place) = p.scroll?;
+            // Every control of a long list asks, so look at its place first.
+            #[cfg(test)]
+            self.placed_looked_at.update(|count| count + 1);
+            self.placed
+                .get(place)
+                .filter(|at| at.screen == p.screen && at.i == i)
+                .or_else(|| self.placed_instance(p.screen, i))
+                .copied()
+        };
+        std::iter::successors(around(&p), around)
     }
 
     /// The nearest list still coasting visibly, `p` itself or one around it.
@@ -4257,6 +4327,15 @@ impl Ui {
                     )
                 })
             })
+    }
+
+    /// Whether `node` belongs to a screen that is open, shown or not.
+    #[cfg(any(test, target_os = "ios"))]
+    pub(crate) fn on_stack(&self, node: NodeRef) -> bool {
+        self.stack.iter().any(|&id| {
+            let screen = self.screen(id).unwrap();
+            !self.exiting(id) && screen.dom.instances.iter().any(|i| i.id == node)
+        })
     }
 
     /// Input uses the last placement, but the model may already have dropped its row.
@@ -4707,7 +4786,21 @@ impl Ui {
 
     /// The finger that moves the pointer this frame, before the frame's pointer events.
     pub(crate) fn set_finger(&mut self, finger: Option<&amper_input::TouchPoint>) {
-        self.finger = finger.map(|finger| (finger.start, finger.dragged));
+        self.finger = finger.map(|finger| Finger {
+            start: finger.start,
+            dragged: finger.dragged,
+            away: finger.delta().length() > amper_input::DRAG_SLOP,
+        });
+    }
+
+    /// A place the finger passed since the last frame. The pointer skips it, but a finger that
+    /// set out along the list has scrolled, wherever it is by the end of the frame.
+    pub(crate) fn finger_passed(&mut self, finger: &amper_input::TouchPoint) {
+        if let Some(drag) = &mut self.scroll_drag
+            && finger.dragged
+        {
+            drag.left.get_or_insert(finger.position);
+        }
     }
 
     /// Decides what a finger on a list does once it has moved further than a tap: along the
@@ -4716,18 +4809,24 @@ impl Ui {
         let Some(drag) = self.scroll_drag.filter(|drag| drag.finger == Some(false)) else {
             return;
         };
-        let Some((p, (start, dragged))) = self.placed_node(drag.node).zip(self.finger) else {
+        let Some((p, finger)) = self.placed_node(drag.node).zip(self.finger) else {
             return;
         };
         let at = p.rotation.inverse(point);
-        if !dragged {
+        if !finger.dragged {
             // The list starts to move from here, without a jump.
             self.scroll_drag = Some(ScrollDrag { y: at.y, ..drag });
             return;
         }
-        let moved = (at - p.rotation.inverse(start)).abs();
+        let start = p.rotation.inverse(finger.start);
+        let along = |place: Vec2| {
+            let moved = (p.rotation.inverse(place) - start).abs();
+            moved.y > moved.x
+        };
+        // Near its start, the way it has gone says nothing.
+        let scrolls = finger.away && along(point) || drag.left.is_some_and(along);
         self.scroll_drag = None;
-        if moved.y > moved.x {
+        if scrolls {
             self.end_press();
             self.pressed = Some(drag.node);
             self.scroll_drag = Some(ScrollDrag {
@@ -4735,6 +4834,27 @@ impl Ui {
                 ..drag
             });
         }
+    }
+
+    /// Moves the pointer to where it lifts. That is where its last move was, unless the lift shares
+    /// a frame with that move, and a list goes on with the speed the move gave it. A pointer
+    /// that has rested for a frame has stopped the list before.
+    pub(crate) fn input_at_lift(&mut self, event: UiInput) -> bool {
+        let dragged = self
+            .scroll_drag
+            .filter(|drag| drag.finger != Some(false))
+            .and_then(|drag| Some((self.placed_node(drag.node)?, drag.y)))
+            .filter(|(list, y)| {
+                // Only the way along the list counts. The rest is rounding on a turned one.
+                matches!(event, UiInput::Pointer(point)
+                    if (list.rotation.inverse(point).y - y).abs() < 0.01)
+            })
+            .map(|(list, _)| (list, self.instance(list).velocity));
+        let consumed = self.input(event);
+        if let Some((list, velocity)) = dragged {
+            self.screen_mut(list.screen).dom.instances[list.i].velocity = velocity;
+        }
+        consumed
     }
 
     fn fling(&mut self, p: Placed, pixels: f32, speed: f32) {
@@ -4875,6 +4995,7 @@ impl Ui {
                         node,
                         y: list.rotation.inverse(self.pointer.unwrap()).y,
                         finger: Some(true),
+                        left: None,
                     });
                     return true;
                 }
@@ -4903,6 +5024,7 @@ impl Ui {
                         node: self.instance(container).id,
                         y: container.rotation.inverse(self.pointer.unwrap()).y,
                         finger: self.finger.map(|_| false),
+                        left: None,
                     });
                 }
                 if p.enabled {
@@ -6269,6 +6391,23 @@ mod skin_tests {
         assert_eq!(rect(&ui, id, "end").max().y, 100.);
         frame(&mut ui, 1.1);
         assert_eq!(ui.hit(Vec2::new(50., 75.)), Some(end));
+    }
+
+    #[test]
+    fn a_window_without_a_size_keeps_nothing_for_later() {
+        let (mut ui, _) = fixture(r#"{"box":{}}"#);
+        let mut text = crate::RichText::new("news", "body", 20);
+        for _ in 0..3 {
+            ui.immediate().quads.push(Quad {
+                at: Vec2::ZERO,
+                size: Vec2::ONE,
+                color: [1.; 3],
+            });
+            ui.rich_text(&mut text, Rect::new(Vec2::ZERO, Vec2::splat(200.)), 0.);
+            ui.compose([0, 0], Mat4::IDENTITY);
+        }
+        frame(&mut ui, 0.);
+        assert_eq!(ui.stats().quads, 0);
     }
 
     #[test]

@@ -32,7 +32,8 @@
    being chosen, on a create-account form). A field with `"password": true`
    and no `autofill` counts as `"password"`; `"off"` opts a masked field out,
    such as a PIN. On iOS a username field and a password field on the same
-   screen form one sign-in form, so AutoFill fills both at once.
+   screen form one sign-in form, so AutoFill fills both at once. A field that
+   appears while the other one is edited joins the form.
    On iPhone and iPad, a `"new_password"` field stops being edited when the game goes to
    the background. It keeps its text, and a tap opens the keyboard again.
 7. Try the field on a touch screen. The on-screen keyboard opens with the field
