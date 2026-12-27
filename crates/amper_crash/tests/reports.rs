@@ -163,3 +163,35 @@ fn replacement_after_approval_is_not_sent() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_review_goes_on_when_a_report_was_decided_elsewhere() {
+    use amper_crash::consent::Review;
+    let (dir, inbox) = setup("two-reviews");
+    let report = |n: u32| dir.join(format!("{}-1-2-{n}.panic", "a".repeat(64)));
+    for n in [1, 2] {
+        fs::write(report(n), "trace").unwrap();
+    }
+    let mut review = Review::new(&inbox, None).unwrap();
+    // The other copy of the game shows the same report first.
+    inbox.decide(&report(2), Choice::Delete, None).unwrap();
+    let ctx = egui::Context::default();
+    let mut done = false;
+    for frame in 0..8 {
+        let mut input = egui::RawInput::default();
+        // Escape means later.
+        if frame % 2 == 1 {
+            input.events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let _ = ctx.run(input, |ctx| done = review.show(ctx, &inbox).unwrap());
+    }
+    assert!(done);
+    assert_eq!(inbox.pending().unwrap(), [report(1)]);
+    fs::remove_dir_all(dir).unwrap();
+}

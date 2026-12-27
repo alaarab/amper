@@ -87,8 +87,17 @@ impl Review {
             };
             if let Some(choice) = dialog(ctx, dest.map_or("", crate::Destination::url), kind, *size)
             {
-                inbox.reviewed(path, choice, dest, digest.as_deref())?;
-                self.reports.pop();
+                // Another review, as in a second copy of the game, may have decided it already.
+                let gone = || matches!(path.try_exists(), Ok(false));
+                let decided = if gone() {
+                    Ok(())
+                } else {
+                    inbox.reviewed(path, choice, dest, digest.as_deref())
+                };
+                if decided.is_ok() || gone() {
+                    self.reports.pop();
+                }
+                decided?;
             }
         }
         Ok(self.reports.is_empty())

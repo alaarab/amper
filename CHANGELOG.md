@@ -28,6 +28,8 @@ change a JSON key.
 - When a release puts a file in the place of a directory, files of the player's own in that directory are now kept in
   `<name>.update-kept` (`amper_update::KEPT_SUFFIX`), and the old release's files in it are deleted. All of them used to
   stay in a hidden backup, and after a few such changes the update failed.
+- The review of crash reports goes on when a report is no longer there, because another copy of the game decided it. It
+  used to return an error for every later choice.
 
 ## [0.3.29] - 2026-12-26
 
