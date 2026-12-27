@@ -518,10 +518,9 @@ pub(super) fn apply_with_snapshot(
             window.set_outer_position(position);
         } else if status.placement
             && position.is_none()
-            && let Some(index) = fitted.display.monitor
-            && Some(index) != current
+            && let Some([x, y]) =
+                outputs::chosen_position(&fitted.display, &status.outputs, current, size)
         {
-            let [x, y] = outputs::centered(&status.outputs[index], size);
             window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
         }
     }
