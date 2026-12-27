@@ -21,6 +21,7 @@ change a JSON key.
 - A finger or key held while the app goes to the background no longer stays held after the player comes back.
 - On an iPhone or iPad with "Prefer Cross-Fade Transitions", or with a floating iPad keyboard, closing or moving the
   keyboard no longer makes the whole screen count as covered.
+- An iPhone or iPad game shows its window again when iOS disconnects its scene in the background and connects a new one.
 
 ## [0.3.29] - 2026-12-26
 

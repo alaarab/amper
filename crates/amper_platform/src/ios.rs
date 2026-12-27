@@ -29,10 +29,8 @@ mod scene {
     use std::cell::RefCell;
 
     thread_local! {
-        /// The connected window scene, once UIKit has connected it.
-        static SCENE: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
-        /// Winit windows created before the scene connected.
-        static WAITING: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
+        /// The connected window scene and the winit windows, both on the main thread.
+        static STAGE: RefCell<super::Stage<Retained<AnyObject>>> = RefCell::default();
     }
 
     define_class!(
@@ -52,10 +50,10 @@ mod scene {
                 else {
                     return;
                 };
-                for window in WAITING.with_borrow_mut(std::mem::take) {
+                // Showing a window calls back into winit, so nothing stays borrowed.
+                for window in STAGE.with_borrow_mut(|stage| stage.connected(scene.clone())) {
                     show(&window, &scene);
                 }
-                SCENE.with_borrow_mut(|slot| *slot = Some(scene));
             }
         }
     );
@@ -134,10 +132,42 @@ mod scene {
                 let _: () = msg_send![view, setBackgroundColor: color];
             }
         }
-        match SCENE.with_borrow(Clone::clone) {
-            Some(scene) => show(&window, &scene),
-            None => WAITING.with_borrow_mut(|waiting| waiting.push(window)),
+        if let Some(scene) = STAGE.with_borrow_mut(|stage| stage.created(window.clone())) {
+            show(&window, &scene);
         }
+    }
+}
+
+/// The window scene and the windows that belong in it, whichever comes first.
+#[cfg(any(target_os = "ios", test))]
+struct Stage<T> {
+    scene: Option<T>,
+    windows: Vec<T>,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl<T> Default for Stage<T> {
+    fn default() -> Self {
+        Self {
+            scene: None,
+            windows: Vec::new(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl<T: Clone> Stage<T> {
+    /// UIKit connected `scene`. Returns the windows to show in it: all, since it can drop the
+    /// scene of an app in the background and connect another when the player comes back.
+    fn connected(&mut self, scene: T) -> Vec<T> {
+        self.scene = Some(scene);
+        self.windows.clone()
+    }
+
+    /// The app made `window`. Returns the scene to show it in, if one is connected.
+    fn created(&mut self, window: T) -> Option<T> {
+        self.windows.push(window);
+        self.scene.clone()
     }
 }
 
@@ -977,6 +1007,19 @@ mod tests {
         assert_eq!(keyboard_cover(300., 250., 1024.), 0., "floating");
         // The bar over a hardware keyboard reaches below the screen.
         assert_eq!(keyboard_cover(969., 400., 1024.), 55.);
+    }
+
+    #[test]
+    fn a_scene_connected_again_gets_the_window_back() {
+        let mut stage = Stage::default();
+        assert_eq!(stage.created("window"), None);
+        assert_eq!(stage.connected("scene"), ["window"]);
+        // UIKit drops the scene of an app in the background and connects another later.
+        assert_eq!(stage.connected("next scene"), ["window"]);
+        let mut stage = Stage::default();
+        assert!(stage.connected("scene").is_empty());
+        assert_eq!(stage.created("window"), Some("scene"));
+        assert_eq!(stage.connected("next scene"), ["window"]);
     }
 
     #[test]
