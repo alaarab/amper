@@ -290,6 +290,10 @@ alone for unknown totals. Keep the overlay until InMatch. Give each wait a
 countdown from your clock, or pass `Duration::MAX` for an open-ended lobby.
 On Error keep the reason visible and stop driving that attempt.
 
+If the connection closes in the same poll as Welcome, the close reason wins.
+A blocking `Join::wait` returns `JoinError::Protocol` if the buffer fills
+before Welcome, even with an unlimited wait.
+
 When both players are ready, forward join progress to `Flow::observe`. Keep the assigned seat in the session.
 
 ## The networked example: `net_game`
