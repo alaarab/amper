@@ -606,20 +606,53 @@ async fn a_silent_tcp_address_does_not_keep_the_next_from_being_dialled() {
     }
     let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = server.local_addr().unwrap();
-    let until = time::Instant::now() + super::HANDSHAKE_TIMEOUT;
-    let opened = timeout(
-        super::HANDSHAKE_TIMEOUT / 2,
-        super::client::dial_tcp(&[silent, address], until),
-    )
-    .await
-    .expect("the server's address is dialled while the first is silent");
+    let dial = |addresses: Vec<SocketAddr>| async move {
+        let until = time::Instant::now() + super::HANDSHAKE_TIMEOUT;
+        let open = |socket| std::future::ready(Ok(socket));
+        let same = std::convert::identity;
+        super::client::dial_tcp(&addresses, until, open, same, |_| false).await
+    };
+    let opened = timeout(super::HANDSHAKE_TIMEOUT / 2, dial(vec![silent, address]))
+        .await
+        .expect("the server's address is dialled while the first is silent");
     assert_eq!(opened.unwrap().peer_addr().unwrap(), address);
 
     drop(server);
-    let refused = super::client::dial_tcp(&[address], until)
-        .await
-        .unwrap_err();
+    let refused = dial(vec![address]).await.unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+}
+
+/// A dead gateway can take the TCP connection and say nothing after it.
+#[tokio::test]
+async fn an_address_that_never_answers_tls_does_not_keep_the_next_from_being_dialled() {
+    let mut settings = config(CertificateConfig::dev());
+    settings.files = Some(FileRoutes::new(|_| {
+        Some(FileReply::Bytes {
+            body: b"hi".to_vec(),
+            content_type: "text/plain",
+        })
+    }));
+    let mut server = QuicServer::bind(settings).unwrap();
+    let pin = server.cert_hash().unwrap();
+    // The system takes the connections of a listener that nobody asks for them.
+    let mute = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addresses = vec![mute.local_addr().unwrap(), server.local_addr()];
+    let authority = nat64::tests::localhost_at(addresses);
+    let mut dial = ConnectConfig::new(&authority);
+    dial.cert_hash = Some(pin);
+    let mut client = connect_websocket(&dial);
+    open(&mut client, TransportKind::WebSocket).await;
+    join(&mut server, &mut client).await;
+    let get = |pin| {
+        let authority = authority.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut body = Vec::new();
+            https_get(&authority, pin, "/hello", 16, &mut body).map(|_| body)
+        })
+    };
+    assert_eq!(get(pin).await.unwrap().unwrap(), b"hi");
+    let refused = get([7; 32]).await.unwrap();
+    assert!(matches!(refused, Err(FetchError::Pin)), "{refused:?}");
 }
 
 /// A caller inside a runtime blocks its thread, but it gets the file, and its writer's error.

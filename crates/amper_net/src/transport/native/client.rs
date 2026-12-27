@@ -353,13 +353,35 @@ pub(super) async fn wt_connect(
     Ok((Client::new(endpoint, config), session))
 }
 
-/// A TCP connection to the first of `addresses` that answers, see [dial_first].
-pub(super) async fn dial_tcp(
+/// What `open` makes of a TCP connection to the first of `addresses` where it gets an answer,
+/// see [dial_first]. Something that takes the connection and then stays silent has not answered.
+pub(super) async fn dial_tcp<T, E, F>(
     addresses: &[SocketAddr],
     until: time::Instant,
-) -> io::Result<TcpStream> {
-    let dial = |address| Ok(TcpStream::connect(address));
-    dial_first(addresses, until, dial, std::convert::identity, |_| false).await
+    open: impl Fn(TcpStream) -> F + Clone + Send + 'static,
+    failed: impl Fn(io::Error) -> E + Copy + Send + 'static,
+    last: impl Fn(&E) -> bool,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    F: Future<Output = Result<T, E>> + Send + 'static,
+{
+    let dial = |address| {
+        let open = open.clone();
+        Ok(async move {
+            let socket = TcpStream::connect(address).await.map_err(failed)?;
+            socket.set_nodelay(true).map_err(failed)?;
+            open(socket).await
+        })
+    };
+    dial_first(addresses, until, dial, failed, last).await
+}
+
+/// Whether TLS failed on the server's certificate.
+pub(super) fn certificate_refused(error: &io::Error) -> bool {
+    let tls = error.get_ref().and_then(|error| error.downcast_ref());
+    matches!(tls, Some(rustls::Error::InvalidCertificate(_)))
 }
 
 /// How long one address may take before the next is dialled beside it. Less when many addresses
@@ -485,14 +507,23 @@ async fn dial_ws(config: &ConnectConfig) -> Result<WebSocket, DialFailure> {
     if addresses.is_empty() {
         return Err(DialFailure::Dns);
     }
-    let socket = dial_tcp(&addresses, until)
+    let open = move |socket| {
+        let (request, connector) = (request.clone(), connector.clone());
+        async move {
+            let config = Some(ws::config());
+            client_async_tls_with_config(request, socket, config, connector)
+                .await
+                .map(|(socket, _)| socket)
+        }
+    };
+    // A server that refuses the request has answered.
+    let last = |error: &WsError| match error {
+        WsError::Io(error) => certificate_refused(error),
+        _ => true,
+    };
+    dial_tcp(&addresses, until, open, WsError::Io, last)
         .await
-        .map_err(|error| ws_failure(WsError::Io(error), pinned))?;
-    socket.set_nodelay(true).map_err(|_| DialFailure::Other)?;
-    let (socket, _) = client_async_tls_with_config(request, socket, Some(ws::config()), connector)
-        .await
-        .map_err(|error| ws_failure(error, pinned))?;
-    Ok(socket)
+        .map_err(|error| ws_failure(error, pinned))
 }
 
 #[derive(Debug)]

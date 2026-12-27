@@ -5,7 +5,8 @@
 use super::{
     OFFSET_QUERY, TransportKind,
     client::{
-        dev_pin_tls, dial_tcp, parse_url, preferred, remember, wt_client, wt_connect, wt_failure,
+        certificate_refused, dev_pin_tls, dial_tcp, parse_url, preferred, remember, wt_client,
+        wt_connect, wt_failure,
     },
     fallback, header, nat64,
 };
@@ -432,9 +433,11 @@ async fn get(
     let name = ServerName::try_from(host.to_owned()).map_err(|_| bad_address())?;
     let until = Instant::now() + CONNECT;
     let connect = async {
-        let tcp = dial_tcp(&nat64::lookup(host, port).await?, until).await?;
-        tcp.set_nodelay(true)?;
-        TlsConnector::from(Arc::new(tls)).connect(name, tcp).await
+        let addresses = nat64::lookup(host, port).await?;
+        let connector = TlsConnector::from(Arc::new(tls));
+        let open = move |tcp| connector.connect(name.clone(), tcp);
+        let same = std::convert::identity;
+        dial_tcp(&addresses, until, open, same, certificate_refused).await
     };
     let mut stream = timeout(CONNECT, connect)
         .await
