@@ -5,6 +5,16 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Added
+
+- `amper_update::SideFile` signs a small extra file for a release, such as a list of servers, with the release key, and
+  checks it in the game. `HttpSource::side_file` fetches it, and `SideFile::fetch` does so with your own transport. An
+  older copy is refused. The answer tells a new file, an unchanged one, a missing one, an unreachable host and a refused
+  file apart. See "Publish a small file beside the release" on the self-update page. Nothing changes for a game that
+  does not use it.
+
 ## [0.3.29] - 2026-12-26
 
 One fix for the start of a game.
