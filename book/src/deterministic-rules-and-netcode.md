@@ -217,6 +217,7 @@ should see, and `PredictReplication` for the client half that maps a view back i
 native client speaks both; a browser uses `web-transport-wasm` or the page's `WebSocket`. Both sides are polled,
 never awaited, from the thread that owns the game. IO runs on a separate task or thread and meets the poller
 through bounded queues. `amper_net::transport::MemServer` provides an in-process transport for practice and tests.
+Keep advancing its clock after a server close so clients can receive any delayed frames and the close reason.
 When a sender reaches a control budget, later control frames wait behind that frame, even across a
 long gap between polls. A normal close follows the queued frames.
 
