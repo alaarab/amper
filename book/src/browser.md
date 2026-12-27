@@ -224,6 +224,7 @@ downloads only after successful scene presentation with pipelines warm.
 Skipped frames and loading UI cannot open the queue. Each pack opens once.
 
 The queue starts one request per presented scene frame with up to two active.
+Releasing a file ends its download and gives its place to the next one.
 Larger priorities go first across eligible packs. Equal priorities follow
 declaration order. Use the near ID until `model_complete(far)`, then select
 the far ID when appropriate. Register custom materials for both IDs. Standalone
