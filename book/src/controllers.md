@@ -83,6 +83,9 @@ recover the same way. A device class the player cleared stays empty.
 
 ## Recognize touches
 
+Call `input.set_touch_controls(None)` to remove the on-screen controls. This releases their held
+actions and stops checking the action map for touch controls each frame. Free touches still produce gestures.
+
 1. Choose one gesture API for each interaction. The frame list from `Input::gestures` also reports single taps and pinches. Keep an `amper_input::gestures::Recognizer::default()`. Forward free touches to `feed(id, phase, logical_position, seconds, emit)`. Use logical pixels and a monotonic clock.
 2. Call `advance(seconds, emit)` each frame for stationary long presses. Call `cancel()` on focus loss.
 3. The first tap fires immediately. A second tap within 320 ms and 24 pixels emits a double tap. A swipe travels at least 48 pixels within half a second. Pinch and clockwise rotation share the pair's starting vector. Apply both to the original transform.

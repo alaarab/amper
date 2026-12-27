@@ -260,6 +260,29 @@ fn a_button_control_presses_and_releases_its_action() {
 }
 
 #[test]
+fn removing_touch_controls_releases_once_and_leaves_gestures_working() {
+    let mut input = actions();
+    let jump = input.action("jump");
+    let mut controls = TouchControls::new();
+    let point = at(100.0, 100.0);
+    controls.button(jump, ControlArea::circle(point, 40.0));
+    input.set_touch_controls(Some(controls));
+    input.queue_touch(1, TouchPhase::Started, point);
+    frame(&mut input, 0.0);
+    assert!(input.state().held(jump));
+
+    input.set_touch_controls(None);
+    frame(&mut input, 0.1);
+    assert_eq!(input.state().released(jump), 1);
+    input.queue_touch(1, TouchPhase::Ended, point);
+    input.queue_touch(2, TouchPhase::Started, point);
+    input.queue_touch(2, TouchPhase::Ended, point);
+    frame(&mut input, 0.2);
+    assert_eq!(input.state().released(jump), 0);
+    assert!(matches!(input.gestures(), [Gesture::Tap { id: 2, .. }]));
+}
+
+#[test]
 fn a_tap_on_a_button_control_presses_and_releases_within_one_frame() {
     let mut input = actions();
     let jump = input.action("jump");
