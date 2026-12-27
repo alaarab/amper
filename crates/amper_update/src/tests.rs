@@ -637,6 +637,71 @@ fn an_update_stopped_at_any_step_is_repaired_at_the_next_start() {
 }
 
 #[test]
+fn recovery_preserves_a_replacement_at_a_dropped_path() {
+    let (v1, _) = release(&[("a.pak", "old"), ("maps/one", "gone")], "v1");
+    let (v2, _) = release(&[("a.pak", "new")], "v2");
+    let (install, remote, plan) = ready_to_swap(&v1.0, &Release::new(&v2.0));
+    let dir = &install.0;
+    let swap = Swap::begin(dir, &remote, &plan, None, false, &mut || Ok(())).unwrap();
+    swap.place(dir, &mut || Ok(())).unwrap();
+    let dropped = dir.join("maps/one");
+    let result = swap.finish(dir, &mut || {
+        if dropped.exists() {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::Interrupted.into())
+        }
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert!(dir.join(JOURNAL).exists());
+    install.write("maps/one", "mine");
+    recover(dir).unwrap();
+    recover(dir).unwrap();
+    assert_eq!(install.read("maps/one"), "mine");
+}
+
+#[test]
+fn recovery_preserves_a_replacement_at_a_planned_new_path() {
+    let (v1, _) = release(&[("game.exe", "old")], "v1");
+    let (v2, _) = release(&[("game.exe", "new"), ("maps/one", "data")], "v2");
+    for placed in [false, true] {
+        let (install, remote, plan) = ready_to_swap(&v1.0, &Release::new(&v2.0));
+        let dir = &install.0;
+        let swap =
+            Swap::begin(dir, &remote, &plan, Some("game.exe"), true, &mut || Ok(())).unwrap();
+        if placed {
+            swap.place(dir, &mut || Ok(())).unwrap();
+            assert_eq!(install.read("maps/one"), "data");
+        }
+        install.write("maps/one", "mine");
+        assert_eq!(undo_waiting(dir).unwrap(), Recovered::Undone);
+        assert_eq!(install.read("maps/one"), "mine");
+        assert_eq!(install.read("game.exe"), "old");
+    }
+}
+
+#[test]
+fn recovery_retries_when_all_preservation_names_are_taken() {
+    let (v1, _) = release(&[("maps/one", "one")], "v1");
+    let (v2, _) = release(&[("maps", "packed")], "v2");
+    let (install, remote, plan) = ready_to_swap(&v1.0, &Release::new(&v2.0));
+    let dir = &install.0;
+    install.write("maps/custom", "mine");
+    install.write("maps.update-kept", "taken");
+    for n in 1..1000 {
+        install.write(&format!("maps.{n}.update-kept"), "taken");
+    }
+    let swap = Swap::begin(dir, &remote, &plan, None, false, &mut || Ok(())).unwrap();
+    swap.place(dir, &mut || Ok(())).unwrap();
+    assert!(swap.finish(dir, &mut || Ok(())).is_err());
+    assert_eq!(install.read("maps.update-old/custom"), "mine");
+    fs::remove_file(dir.join("maps.update-kept")).unwrap();
+    recover(dir).unwrap();
+    assert_eq!(install.read("maps.update-kept/custom"), "mine");
+    assert!(!dir.join(JOURNAL).exists());
+}
+
+#[test]
 fn dropped_files_go_only_once_the_release_is_recorded() {
     let (v1, _) = release(&[("a.pak", "a1"), ("gone.map", "dropped")], "v1");
     let (v2, _) = release(&[("a.pak", "a2")], "v2");
