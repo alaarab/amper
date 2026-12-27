@@ -228,3 +228,19 @@ fn a_report_is_found_by_another_name_of_its_folder() {
     assert!(inbox.pending().unwrap().is_empty() && elsewhere.exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_report_whose_trace_cannot_be_deleted_stays_to_be_asked_about() {
+    let (dir, inbox) = setup("trace");
+    let report = dir.join(format!("{}-1-2-3.dmp", "a".repeat(64)));
+    fs::write(&report, "dump").unwrap();
+    // A directory cannot be deleted as a file.
+    let trace = report.with_extension("trace");
+    fs::create_dir(&trace).unwrap();
+    assert!(inbox.decide(&report, Choice::Delete, None).is_err());
+    assert!(report.exists());
+    fs::remove_dir(&trace).unwrap();
+    inbox.decide(&report, Choice::Delete, None).unwrap();
+    assert!(!report.exists());
+    fs::remove_dir_all(dir).unwrap();
+}

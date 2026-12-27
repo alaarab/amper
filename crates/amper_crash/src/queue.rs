@@ -186,9 +186,10 @@ impl Inbox {
         }
         match choice {
             Choice::Later => Ok(()),
+            // The trace first: if it cannot go, the report is still there to ask about.
             Choice::Delete => {
-                fs::remove_file(path)?;
-                remove_trace(path)
+                remove_trace(path)?;
+                fs::remove_file(path)
             }
             Choice::Send => {
                 if path.metadata()?.len() > LIMIT {
@@ -201,8 +202,8 @@ impl Inbox {
                     return Err(io::Error::other("report changed, review again"));
                 }
                 let name = path.file_name().unwrap().to_string_lossy();
-                fs::rename(path, dir.join(format!("{digest}_{name}")))?;
-                remove_trace(path)
+                remove_trace(path)?;
+                fs::rename(path, dir.join(format!("{digest}_{name}")))
             }
         }
     }
