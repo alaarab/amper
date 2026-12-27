@@ -29,6 +29,8 @@ change a JSON key.
   memory until its pack opened.
 - In the browser, a pack or a `.glb` may have a query in its address, such as `level.zpak?v=7`. The pack was read as a
   `.glb` and failed.
+- A window that gets no picture for two seconds while the graphics card has nothing to do is set up again once. It stayed
+  frozen until it was resized or minimized. A hidden window and a slow graphics card are left alone.
 
 ## [0.3.29] - 2026-12-26
 
