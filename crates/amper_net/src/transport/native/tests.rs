@@ -1110,7 +1110,8 @@ async fn a_file_is_read_whole_after_the_server_closed_its_session() {
         })
     }));
     let server = QuicServer::bind(listener).unwrap();
-    let client = super::client::wt_client(server.cert_hash()).unwrap();
+    let client =
+        web_transport_quinn::Client::from(super::client::wt_config(server.cert_hash()).unwrap());
     let url = format!("https://{}/file", server.local_addr());
     let url = super::client::parse_url(&url, |request| request.url).unwrap();
     let session = client.connect(url).await.unwrap();
@@ -1192,7 +1193,8 @@ async fn a_fetch_waits_out_a_server_busy_with_other_downloads() {
     let url = format!("https://{authority}/file");
     let mut held = Vec::new();
     for _ in 0..4 {
-        let client = super::client::wt_client(Some(pin)).unwrap();
+        let client =
+            web_transport_quinn::Client::from(super::client::wt_config(Some(pin)).unwrap());
         let url = super::client::parse_url(&url, |request| request.url).unwrap();
         let session = client.connect(url).await.unwrap();
         held.push((session.accept_uni().await.unwrap(), session, client));
@@ -1553,7 +1555,8 @@ async fn dropping_a_pem_server_closes_joined_sessions_with_the_shutdown_code() {
         listener.handshake_timeout = WAIT;
         let mut server = QuicServer::bind(listener).unwrap();
         let address = server.local_addr();
-        let client = client::wt_client(Some(pem.hash())).unwrap();
+        let client =
+            web_transport_quinn::Client::from(client::wt_config(Some(pem.hash())).unwrap());
         let url = client::parse_url(&format!("https://{address}{MATCH_PATH}"), |request| {
             request.url
         })
@@ -3245,4 +3248,158 @@ fn named_certificate_validation_and_dev_pin() {
     pem.replace();
     certs.reload_pem(false).unwrap();
     assert_eq!(certs.hash(), Some(pin));
+}
+
+/// A slow line between one client and a server: `delay` each way, the same for every datagram, so
+/// a handshake always takes the same steps. `lost` picks the datagrams that never arrive, by their
+/// number from 1 with both directions counted together.
+struct SlowLine {
+    address: SocketAddr,
+    relay: tokio::task::JoinHandle<()>,
+}
+
+/// As slow as a line with 100 ms and up to 60 ms of jitter gets.
+const SLOW: Duration = Duration::from_millis(160);
+
+impl SlowLine {
+    async fn new(
+        server: SocketAddr,
+        delay: Duration,
+        mut lost: impl FnMut(u64) -> bool + Send + 'static,
+    ) -> Self {
+        let any = (Ipv4Addr::LOCALHOST, 0);
+        let near = Arc::new(tokio::net::UdpSocket::bind(any).await.unwrap());
+        let far = Arc::new(tokio::net::UdpSocket::bind(any).await.unwrap());
+        far.connect(server).await.unwrap();
+        let address = near.local_addr().unwrap();
+        let relay = tokio::spawn(async move {
+            let (mut up, mut down) = ([0; 2048], [0; 2048]);
+            let mut client = None;
+            for number in 1.. {
+                let (to_server, body) = tokio::select! {
+                    Ok((len, from)) = near.recv_from(&mut up) => {
+                        client = Some(from);
+                        (true, up[..len].to_vec())
+                    }
+                    Ok(len) = far.recv(&mut down) => (false, down[..len].to_vec()),
+                };
+                if lost(number) {
+                    continue;
+                }
+                let (near, far) = (near.clone(), far.clone());
+                tokio::spawn(async move {
+                    // wall-clock: the line's delay
+                    sleep(delay).await;
+                    let _ = if to_server {
+                        far.send(&body).await
+                    } else {
+                        near.send_to(&body, client.expect("the client spoke first"))
+                            .await
+                    };
+                });
+            }
+        });
+        Self { address, relay }
+    }
+}
+
+impl Drop for SlowLine {
+    fn drop(&mut self) {
+        self.relay.abort();
+    }
+}
+
+/// QUIC knows nothing of the line yet when one of the first datagrams is lost, and takes a second
+/// to send it again. The join still fits, with the limits a game gets unless it changes them.
+#[tokio::test]
+async fn a_lost_early_datagram_does_not_end_the_join_on_a_slow_line() {
+    // The last one is too slow for a server that allows 2 s.
+    let slower = (Duration::from_millis(200), 4);
+    let lines = (1..=6).map(|lost| (SLOW, lost)).chain([slower]);
+    let joins = lines.map(async |(delay, lost)| {
+        let mut settings = config(CertificateConfig::dev());
+        settings.handshake_timeout =
+            ServerConfig::new(settings.bind, CertificateConfig::dev(), test_policy(&[]))
+                .handshake_timeout;
+        let mut server = QuicServer::bind(settings).unwrap();
+        let line = SlowLine::new(server.local_addr(), delay, move |number| number == lost).await;
+        let mut endpoint = ConnectConfig::new(line.address.to_string());
+        endpoint.cert_hash = server.cert_hash();
+        let mut client = connect_webtransport(&endpoint);
+        let failed = until(|| {
+            let mut closed = false;
+            client.poll(&mut |event| closed |= matches!(event, Received::Closed(_)));
+            (closed || client.is_open()).then_some(closed)
+        })
+        .await;
+        let report = client.connect_report();
+        assert!(!failed, "datagram {lost} was lost at {delay:?}: {report:?}");
+        join(&mut server, &mut client).await;
+        assert_eq!(server.admission_stats(), AdmissionStats::default());
+    });
+    futures_util::future::join_all(joins).await;
+}
+
+/// The server gives up while the QUIC handshake is unfinished (its answer was lost), and after it,
+/// before the match request. The client hears of both and does not wait for its own limit.
+#[tokio::test]
+async fn a_client_learns_that_the_server_gave_up_on_its_handshake() {
+    for lost in [Some(4), None] {
+        let mut settings = config(CertificateConfig::dev());
+        settings.handshake_timeout = Duration::from_millis(500);
+        let server = QuicServer::bind(settings).unwrap();
+        let line = SlowLine::new(server.local_addr(), SLOW, move |number| {
+            Some(number) == lost
+        })
+        .await;
+        let mut endpoint = ConnectConfig::new(line.address.to_string());
+        endpoint.cert_hash = server.cert_hash();
+        // wall-clock: the client's own limit is what must not end this
+        let begun = Instant::now();
+        let report = dial_report(&mut connect_webtransport(&endpoint)).await;
+        let took = begun.elapsed();
+        assert_eq!(
+            report.failed[0],
+            Some((
+                TransportKind::WebTransport,
+                crate::transport::DialFailure::TimedOut
+            )),
+            "lost {lost:?}"
+        );
+        assert!(took < CONNECT_TIMEOUT, "lost {lost:?}: took {took:?}");
+        assert_eq!(server.admission_stats().webtransport.handshake_timeouts, 1);
+    }
+}
+
+/// Clients that finish the QUIC handshake and never ask for a match lose their slots at the
+/// deadline, and are told so. Their IP can join again.
+#[tokio::test]
+async fn the_handshake_deadline_returns_a_stalled_quic_slot_to_its_ip() {
+    let pem = PemFixture::new("slow-quic-deadline");
+    let tls = pem.replace();
+    let mut settings = config(pem.config());
+    settings.handshake_timeout = Duration::from_secs(1);
+    let mut server = QuicServer::bind(settings).unwrap();
+    let address = server.local_addr();
+    let endpoint = quinn::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let mut stalled = Vec::new();
+    for _ in 0..PENDING_PER_SOURCE {
+        let connecting = endpoint.connect_with(quic_client(&tls), address, "127.0.0.1");
+        stalled.push(connecting.unwrap().await.unwrap());
+    }
+    for connection in stalled {
+        let closed = timeout(WAIT, connection.closed()).await.unwrap();
+        assert!(
+            matches!(&closed, quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code == HANDSHAKE_TIMED_OUT),
+            "{closed:?}"
+        );
+    }
+    let stats = server.admission_stats().webtransport;
+    assert_eq!(stats.handshake_timeouts, PENDING_PER_SOURCE as u64);
+    let mut dial = ConnectConfig::new(address.to_string());
+    dial.cert_hash = Some(pem.hash());
+    let mut newcomer = connect_webtransport(&dial);
+    open(&mut newcomer, TransportKind::WebTransport).await;
+    join(&mut server, &mut newcomer).await;
 }

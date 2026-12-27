@@ -17,20 +17,22 @@ use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     str::FromStr,
-    sync::{Arc, LazyLock, Mutex, OnceLock},
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     thread,
 };
 use tokio::{
     net::TcpStream,
-    time::{self, timeout},
+    time::{self, error::Elapsed, timeout},
 };
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
     tungstenite::{Error as WsError, client::IntoClientRequest},
 };
 use web_transport_quinn::{
-    Client, ClientBuilder, ClientError, CongestionControl, RecvStream, SendStream, Session,
-    proto::ConnectRequest,
+    Client, ClientError, RecvStream, SendStream, Session, proto::ConnectRequest,
 };
 
 type WebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -119,7 +121,7 @@ async fn run(
             let failure = if kind == TransportKind::WebTransport {
                 let result = tokio::select! {
                     close = io.shared.closing() => { io.finish(close.close); return; }
-                    result = timeout(CONNECT_TIMEOUT, dial_wt(&dialled)) => result,
+                    result = dial_wt_in_time(&dialled) => result,
                 };
                 match result {
                     Ok(Ok((_client, session, streams))) => {
@@ -186,6 +188,18 @@ pub(super) fn wt_failure(error: &(dyn std::error::Error + 'static), pinned: bool
         {
             DialFailure::Refused
         }
+        // The server gave up: before the handshake was done QUIC hides why, after it the code
+        // tells.
+        Some(ClientError::Connection(quinn::ConnectionError::ConnectionClosed(close)))
+            if u64::from(close.error_code) == 0x0c =>
+        {
+            DialFailure::TimedOut
+        }
+        Some(ClientError::Connection(quinn::ConnectionError::ApplicationClosed(close)))
+            if close.error_code == HANDSHAKE_TIMED_OUT =>
+        {
+            DialFailure::TimedOut
+        }
         Some(ClientError::Connection(quinn::ConnectionError::TimedOut)) => DialFailure::TimedOut,
         Some(ClientError::Connection(quinn::ConnectionError::TransportError(error))) => {
             use rustls::AlertDescription::*;
@@ -239,14 +253,28 @@ fn ws_failure(error: WsError, pinned: bool) -> DialFailure {
     }
 }
 
-async fn dial_wt(
-    config: &ConnectConfig,
-) -> Result<(Client, Session, (SendStream, RecvStream)), Error> {
-    let client = wt_client(config.cert_hash)?;
+type Dialled = (Client, Session, (SendStream, RecvStream));
+
+/// [dial_wt] with its limits. A server that stays silent has [CONNECT_TIMEOUT], so a network that
+/// blocks UDP does not hold up the WebSocket. One that has answered gets [HANDSHAKE_TIMEOUT]: QUIC
+/// takes a second to send a lost first packet again, and the round trips after it need their time.
+async fn dial_wt_in_time(config: &ConnectConfig) -> Result<Result<Dialled, Error>, Elapsed> {
+    let answered = Arc::new(AtomicBool::new(false));
+    let dial = dial_wt(config, &answered);
+    tokio::pin!(dial);
+    match timeout(CONNECT_TIMEOUT, &mut dial).await {
+        Err(_) if answered.load(Relaxed) => {
+            timeout(HANDSHAKE_TIMEOUT - CONNECT_TIMEOUT, dial).await
+        }
+        result => result,
+    }
+}
+
+async fn dial_wt(config: &ConnectConfig, answered: &Arc<AtomicBool>) -> Result<Dialled, Error> {
     let url = format!("https://{}{MATCH_PATH}", config.authority);
     let url = parse_url(&url, |request| request.url)?;
     let until = time::Instant::now() + CONNECT_TIMEOUT;
-    let (client, session) = wt_connect(client, config.cert_hash, url, until).await?;
+    let (client, session) = wt_connect(config.cert_hash, url, until, answered).await?;
     let streams = session.open_bi().await.map_err(|error| {
         // A peer can close a WebTransport session before the control stream opens.
         session.close_reason().unwrap_or(error)
@@ -254,28 +282,17 @@ async fn dial_wt(
     Ok((client, session, streams))
 }
 
-/// A WebTransport client that trusts only the certificate with this hash, or the system roots
-/// when there is none.
-pub(super) fn wt_client(cert_hash: Option<[u8; 32]>) -> Result<Client, Error> {
-    super::install_ring_provider();
-    // WebTransport builder negotiates HTTP/3 and connects after the TLS
-    // handshake. It never requests Quinn's early-data path here.
-    Ok(if cert_hash.is_some() {
-        Client::from(wt_config(cert_hash)?)
-    } else {
-        ClientBuilder::new()
-            .with_transport_config(quic_config())
-            .with_congestion_control(CongestionControl::LowLatency)
-            .with_system_roots()?
-    })
-}
-
-/// The QUIC settings and trust of [wt_client], for a connection made outside it.
+/// The QUIC settings of a client that trusts only the certificate with this hash, or the system
+/// roots when there is none. It never asks for 0-RTT.
 pub(super) fn wt_config(cert_hash: Option<[u8; 32]>) -> Result<quinn::ClientConfig, Error> {
+    super::install_ring_provider();
     let mut tls = if let Some(hash) = cert_hash {
         // Our own pin verifier, so a hash mismatch reports as UnknownIssuer like the WSS path.
         dev_pin_tls(hash, false)?
     } else {
+        // Only this builder sets up the platform's verifier on Android.
+        #[cfg(target_os = "android")]
+        web_transport_quinn::ClientBuilder::new().with_system_roots()?;
         let provider = tls_provider();
         let verifier = rustls_platform_verifier::Verifier::new(provider.clone())?;
         rustls::ClientConfig::builder_with_provider(provider)
@@ -287,23 +304,24 @@ pub(super) fn wt_config(cert_hash: Option<[u8; 32]>) -> Result<quinn::ClientConf
     tls.alpn_protocols = vec![web_transport_quinn::ALPN.as_bytes().to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
     let mut transport = quic_config();
-    // The same controller as `CongestionControl::LowLatency` on the system-roots path.
+    // The controller of `CongestionControl::LowLatency`.
     transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     let mut quic = quinn::ClientConfig::new(Arc::new(crypto));
     quic.transport_config(Arc::new(transport));
     Ok(quic)
 }
 
-/// Opens a session with `client`, made by [wt_client] for the same `cert_hash`. Every address of
-/// a name is tried, see [dial_first]. A server given as an IPv4 literal is dialled through the
-/// gateway of an IPv6-only network. Without a pin the certificate is checked against the name or
-/// literal; a pin already says which certificate it is. The caller stops waiting at `until`. Keep
-/// the returned client while the session is in use.
+/// Opens a session with a server that has the certificate with this hash, or one the system roots
+/// trust when there is none. Every address of a name is tried, see [dial_first]. A server given as
+/// an IPv4 literal is dialled through the gateway of an IPv6-only network. Without a pin the
+/// certificate is checked against the name or literal; a pin already says which certificate it is.
+/// The caller stops waiting at `until`. `answered` is set once a server takes up the handshake.
+/// Keep the returned client while the session is in use.
 pub(super) async fn wt_connect(
-    client: Client,
     cert_hash: Option<[u8; 32]>,
     request: impl Into<ConnectRequest>,
     until: time::Instant,
+    answered: &Arc<AtomicBool>,
 ) -> Result<(Client, Session), ClientError> {
     let request = request.into();
     let host = request.url.host_str().unwrap_or_default().to_owned();
@@ -313,13 +331,8 @@ pub(super) async fn wt_connect(
     if addresses.is_empty() {
         return Err(ClientError::InvalidDnsName(host));
     }
-    let literal = bare.parse().ok().map(|ip: IpAddr| (ip, port).into());
-    if literal.is_some_and(|address: SocketAddr| addresses == [address]) {
-        let session = client.connect(request).await?;
-        return Ok((client, session));
-    }
-    // The client would dial the literal in the URL, or a name's first address alone, so this
-    // connection is made for it.
+    // [Client] would dial the literal in the URL, or a name's first address alone, and does not
+    // tell when the server answers, so the connection is made here.
     let failed = |error| ClientError::IoError(Arc::new(error));
     let config = wt_config(cert_hash).map_err(|error| failed(io::Error::other(error)))?;
     // One socket for each family, made when an address needs it: a device can lack either.
@@ -333,9 +346,22 @@ pub(super) async fn wt_connect(
             Some(endpoint) => endpoint,
             empty => empty.insert(quinn::Endpoint::client((any, 0).into()).map_err(failed)?),
         };
-        let connecting = endpoint.connect_with(config.clone(), address, bare)?;
-        let request = request.clone();
-        Ok(async move { Session::connect(connecting.await?, request).await })
+        let mut connecting = endpoint.connect_with(config.clone(), address, bare)?;
+        let (request, answered) = (request.clone(), answered.clone());
+        Ok(async move {
+            connecting.handshake_data().await?;
+            answered.store(true, Relaxed);
+            let connection = connecting.await?;
+            let session = Session::connect(connection.clone(), request).await;
+            session.map_err(|error| match connection.close_reason() {
+                Some(quinn::ConnectionError::ApplicationClosed(close))
+                    if close.error_code == HANDSHAKE_TIMED_OUT =>
+                {
+                    quinn::ConnectionError::ApplicationClosed(close).into()
+                }
+                _ => error,
+            })
+        })
     };
     let session = dial_first(&addresses, until, dial, failed, |error| {
         let refused = matches!(

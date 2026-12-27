@@ -92,7 +92,11 @@ The network layer emits no new wire codes.
 
 - **Connect order (client).** WebTransport to `https://host:port/match`. If the browser has no `WebTransport`, or
   the session is not ready within 2.5 s, open `wss://host:port/match/ws`. Remember the choice for that server for
-  10 minutes. Native clients use the same order. Then open the control stream and send `Join`.
+  10 minutes. Native clients use the same order, and wait up to 5 s for a server that took up the QUIC handshake
+  within the 2.5 s. Then open the control stream and send `Join`.
+- **Handshake limit (server).** 4 s from the first packet to an open session (`ServerConfig::handshake_timeout`), which
+  leaves room to send one lost early packet again. Past it the server closes the QUIC connection with 0x10d, and the
+  native client reports `DialFailure::TimedOut` at once.
 
 ### 2.2 The `Transport` traits (`amper_net::transport`)
 

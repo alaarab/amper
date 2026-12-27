@@ -5,8 +5,8 @@
 use super::{
     OFFSET_QUERY, TransportKind,
     client::{
-        certificate_refused, dev_pin_tls, dial_tcp, parse_url, preferred, remember, wt_client,
-        wt_connect, wt_failure,
+        certificate_refused, dev_pin_tls, dial_tcp, parse_url, preferred, remember, wt_connect,
+        wt_failure,
     },
     fallback, header, nat64,
 };
@@ -307,14 +307,16 @@ fn session_get(
     check_path(path)?;
     check_agent(authority)?;
     wait(sink, async |sink| {
-        let client = wt_client(Some(pin)).map_err(|error| io::Error::other(error.to_string()))?;
         let url = parse_url(&format!("https://{authority}{path}"), |request| request.url)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server address"))?;
         let until = Instant::now() + CONNECT;
-        let (_client, session) = timeout(CONNECT, wt_connect(client, Some(pin), url, until))
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-            .map_err(session_refused)?;
+        let (_client, session) = timeout(
+            CONNECT,
+            wt_connect(Some(pin), url, until, &Default::default()),
+        )
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+        .map_err(session_refused)?;
         read_session(&session, limit, sink).await
     })
 }

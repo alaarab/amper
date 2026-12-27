@@ -38,7 +38,11 @@ const PEM_POLL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 30_
 // Allow the WebTransport control writer's two-second drain and the close exchange.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// The default [ServerConfig::handshake_timeout].
-const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+///
+/// QUIC sends a lost first packet again after a second, and on a line with a 300 ms round trip the
+/// rest of the handshake takes more than another one. It stays below the client's own 5 s, so that
+/// the client hears of it.
+const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -48,8 +52,8 @@ pub struct ServerConfig {
     pub control: ControlPolicy,
     /// How long a connection may take from its first packet to an open match
     /// session: TLS and the WebSocket upgrade, or QUIC and the WebTransport
-    /// request. Past it the server drops the connection and frees its pending
-    /// slot. 2 s unless changed.
+    /// request. Past it the server closes the connection, which the client
+    /// reports as [DialFailure::TimedOut], and frees its pending slot. 4 s unless changed.
     pub handshake_timeout: Duration,
     /// Read-only files beside the match, on both of its roads: a plain HTTPS GET on the TCP
     /// port, and on the UDP port a WebTransport session to the file's path, which gets the
@@ -741,8 +745,8 @@ async fn accept_quic(
     files: Option<(FileRoutes, Arc<Semaphore>)>,
     admission: Admission,
 ) {
-    let handshake = async {
-        let conn = incoming.await?;
+    let deadline = time::Instant::now() + admission.handshake_timeout;
+    let request = async |conn| {
         let request = web_transport_quinn::Request::accept(conn).await?;
         if request.url.path() != MATCH_PATH || request.url.query().is_some() {
             if files.is_some() {
@@ -754,8 +758,23 @@ async fn accept_quic(
         let peer = request.conn().remote_address();
         Ok(Some(Ok((request.ok().await?, peer))))
     };
+    let handshake = async {
+        // Dropping an unfinished QUIC handshake closes it.
+        let conn = match time::timeout_at(deadline, incoming).await? {
+            Ok(conn) => conn,
+            Err(error) => return Ok(Err(error.into())),
+        };
+        let request = request(conn.clone());
+        tokio::pin!(request);
+        let result = time::timeout_at(deadline, &mut request).await;
+        if result.is_err() {
+            // Before the streams are dropped: their reset would hide the reason.
+            conn.close(HANDSHAKE_TIMED_OUT, b"handshake timed out");
+        }
+        result
+    };
     let handshake = tokio::select! {
-        result = time::timeout(admission.handshake_timeout, handshake) => result,
+        result = handshake => result,
         // The pending pool gave this slot to another source.
         _ = admission.io.shared.closing() => return,
     };
