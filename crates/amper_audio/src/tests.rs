@@ -1619,7 +1619,7 @@ fn clips_cut_from_one_shared_buffer_load_without_being_copied() {
 
 #[test]
 fn clips_built_into_the_program_are_read_in_place() {
-    const VOICE: &[u8] = include_bytes!("../tests/fixtures/tone-stereo.opus");
+    static VOICE: &[u8] = include_bytes!("../tests/fixtures/tone-stereo.opus");
     let bank = DataPath::from_bytes(
         "bank.json",
         br#"{
@@ -1640,6 +1640,9 @@ fn clips_built_into_the_program_are_read_in_place() {
     let mut copied = Audio::with_capacity(4);
     copied.wants_output = true;
     copied.load_bank_with(&bank, |_| Ok(VOICE.into())).unwrap();
+    let copy = streamed(&copied.sounds["theme"].media[0]);
+    assert_eq!(copy.as_ref(), VOICE);
+    assert!(!std::ptr::eq(copy.as_ref(), VOICE));
     let clip = |audio: &Audio| audio.sounds["voice"].media[0].samples().unwrap().clone();
     let (built_in, copied) = (clip(&built_in), clip(&copied));
     assert_ne!(built_in.len(), 0);
