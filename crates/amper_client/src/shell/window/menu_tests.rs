@@ -227,6 +227,20 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         app.resumed(events);
         assert!(!silent(app));
         assert_eq!((SUSPENDS.get(), RESUMES.get()), (1, 1));
+
+        // Lose focus while the renderer is still warming, without an intro.
+        let started = app.started.as_mut().unwrap();
+        assert!(!started.surface.playing());
+        started.runtime.settings_mut().audio.mute_unfocused = true;
+        started.runtime.apply_audio_focus(true);
+        app.suspended(events);
+        let held = app.window.take();
+        event(app, WindowEvent::Focused(false));
+        app.window = held;
+        assert!(!app.focused);
+        app.resumed(events);
+        assert!(!silent(app));
+        assert!(!app.started.as_ref().unwrap().runtime.audio_focused);
         EXERCISED.set(true);
         events.exit();
         return;

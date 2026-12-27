@@ -3107,6 +3107,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             if let Err(error) = started.surface.restore(window) {
                 self.fail(event_loop, error);
             } else {
+                // Without an intro there has been no frame to apply focus yet.
+                started.runtime.apply_audio_focus(self.focused);
                 started.runtime.set_audio_suspended(false);
                 started.runtime.game_resumed();
                 window.request_redraw();
