@@ -530,6 +530,11 @@ impl Placed {
             }
             // Only replace bytes from this update. A stop after moving an edit
             // leaves the original and journal in place for the next recovery.
+            // This was a file in both releases. A directory here was never
+            // created by the swap, so leave it in place and retry later.
+            if is_directory(&target) {
+                return Err(io::ErrorKind::IsADirectory.into());
+            }
             if exists(&target)? && !self.is_new(dir).unwrap_or(false) {
                 preserve(&target, &target)?;
                 step()?;

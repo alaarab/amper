@@ -1584,6 +1584,9 @@ fn a_repair_that_fails_keeps_the_backups_for_the_next_start() {
     cleanup(dir);
     assert_eq!(install.read("a.pak.update-old"), "a1");
     assert!(recover(dir).is_err());
+    assert!(dir.join(JOURNAL).exists());
+    assert_eq!(install.read("a.pak/x"), "in the way");
+    assert_eq!(install.read("a.pak.update-old"), "a1");
 
     fs::remove_dir_all(dir.join("a.pak")).unwrap();
     assert_eq!(recover(dir).unwrap(), Recovered::Undone);
