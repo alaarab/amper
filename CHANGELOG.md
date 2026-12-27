@@ -40,6 +40,7 @@ change a JSON key.
 - A held drag pad no longer jumps when the display's scale changes.
 - On iOS, sound comes back after a call when the system still refuses the audio session at the moment the call ends. The
   game stayed silent until the player left it and came back.
+- On an iPad, a keyboard that was put away before the player turned the device takes no room after it.
 
 ## [0.3.29] - 2026-12-26
 

@@ -477,8 +477,7 @@ mod keyboard {
     use std::cell::Cell;
 
     thread_local! {
-        /// The keyboard's last end frame, in points on the screen.
-        static FRAME: Cell<Option<Rect>> = const { Cell::new(None) };
+        static KEYBOARD: Cell<super::Keyboard> = const { Cell::new(super::Keyboard(None)) };
     }
 
     define_class!(
@@ -502,7 +501,7 @@ mod keyboard {
                     let value: Option<Retained<AnyObject>> = msg_send![&*info, objectForKey: &*key];
                     let Some(value) = value else { return };
                     let frame: Rect = msg_send![&*value, CGRectValue];
-                    FRAME.set(Some(frame));
+                    KEYBOARD.set(super::Keyboard(Some([frame.origin.y, frame.size.height])));
                 }
             }
         }
@@ -529,9 +528,10 @@ mod keyboard {
 
     /// How many points of a window `height` points tall the keyboard covers.
     pub(super) fn covered(height: f64) -> f32 {
-        FRAME.get().map_or(0., |frame| {
-            super::keyboard_cover(frame.origin.y, frame.size.height, height)
-        })
+        let mut keyboard = KEYBOARD.get();
+        let covered = keyboard.covered(height);
+        KEYBOARD.set(keyboard);
+        covered
     }
 }
 
@@ -997,6 +997,26 @@ fn keyboard_cover(top: f64, height: f64, window: f64) -> f32 {
     (window - top).clamp(0., window) as f32
 }
 
+/// The top and height of the keyboard's last end frame, in points on the screen.
+#[cfg(any(test, target_os = "ios"))]
+#[derive(Clone, Copy)]
+struct Keyboard(Option<[f64; 2]>);
+
+#[cfg(any(test, target_os = "ios"))]
+impl Keyboard {
+    /// How many points of a window `window` points tall it covers. Asked in each frame.
+    fn covered(&mut self, window: f64) -> f32 {
+        let Some([top, height]) = self.0 else {
+            return 0.;
+        };
+        if (top - window).abs() < 1. {
+            // It is put away just below the window. After a rotation the old place would lie inside.
+            self.0 = None;
+        }
+        keyboard_cover(top, height, window)
+    }
+}
+
 fn insets(full: [u32; 2], safe: [u32; 2], offset: [i32; 2], scale: f32) -> [f32; 4] {
     let axis = |i: usize| {
         let gap = full[i].saturating_sub(safe[i]);
@@ -1048,6 +1068,23 @@ mod tests {
         assert_eq!(keyboard_cover(300., 250., 1024.), 0., "floating");
         // The bar over a hardware keyboard reaches below the screen.
         assert_eq!(keyboard_cover(969., 400., 1024.), 55.);
+    }
+
+    #[test]
+    fn a_keyboard_put_away_before_a_rotation_takes_no_room_after_it() {
+        // An iPad on its side, 1180 by 820 points. Turning it upright brings no new frame.
+        let mut keyboard = Keyboard(Some([420., 400.]));
+        assert_eq!(keyboard.covered(820.), 400.);
+        keyboard = Keyboard(Some([820., 400.]));
+        assert_eq!(keyboard.covered(820.), 0.);
+        assert_eq!(keyboard.covered(1180.), 0.);
+
+        // One that stays up gets a new frame, which can come before the window's new size.
+        for (frame, before, after) in [([840., 340.], 820., 1180.), ([420., 400.], 1180., 820.)] {
+            let mut keyboard = Keyboard(Some(frame));
+            keyboard.covered(before);
+            assert_eq!(f64::from(keyboard.covered(after)), after - frame[0]);
+        }
     }
 
     #[test]
