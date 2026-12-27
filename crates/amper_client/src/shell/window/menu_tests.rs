@@ -319,6 +319,10 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
             return;
         }
         assert_eq!(saved, *live.confirm.confirmed());
+        assert!(
+            REQUESTS.get() > 2,
+            "saved before a picture was drawn with it"
+        );
         EXERCISED.set(true);
         events.exit();
         return;

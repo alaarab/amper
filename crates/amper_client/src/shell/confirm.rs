@@ -96,7 +96,8 @@ pub(crate) struct DisplayConfirm {
     until: Option<Instant>,
     /// The player kept `confirmed` while it was still deferred, so it has not been applied.
     kept_deferred: bool,
-    /// The player kept this change while it waited to stand still. It counts once the change has
+    /// The player kept this change before it applied, because it had to stand still or the
+    /// renderer was not ready. It counts once the change has
     /// been on screen, because a quality can take the device down.
     kept_early: Option<DisplaySettings>,
     /// The applied change was kept before it applied. A picture drawn with it confirms it. A
@@ -547,6 +548,17 @@ impl DisplayConfirm {
             if self.applied != *self.baseline() && self.until.is_none() {
                 self.until = Some(now + DISPLAY_CONFIRMATION);
             }
+            if game
+                && confirm
+                && !reverting
+                && self.until.is_some()
+                && (self.kept_trial.is_some()
+                    || !host.drew() && !self.applied.same_renderer(&self.confirmed))
+            {
+                // Kept while the quality has no picture yet. The last Keep counts.
+                self.kept_trial = Some(self.applied.clone());
+                untried = true;
+            }
         } else {
             let display = requested.clone();
             let warm = host.rebuild_allowed();
@@ -567,7 +579,12 @@ impl DisplayConfirm {
                     && !reverting
                     && (had_waited || confirm)
                     && !display.same_renderer(&self.applied);
-                let kept = confirm || kept_early.as_ref() == Some(&display);
+                self.kept_early = if confirm {
+                    Some(display.clone())
+                } else {
+                    kept_early
+                }
+                .filter(|_| waited);
                 let undrawn = (self.kept_trial.take())
                     .filter(|_| !reverting && display.same_renderer(&self.applied));
                 let applied = self.apply(host, display, now);
@@ -590,7 +607,6 @@ impl DisplayConfirm {
                 save |= applied.save;
                 if waited && (!applied.ok || self.until.is_some()) {
                     untried = true;
-                    self.kept_trial = (applied.ok && kept).then(|| self.applied.clone());
                 }
                 // The rollback target was fitted to the current outputs. Keep that as confirmed.
                 if applied.ok
@@ -612,13 +628,14 @@ impl DisplayConfirm {
                 self.reject(host, &error);
             } else {
                 self.waiting = display != *self.baseline();
-                if warm && self.waiting {
-                    self.settling = true;
-                    untried = true;
+                // A change to the quality counts only once a picture was drawn with it.
+                if self.waiting && (warm || !display.same_renderer(&self.applied)) {
+                    self.settling = warm;
+                    untried = warm || confirm;
                     self.kept_early = if confirm {
                         Some(display.clone())
                     } else {
-                        kept_early.filter(|kept| *kept == display)
+                        kept_early.filter(|kept| kept.same_renderer(&display))
                     };
                 } else if confirm && !reverting {
                     // The player kept a change that waits for the first renderer.
@@ -663,6 +680,8 @@ impl DisplayConfirm {
         self.moving = None;
         self.waiting = false;
         self.kept_trial = None;
+        let early = (self.kept_early.take()).filter(|early| early.same_renderer(&display));
+        let whole = early.as_ref() == Some(&display);
         let kept = self.kept_deferred && display == self.confirmed;
         let video = host.video_submission(&display);
         let fitted = display
@@ -700,6 +719,10 @@ impl DisplayConfirm {
                     start + DISPLAY_CONFIRMATION
                 });
                 self.applied = fitted;
+                if self.until.is_some() {
+                    self.kept_trial =
+                        early.map(|early| if whole { self.applied.clone() } else { early });
+                }
                 Applied { ok: true, save }
             }
             Err(error) => {
@@ -1822,6 +1845,87 @@ mod tests {
                 assert_eq!(confirm.confirmed(), &kept);
             }
         }
+    }
+
+    #[test]
+    fn a_keep_after_an_edit_without_a_picture_counts_for_the_edit() {
+        let (mut confirm, mut host, applying) = kept_undrawn();
+        let old = confirm.confirmed().clone();
+        host.requested.render_scale = Some(0.75);
+        let edited = host.requested.clone();
+        assert!(!confirm.step(&mut host, false, false, applying + FRAME));
+        assert!(!confirm.step(&mut host, true, false, applying + 2 * FRAME));
+        assert_eq!(confirm.confirmed(), &old);
+        host.drew = true;
+        let at = applying + 3 * FRAME;
+        assert!(confirm.step(&mut host, false, false, at));
+        assert_eq!(confirm.confirmed(), &edited);
+        assert_eq!(confirm.remaining(at), None);
+    }
+
+    #[test]
+    fn a_keep_between_the_change_and_its_picture_waits_for_the_picture() {
+        let (mut confirm, mut host, now) = playing();
+        let old = host.requested.clone();
+        host.requested.quality.shadow_size = 1000;
+        host.drew = false;
+        confirm.step(&mut host, false, false, now);
+        let applying = now + REBUILD_SETTLE;
+        confirm.step(&mut host, false, false, applying);
+        assert_eq!(host.rebuilds, 1);
+        assert!(!confirm.step(&mut host, true, false, applying + FRAME));
+        assert_eq!(confirm.confirmed(), &old);
+        host.drew = true;
+        assert!(confirm.step(&mut host, false, false, applying + 2 * FRAME));
+        assert_eq!(confirm.confirmed(), confirm.applied());
+    }
+
+    #[test]
+    fn a_quality_kept_before_the_renderer_is_ready_counts_after_a_picture() {
+        for edit in [false, true] {
+            let (mut confirm, mut host, now) = start(false);
+            let old = host.requested.clone();
+            host.drew = false;
+            host.requested.quality.shadow_size = 1000;
+            let kept = host.requested.clone();
+            assert!(!confirm.step(&mut host, true, false, now));
+            assert_eq!(confirm.confirmed(), &old, "saved before a picture");
+            assert_eq!(confirm.remaining(now), None);
+            if edit {
+                // A later edit is not kept with it, but does not lose the Keep either.
+                host.requested.render_scale = Some(0.75);
+            }
+            assert!(!confirm.step(&mut host, false, false, now + SECOND));
+            let shown = host.requested.clone();
+
+            let display = host.deferred.take().expect("deferred display");
+            host.warm = true;
+            let at = now + 30 * SECOND;
+            let applied = confirm.apply(&mut host, display, at);
+            assert!(applied.ok && !applied.save);
+            assert_eq!(confirm.applied(), &shown);
+            assert!(!confirm.step(&mut host, false, false, at + FRAME));
+            assert_eq!(confirm.confirmed(), &old);
+            host.drew = true;
+            assert!(confirm.step(&mut host, false, false, at + 2 * FRAME));
+            assert_eq!(confirm.confirmed(), &kept);
+            assert_eq!(confirm.remaining(at + 2 * FRAME).is_some(), edit);
+        }
+    }
+
+    #[test]
+    fn a_quality_kept_before_the_renderer_is_ready_goes_back_without_a_picture() {
+        let (mut confirm, mut host, now) = start(false);
+        let old = host.requested.clone();
+        host.drew = false;
+        host.requested.quality.shadow_size = 1000;
+        confirm.step(&mut host, true, false, now);
+        let display = host.deferred.take().expect("deferred display");
+        host.warm = true;
+        confirm.apply(&mut host, display, now);
+        assert!(!confirm.step(&mut host, false, false, now + DISPLAY_CONFIRMATION));
+        assert_eq!(confirm.applied(), &old);
+        assert_eq!(confirm.confirmed(), &old);
     }
 
     #[test]

@@ -322,6 +322,8 @@ struct Live<G> {
     rollback: Option<display::WindowSnapshot>,
     /// The window shows nothing, because it is minimized, covered or has no size.
     hidden: bool,
+    /// The renderer in use presented a picture of the scene, not only of a menu.
+    scene_drawn: bool,
     /// Sends `ShellEvent::SettingsApplied` once the applied settings present a frame.
     notify_applied: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -706,6 +708,7 @@ impl<G: Game> Live<G> {
         window: &'a Window,
         traces: &'a mut Traces,
     ) -> (&'a mut DisplayConfirm, DisplayApplier<'a, G>) {
+        let hidden = self.hidden || self.startup.scene_suppressed();
         let host = DisplayApplier {
             runtime: &mut self.runtime,
             surface: &mut self.surface,
@@ -719,7 +722,8 @@ impl<G: Game> Live<G> {
             placement: &self.placement,
             #[cfg(not(target_arch = "wasm32"))]
             snapshot: self.rollback.as_ref(),
-            hidden: self.hidden,
+            hidden,
+            scene_drawn: &mut self.scene_drawn,
             reverting: false,
             #[cfg(target_arch = "wasm32")]
             fullscreen: &self.gestures.fullscreen,
@@ -898,7 +902,9 @@ struct DisplayApplier<'a, G> {
     placement: &'a RefCell<super::placement::Placement>,
     #[cfg(not(target_arch = "wasm32"))]
     snapshot: Option<&'a display::WindowSnapshot>,
+    /// No picture of the scene can come now.
     hidden: bool,
+    scene_drawn: &'a mut bool,
     reverting: bool,
     #[cfg(target_arch = "wasm32")]
     fullscreen: &'a Rc<super::fullscreen::Fullscreen>,
@@ -953,7 +959,9 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
 
     fn drew(&self) -> bool {
         let applied = self.runtime.display().applied.as_ref();
-        applied.is_none_or(|applied| applied.presented) && self.surface.gpu.health.check().is_ok()
+        *self.scene_drawn
+            && applied.is_none_or(|applied| applied.presented)
+            && self.surface.gpu.health.check().is_ok()
     }
 
     fn hidden(&self) -> bool {
@@ -1019,6 +1027,7 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
                 .set_point_lights(display.quality.point_lights as usize);
         } else {
             self.quality_renderer(display)?;
+            *self.scene_drawn = false;
             #[cfg(not(target_arch = "wasm32"))]
             self.runtime.report_materials(self.renderer);
         }
@@ -2012,6 +2021,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             #[cfg(not(target_arch = "wasm32"))]
             rollback: None,
             hidden: false,
+            scene_drawn: false,
             notify_applied: false,
             acquired: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2646,6 +2656,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             }
         }
         if presented {
+            live.scene_drawn |= !scene_suppressed;
             live.presented();
         }
         let applied = Profile::of(live.confirm.applied());
