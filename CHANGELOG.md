@@ -19,6 +19,8 @@ change a JSON key.
 - A phone game that is put away while its renderer still warms up goes silent, hears `Game::suspended`, and has what it
   asks to save written. It heard nothing and its music could play on.
 - A finger or key held while the app goes to the background no longer stays held after the player comes back.
+- On an iPhone or iPad with "Prefer Cross-Fade Transitions", or with a floating iPad keyboard, closing or moving the
+  keyboard no longer makes the whole screen count as covered.
 
 ## [0.3.29] - 2026-12-26
 

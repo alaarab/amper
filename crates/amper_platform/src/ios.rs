@@ -447,8 +447,8 @@ mod keyboard {
     use std::cell::Cell;
 
     thread_local! {
-        /// The top of the keyboard's last end frame, in points from the top of the screen.
-        static TOP: Cell<Option<f64>> = const { Cell::new(None) };
+        /// The keyboard's last end frame, in points on the screen.
+        static FRAME: Cell<Option<Rect>> = const { Cell::new(None) };
     }
 
     define_class!(
@@ -472,7 +472,7 @@ mod keyboard {
                     let value: Option<Retained<AnyObject>> = msg_send![&*info, objectForKey: &*key];
                     let Some(value) = value else { return };
                     let frame: Rect = msg_send![&*value, CGRectValue];
-                    TOP.set(Some(frame.origin.y));
+                    FRAME.set(Some(frame));
                 }
             }
         }
@@ -499,7 +499,9 @@ mod keyboard {
 
     /// How many points of a window `height` points tall the keyboard covers.
     pub(super) fn covered(height: f64) -> f32 {
-        TOP.get().map_or(0., |top| (height - top).clamp(0., height)) as f32
+        FRAME.get().map_or(0., |frame| {
+            super::keyboard_cover(frame.origin.y, frame.size.height, height)
+        })
     }
 }
 
@@ -913,6 +915,17 @@ fn turned([top, right, bottom, left]: [f32; 4], [width, height]: [f64; 2]) -> [f
     }
 }
 
+/// How many points of a window `window` points tall a keyboard with this frame covers. Only one
+/// at the bottom edge counts. While it floats on an iPad, and when it goes without its sliding
+/// animation (Prefer Cross-Fade Transitions), UIKit reports an empty frame at the top instead.
+#[cfg(any(test, target_os = "ios"))]
+fn keyboard_cover(top: f64, height: f64, window: f64) -> f32 {
+    if height <= 0. || top + height < window - 1. {
+        return 0.;
+    }
+    (window - top).clamp(0., window) as f32
+}
+
 fn insets(full: [u32; 2], safe: [u32; 2], offset: [i32; 2], scale: f32) -> [f32; 4] {
     let axis = |i: usize| {
         let gap = full[i].saturating_sub(safe[i]);
@@ -952,6 +965,18 @@ mod tests {
         let bar = [20., 0., 0., 0.];
         assert_eq!(turned(bar, sideways), bar);
         assert_eq!(turned([0.; 4], sideways), [0.; 4]);
+    }
+
+    #[test]
+    fn only_a_keyboard_at_the_bottom_takes_room() {
+        assert_eq!(keyboard_cover(620., 336., 956.), 336.);
+        assert_eq!(keyboard_cover(956., 336., 956.), 0., "put away");
+        // Without the sliding animation (Prefer Cross-Fade Transitions) and while it floats on an
+        // iPad, UIKit reports an empty frame at the top.
+        assert_eq!(keyboard_cover(0., 0., 956.), 0., "nothing is covered");
+        assert_eq!(keyboard_cover(300., 250., 1024.), 0., "floating");
+        // The bar over a hardware keyboard reaches below the screen.
+        assert_eq!(keyboard_cover(969., 400., 1024.), 55.);
     }
 
     #[test]
