@@ -393,6 +393,41 @@ fn a_process_the_system_ends_takes_its_mark_back_and_a_killed_one_does_not() {
         eprintln!("marked");
         match std::env::var("AMPER_START_MARK_END").unwrap().as_str() {
             "exit" => std::process::exit(0),
+            "fork" => {
+                // A child of the game ends in the normal way, and then the game crashes.
+                // SAFETY: the child only leaves, and this process waits for it.
+                #[allow(unsafe_code)]
+                unsafe {
+                    let child = libc::fork();
+                    if child == 0 {
+                        libc::exit(0);
+                    }
+                    libc::waitpid(child, std::ptr::null_mut(), 0);
+                }
+                std::process::abort()
+            }
+            "chain" => {
+                static EARLIER: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                extern "C" fn goes_on(signal: libc::c_int) {
+                    let earlier = EARLIER.load(std::sync::atomic::Ordering::Relaxed);
+                    // SAFETY: the engine's handler was installed before this one.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        std::mem::transmute::<usize, extern "C" fn(libc::c_int)>(earlier)(signal);
+                    }
+                }
+                // SAFETY: plain calls with valid arguments.
+                #[allow(unsafe_code)]
+                unsafe {
+                    let handler = goes_on as extern "C" fn(libc::c_int) as usize;
+                    let earlier = libc::signal(libc::SIGTERM, handler);
+                    assert!(earlier != libc::SIG_DFL && earlier != libc::SIG_ERR);
+                    EARLIER.store(earlier, std::sync::atomic::Ordering::Relaxed);
+                    libc::raise(libc::SIGTERM);
+                }
+                std::process::abort()
+            }
             "abort" => std::process::abort(),
             _ => loop {
                 std::thread::park();
@@ -406,6 +441,9 @@ fn a_process_the_system_ends_takes_its_mark_back_and_a_killed_one_does_not() {
         ("exit", None, false),
         ("KILL", Some(libc::SIGKILL), true),
         ("abort", Some(libc::SIGABRT), true),
+        // Neither a child made by fork nor a handler of the game that goes on ends the start.
+        ("fork", Some(libc::SIGABRT), true),
+        ("chain", Some(libc::SIGABRT), true),
     ] {
         let folder = Folder::new(&format!("process-{end}"));
         let mut child = Command::new(std::env::current_exe().unwrap())

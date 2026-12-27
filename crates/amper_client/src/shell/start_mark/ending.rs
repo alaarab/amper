@@ -21,9 +21,12 @@ mod system {
     pub(in super::super) const USES_NUMBER: bool = true;
     static NUMBER: AtomicI32 = AtomicI32::new(-1);
     static KEPT: AtomicI64 = AtomicI64::new(0);
+    /// A child made by `fork` inherits all of this, but not the start.
+    static OWNER: AtomicI32 = AtomicI32::new(0);
 
     pub(in super::super) fn watch(file: &File, kept: u64) {
         KEPT.store(kept as i64, Ordering::Release);
+        OWNER.store(std::process::id() as i32, Ordering::Release);
         NUMBER.store(file.as_raw_fd(), Ordering::Release);
         static INSTALL: Once = Once::new();
         INSTALL.call_once(|| {
@@ -56,21 +59,25 @@ mod system {
 
     extern "C" fn exited() {
         let number = NUMBER.load(Ordering::Acquire);
-        if number >= 0 {
-            // SAFETY: the file behind a number stored here is never closed.
-            unsafe { libc::ftruncate(number, KEPT.load(Ordering::Acquire) as libc::off_t) };
+        // SAFETY: both calls are allowed in a signal handler, and in this process the file behind
+        // a number stored here is never closed.
+        unsafe {
+            if number >= 0 && libc::getpid() == OWNER.load(Ordering::Acquire) {
+                libc::ftruncate(number, KEPT.load(Ordering::Acquire) as libc::off_t);
+            }
         }
     }
 
     extern "C" fn signalled(signal: libc::c_int) {
-        exited();
-        // SAFETY: both calls are allowed in a signal handler.
+        // SAFETY: all calls are allowed in a signal handler.
         unsafe {
             let mut current: libc::sigaction = std::mem::zeroed();
-            // A handler installed later may call this one and go on. Then the process stays.
+            // A handler installed later may call this one and go on. Then the process stays, and
+            // so does the mark.
             if libc::sigaction(signal, std::ptr::null(), &mut current) == 0
                 && current.sa_sigaction == libc::SIG_DFL
             {
+                exited();
                 libc::raise(signal);
             }
         }
