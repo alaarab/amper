@@ -11,6 +11,7 @@ change a JSON key.
 
 - A quality that was kept but not drawn yet is no longer taken back after 15 seconds in which the window was minimized
   or hidden.
+- A change of lights, scale or VSync between applying a kept quality and its first picture no longer loses the choice.
 
 ## [0.3.29] - 2026-12-26
 

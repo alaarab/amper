@@ -99,8 +99,9 @@ pub(crate) struct DisplayConfirm {
     /// The player kept this change while it waited to stand still. It counts once the change has
     /// been on screen, because a quality can take the device down.
     kept_early: Option<DisplaySettings>,
-    /// The applied change was kept before it applied. A picture drawn with it confirms it.
-    kept_trial: bool,
+    /// The applied change was kept before it applied. A picture drawn with it confirms it. A
+    /// later edit that needs no new renderer can already be applied on top of it.
+    kept_trial: Option<DisplaySettings>,
     /// A deferred change the player has not kept yet. Its deadline starts when it applies.
     waiting: bool,
     /// The change still waits to stand still, so there is nothing to keep yet.
@@ -159,7 +160,7 @@ impl DisplayConfirm {
 
     /// The app is in front again. A kept change that has not been drawn gets its full time.
     pub(super) fn shown_again(&mut self, now: Instant) {
-        if self.kept_trial && self.until.is_some() {
+        if self.kept_trial.is_some() && self.until.is_some() {
             self.until = Some(now + DISPLAY_CONFIRMATION);
         }
     }
@@ -194,7 +195,7 @@ impl DisplayConfirm {
     /// Time left to keep the pending change. A deferred change holds the full time until it applies.
     pub fn remaining(&self, now: Instant) -> Option<Duration> {
         // A game may save its settings itself as soon as it sees the countdown.
-        if self.settling || self.kept_early.is_some() || self.kept_trial {
+        if self.settling || self.kept_early.is_some() || self.kept_trial.is_some() {
             return None;
         }
         match self.until {
@@ -387,7 +388,7 @@ impl DisplayConfirm {
     // deadline and never changes confirmed preferences, even on a later save.
     fn restore(&mut self, host: &mut impl DisplayHost) {
         self.until = None;
-        self.kept_trial = false;
+        self.kept_trial = None;
         self.waiting = false;
         host.clear_deferred();
         let mut visible = self.baseline().clone();
@@ -499,13 +500,15 @@ impl DisplayConfirm {
         let kept_early = self.kept_early.take();
         self.settling = false;
         let kept_trial =
-            std::mem::take(&mut self.kept_trial) && self.until.is_some() && !revert && !lost;
-        let drew = kept_trial && host.drew();
-        self.kept_trial = kept_trial && !drew && !expired;
-        if drew {
-            self.confirmed.clone_from(&self.applied);
+            (self.kept_trial.take()).filter(|_| self.until.is_some() && !revert && !lost);
+        let drew = kept_trial.is_some() && host.drew();
+        if drew && let Some(kept) = kept_trial {
+            // An edit on top of the kept change still needs its own answer.
+            self.until = (self.applied != kept).then(|| now + DISPLAY_CONFIRMATION);
+            self.confirmed = kept;
             self.fallback = None;
-            self.until = None;
+        } else if !expired {
+            self.kept_trial = kept_trial;
         }
         let reverting = revert || lost || expired && !drew;
         let pending = self.moving.take();
@@ -535,7 +538,7 @@ impl DisplayConfirm {
         let mut save = drew;
         let mut deferred = false;
         // Kept, but not on screen yet. Nothing is saved until it is.
-        let mut untried = self.kept_trial;
+        let mut untried = self.kept_trial.is_some();
         self.waiting = false;
         if *requested == self.applied {
             // A change reverted before handoff must not be applied later.
@@ -562,7 +565,19 @@ impl DisplayConfirm {
                 let waited =
                     game && !reverting && had_waited && !display.same_renderer(&self.applied);
                 let kept = confirm || kept_early.as_ref() == Some(&display);
+                let undrawn = (self.kept_trial.take())
+                    .filter(|_| !reverting && display.same_renderer(&self.applied));
                 let applied = self.apply(host, display, now);
+                if let Some(earlier) = undrawn
+                    && self.until.is_some()
+                {
+                    // Lights, scale or VSync changed before the kept quality was drawn.
+                    self.kept_trial = Some(if applied.ok && confirm {
+                        self.applied.clone()
+                    } else {
+                        earlier
+                    });
+                }
                 if !applied.ok && previous_fallback.is_some() {
                     // A rejected takeover leaves the private window on screen.
                     // Never interpret the game's Keep as accepting that window.
@@ -572,7 +587,7 @@ impl DisplayConfirm {
                 save |= applied.save;
                 if waited && (!applied.ok || self.until.is_some()) {
                     untried = true;
-                    self.kept_trial = applied.ok && kept;
+                    self.kept_trial = (applied.ok && kept).then(|| self.applied.clone());
                 }
                 // The rollback target was fitted to the current outputs. Keep that as confirmed.
                 if applied.ok
@@ -644,7 +659,7 @@ impl DisplayConfirm {
     ) -> Applied {
         self.moving = None;
         self.waiting = false;
-        self.kept_trial = false;
+        self.kept_trial = None;
         let kept = self.kept_deferred && display == self.confirmed;
         let video = host.video_submission(&display);
         let fitted = display
@@ -713,6 +728,11 @@ impl DisplayConfirm {
         });
         if *requested == self.applied {
             requested.clone_from(&fitted);
+        }
+        if let Some(kept) = &mut self.kept_trial
+            && kept.resolution == self.applied.resolution
+        {
+            kept.resolution = fitted.resolution;
         }
         // A fallback can coincide with the saved resolution. Its resize is still
         // recovery geometry, even after a disconnected snapshot was released.
@@ -1745,6 +1765,54 @@ mod tests {
         host.drew = true;
         assert!(confirm.step(&mut host, false, false, back + FRAME));
         assert_eq!(confirm.confirmed(), &new);
+    }
+
+    #[test]
+    fn an_edit_before_the_first_picture_does_not_lose_the_keep() {
+        type Edit = fn(&mut DisplaySettings);
+        let edits: [Edit; 3] = [
+            |display| display.quality.point_lights = 3,
+            |display| display.present_mode = crate::shell::PresentMode::Immediate,
+            |display| display.render_scale = Some(0.75),
+        ];
+        for edit in edits {
+            for keep_edit in [false, true] {
+                let (mut confirm, mut host, applying) = kept_undrawn();
+                let old = confirm.confirmed().clone();
+                let kept = host.requested.clone();
+                edit(&mut host.requested);
+                let edited = host.requested.clone();
+                let mut at = applying + FRAME;
+                assert!(!confirm.step(&mut host, keep_edit, false, at));
+                assert_eq!(confirm.applied(), &edited);
+                assert_eq!(confirm.confirmed(), &old, "saved before a picture");
+                host.drew = true;
+                at += FRAME;
+                assert!(confirm.step(&mut host, false, false, at));
+                assert_eq!(confirm.applied(), &edited);
+                if keep_edit {
+                    assert_eq!(confirm.confirmed(), &edited);
+                    assert_eq!(confirm.remaining(at), None);
+                    continue;
+                }
+                // The edit itself was not kept: it has its own countdown and goes back alone.
+                assert_eq!(confirm.confirmed(), &kept);
+                assert_eq!(confirm.remaining(at), Some(DISPLAY_CONFIRMATION));
+                confirm.step(&mut host, false, false, at + DISPLAY_CONFIRMATION);
+                assert_eq!(confirm.applied(), &kept);
+                assert_eq!(confirm.confirmed(), &kept);
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_window_size_is_part_of_the_kept_quality() {
+        let (mut confirm, mut host, applying) = kept_undrawn();
+        confirm.size_refused(&mut host.requested, [640, 360]);
+        host.drew = true;
+        assert!(confirm.step(&mut host, false, false, applying + FRAME));
+        assert_eq!(confirm.confirmed(), confirm.applied());
+        assert_eq!(confirm.remaining(applying + FRAME), None);
     }
 
     #[test]
