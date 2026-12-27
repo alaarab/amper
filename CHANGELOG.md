@@ -22,7 +22,7 @@ change a JSON key.
   took its place in the new screen got it, and the held one went on dragging. The press ends there, also after a live
   reload, so letting go activates nothing in the new screen.
 - Return no longer submits the wrong text field. When the player pressed Return in one field and tapped another within
-  the same frame, the tapped field was submitted. Nothing is submitted now.
+  the same frame, or went on to it with Tab, that other field was submitted. Nothing is submitted now.
 - A finger that scrolls a list and comes back within one slow frame no longer presses the button or moves the slider
   there, also when it lifts a little to the side.
 - Screen readers, the browser's accessibility tree and `Ui::request_click` no longer press or change a control while a

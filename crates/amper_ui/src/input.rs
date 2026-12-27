@@ -198,11 +198,11 @@ impl MenuActions {
             consumed |= ui.input(UiInput::Release);
         }
         let editing = ui.is_editing();
-        // Return belonged to the field that a tap has just left. It must not open one again, nor
-        // submit the one that the tap opened.
-        let left = was_editing && (!editing || ui.editing_node() != edited);
+        // Return belonged to the field that a tap or Tab has just left. It must not open one again,
+        // nor submit the one that is edited now.
+        let left = |ui: &Ui| was_editing && (!ui.is_editing() || ui.editing_node() != edited);
         for (id, event) in self.map {
-            if left && event == UiInput::Accept {
+            if event == UiInput::Accept && left(ui) {
                 continue;
             }
             if (!editing || matches!(event, UiInput::Accept | UiInput::Back | UiInput::Tab { .. }))
@@ -213,7 +213,7 @@ impl MenuActions {
         }
         if editing {
             for (id, event) in self.text_controls {
-                if left && event == UiInput::Accept {
+                if event == UiInput::Accept && left(ui) {
                     continue;
                 }
                 if input.state().pressed(id) > 0 {
@@ -1904,6 +1904,37 @@ mod tests {
             assert_eq!(phone.ui.editing_node(), phone.ui.node(phone.screen, "b"));
             assert_eq!(submit(&mut phone, None), ["send_b"], "{doc}");
         }
+    }
+
+    #[test]
+    fn return_never_submits_the_field_that_tab_opens_in_the_same_frame() {
+        let key = |name: &str| {
+            format!(
+                r#"{{"kind":"button","bindings":[{{"device":"keyboard_mouse","control":"{name}"}}]}}"#
+            )
+        };
+        let doc = format!(
+            r#"{{"contexts":{{"menu":{{"actions":{{"ui_accept":{},"ui_tab_next":{}}}}}}}}}"#,
+            key("Enter"),
+            key("F6")
+        );
+        let mut phone = Phone::new(
+            r#"{"box":{"style":{"flex":"column"},"children":[
+            {"text_input":{"id":"a","on":{"submit":"send_a"},"style":{"size":[400,80]}}},
+            {"text_input":{"id":"b","on":{"submit":"send_b"},"style":{"size":[400,80]}}}]}}"#,
+        );
+        phone
+            .input
+            .load_actions(&DataPath::from_bytes("actions.json", doc.into_bytes(), 0))
+            .unwrap();
+        phone.actions = MenuActions::new(&phone.input);
+        phone.edit("a");
+        for code in [KeyCode::F6, KeyCode::Enter] {
+            phone.input.queue_key(code, true);
+            phone.input.queue_key(code, false);
+        }
+        assert_eq!(phone.frame(&[]), 0);
+        assert_eq!(phone.ui.editing_node(), phone.ui.node(phone.screen, "b"));
     }
 
     #[test]
