@@ -134,11 +134,16 @@ jobs:
         run: cargo clippy --locked -p amper_client --example hello_window_android --features intro --target aarch64-linux-android -- -D warnings
 
   ios:
-    runs-on: macos-15
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
+      # `ring` is the only crate that compiles C and assembly for the target. Nothing here is linked, so a stand-in
+      # leaves empty objects, and no iPhone SDK is needed: SDKROOT only keeps the build script from asking a Mac for it.
+      CC_aarch64_apple_ios: ${{ github.workspace }}/ci/lint-cc
+      AR_aarch64_apple_ios: ar
+      SDKROOT: ${{ github.workspace }}/ci
       # The oldest iOS that `amper export ios` builds for.
       IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     steps:
@@ -149,12 +154,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: cargo-ios-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      # `ring` compiles C and assembly for the target and finds the iPhone SDK through xcrun. That is why this needs a Mac.
-      - name: Install the target and show the SDK
+      - name: Install the target
         run: |
           rustup toolchain install
           rustup target add aarch64-apple-ios
-          xcrun --sdk iphoneos --show-sdk-version
       - run: cargo clippy --locked -p amper_client --lib --features net,intro --target aarch64-apple-ios -- -D warnings
       - name: Lint the samples that scripts/ios-app packages
         run: cargo clippy --locked -p amper_client --example hello_window --example touch_controls --example sign_in --features intro --target aarch64-apple-ios -- -D warnings

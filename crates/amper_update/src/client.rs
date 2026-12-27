@@ -330,7 +330,8 @@ impl Write for Checked<'_> {
 /// replaces are kept beside the new ones (`<name>.update-old`) until [cleanup]; on any failure
 /// they are put back and the install is as it was. Once the release is recorded, the files it no
 /// longer lists are deleted, with any directory that empties. Where a file takes the place of a
-/// directory, other files in it are kept in `<name>.update-kept` ([KEPT_SUFFIX](crate::KEPT_SUFFIX)). One that cannot be deleted is
+/// directory, other files in it are kept in `<name>.update-kept`
+/// ([KEPT_SUFFIX](crate::KEPT_SUFFIX)). One that cannot be deleted is
 /// left behind. Fails with updates off ([updates_off]).
 ///
 /// A process that stops halfway leaves a journal, and the next start repairs the install
