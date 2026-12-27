@@ -95,6 +95,11 @@ its progress. `guest` returns the guest this device already has and makes a
 new one only if there is none. Without a connection it fails and keeps the
 session. If a player signs in to another account, the guest waits on the
 device for the next `guest` call. In a browser it waits until the page closes.
+Several running copies of a game can share the config directory.
+
+`sign_in` and the other password calls also succeed if the session cannot be
+stored. It then lasts as long as the client. `guest` returns `Storage` if it
+cannot read or store the only key to the guest.
 
 Sign out with `sign_out`. That ends a guest for good. A password change replaces the session and revokes older ones.
 Tickets remain valid for five minutes. Treat them as bearer credentials.

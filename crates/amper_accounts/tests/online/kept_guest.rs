@@ -6,13 +6,18 @@ use amper_accounts::{
     screens::Action,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::oneshot;
 
 struct Online {
     origin: String,
     pem: Vec<u8>,
     dir: tempfile::TempDir,
     offline: Arc<AtomicBool>,
+    held: Held,
 }
+
+/// The next answer on a path: tells when the service has it ready, then waits to be let go.
+type Held = Arc<Mutex<Option<(&'static str, oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
 
 impl Online {
     async fn start() -> Self {
@@ -32,18 +37,26 @@ impl Online {
         let keys = signer.keys();
         let offline = Arc::new(AtomicBool::new(false));
         let gate = offline.clone();
+        let held = Held::default();
+        let hold = held.clone();
         let app =
             router(db, signer, keys, LobbyKeys::new())
                 .unwrap()
                 .layer(axum::middleware::from_fn(
                     move |request: axum::extract::Request, next: axum::middleware::Next| {
                         let offline = gate.load(Ordering::Relaxed);
+                        let path = request.uri().path().to_owned();
+                        let hold = hold.lock().unwrap().take_if(|hold| hold.0 == path);
                         async move {
                             if offline {
-                                StatusCode::BAD_GATEWAY.into_response()
-                            } else {
-                                next.run(request).await
+                                return StatusCode::BAD_GATEWAY.into_response();
                             }
+                            let answer = next.run(request).await;
+                            if let Some((_, ready, go)) = hold {
+                                ready.send(()).unwrap();
+                                go.await.unwrap();
+                            }
+                            answer
                         }
                     },
                 ));
@@ -59,7 +72,28 @@ impl Online {
             pem,
             dir: tempfile::tempdir().unwrap(),
             offline,
+            held,
         }
+    }
+
+    /// Holds back the next answer on `path`.
+    fn hold(&self, path: &'static str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (ready, is_ready) = oneshot::channel();
+        let (go, wait) = oneshot::channel();
+        *self.held.lock().unwrap() = Some((path, ready, wait));
+        (is_ready, go)
+    }
+
+    /// The session files and what is in them.
+    fn files(&self) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let entries = std::fs::read_dir(self.dir.path()).unwrap();
+        let mut files: Vec<_> = entries
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_none_or(|kind| kind != "lock"))
+            .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+            .collect();
+        files.sort();
+        files
     }
 
     /// A copy of the game started now.
@@ -163,4 +197,134 @@ async fn a_disk_that_takes_no_writes_does_not_stop_a_resume() {
     std::fs::write(online.dir.path(), "not a directory").unwrap();
     assert_eq!(client.resume().await.unwrap(), guest);
     std::fs::remove_file(online.dir.path()).unwrap();
+}
+
+#[tokio::test]
+async fn a_copy_finds_the_guest_another_copy_set_aside() {
+    let online = Online::start().await;
+    let (mut one, mut two) = (online.client(), online.client());
+    let guest = one.guest().await.unwrap();
+    one.create("River".into(), password()).await.unwrap();
+    assert_eq!(two.guest().await.unwrap(), guest);
+}
+
+#[tokio::test]
+async fn a_guest_made_while_another_copy_signs_in_is_kept() {
+    let online = Online::start().await;
+    let mut one = online.client();
+    one.create("River".into(), password()).await.unwrap();
+    one.sign_out().await.unwrap();
+    let mut two = online.client();
+    let (ready, go) = online.hold("/v1/sessions");
+    let (signed_in, guest) = tokio::join!(one.sign_in("River".into(), password()), async {
+        ready.await.unwrap();
+        let guest = two.guest().await.unwrap();
+        go.send(()).unwrap();
+        guest
+    });
+    assert!(!signed_in.unwrap().guest);
+    one.sign_out().await.unwrap();
+    assert_eq!(online.client().guest().await.unwrap(), guest);
+}
+
+#[test]
+fn copies_that_start_at_the_same_moment_share_one_guest() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let online = runtime.block_on(Online::start());
+    let start = std::sync::Barrier::new(4);
+    let guests: Vec<_> = std::thread::scope(|scope| {
+        let copies: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut copy = online.client();
+                    start.wait();
+                    let own = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    own.block_on(copy.guest()).unwrap()
+                })
+            })
+            .collect();
+        copies
+            .into_iter()
+            .map(|copy| copy.join().unwrap())
+            .collect()
+    });
+    assert!(guests.iter().all(|guest| *guest == guests[0]), "{guests:?}");
+}
+
+#[tokio::test]
+async fn an_ended_guest_does_not_replace_the_one_that_waits() {
+    let online = Online::start().await;
+    let mut one = online.client();
+    one.guest().await.unwrap();
+    let mut two = online.client();
+    two.sign_out().await.unwrap();
+    let guest = two.guest().await.unwrap();
+    two.create("River".into(), password()).await.unwrap();
+    one.sign_in("River".into(), password()).await.unwrap();
+    one.sign_out().await.unwrap();
+    assert_eq!(online.client().guest().await.unwrap(), guest);
+}
+
+#[tokio::test]
+async fn a_damaged_session_file_is_moved_and_an_unreadable_one_left_alone() {
+    let online = Online::start().await;
+    online.client().guest().await.unwrap();
+    let (current, _) = online.files().remove(0);
+    std::fs::write(&current, "damaged").unwrap();
+    online.client().guest().await.unwrap();
+    let files = online.files();
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().any(|(_, bytes)| bytes == b"damaged"));
+
+    // A folder in its place stands in for a file that cannot be read.
+    std::fs::remove_file(&current).unwrap();
+    std::fs::create_dir(&current).unwrap();
+    let mut client = online.client();
+    assert!(matches!(client.guest().await, Err(ClientError::Storage)));
+    let river = client.create("River".into(), password()).await.unwrap();
+    assert_eq!(client.player(), Some(&river));
+    assert!(current.is_dir());
+}
+
+#[tokio::test]
+async fn a_password_works_without_a_disk_and_the_guest_is_kept() {
+    let online = Online::start().await;
+    let mut client = online.client();
+    let guest = client.guest().await.unwrap();
+    let away = online.dir.path().with_extension("away");
+    std::fs::rename(online.dir.path(), &away).unwrap();
+    std::fs::write(online.dir.path(), "not a directory").unwrap();
+    let river = client.create("River".into(), password()).await.unwrap();
+    assert_eq!(client.player(), Some(&river));
+    assert_eq!(client.resume().await.unwrap(), river);
+    std::fs::remove_file(online.dir.path()).unwrap();
+    std::fs::rename(&away, online.dir.path()).unwrap();
+    assert_eq!(client.guest().await.unwrap(), guest);
+}
+
+#[tokio::test]
+async fn an_ended_session_does_not_use_up_the_attempts_of_the_right_password() {
+    let online = Online::start().await;
+    let mut client = online.client();
+    let river = client.create("River".into(), password()).await.unwrap();
+    let ended = online.files();
+    client.sign_out().await.unwrap();
+    for (path, bytes) in ended {
+        std::fs::write(path, bytes).unwrap();
+    }
+    let mut client = online.client();
+    assert!(client.remembered());
+    for _ in 0..3 {
+        let wrong = Password::new("not the password".into());
+        assert!(
+            matches!(client.sign_in("River".into(), wrong).await, Err(ClientError::Refused(e)) if e.code == "InvalidCredentials")
+        );
+    }
+    let signed_in = client.sign_in("River".into(), password()).await;
+    assert_eq!(signed_in.unwrap(), river);
+    // The ended one is gone from the device.
+    assert_eq!(online.files().len(), 1);
 }

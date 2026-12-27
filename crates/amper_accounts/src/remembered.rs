@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn path(directory: &Path, authority: &str) -> PathBuf {
+pub(crate) fn path(directory: &Path, authority: &str) -> PathBuf {
     let digest = Sha256::digest(authority.to_ascii_lowercase());
     let filename = format!(
         "{}.json",
@@ -21,16 +21,7 @@ fn path(directory: &Path, authority: &str) -> PathBuf {
 }
 
 pub fn load(directory: &Path, authority: &str) -> Option<Remembered> {
-    read(directory, authority).ok().flatten()
-}
-
-/// Like [`load`], but tells a file that cannot be read now from one that is not there.
-pub fn read(directory: &Path, authority: &str) -> io::Result<Option<Remembered>> {
-    match fs::read(path(directory, authority)) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    serde_json::from_slice(&fs::read(path(directory, authority)).ok()?).ok()
 }
 
 pub fn save(directory: &Path, authority: &str, value: Option<&Remembered>) -> io::Result<()> {
@@ -41,6 +32,11 @@ pub fn save(directory: &Path, authority: &str, value: Option<&Remembered>) -> io
             result => result,
         };
     };
+    write(&destination, value)
+}
+
+pub(crate) fn write(destination: &Path, value: &Remembered) -> io::Result<()> {
+    let directory = destination.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(directory)?;
     // tempfile creates private files on Unix by default. Persist replaces the old
     // entry in one filesystem operation, including on Windows.
