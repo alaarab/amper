@@ -942,6 +942,12 @@ impl Audio {
     /// Lets cues reach the output just installed, if its device plays.
     #[cfg(not(target_arch = "wasm32"))]
     fn output_enabled(&mut self) {
+        // The app may have gone to the background while this output opened.
+        if self.suspended
+            && let Some(output) = &mut self.output
+        {
+            output.rest(true);
+        }
         let running = self.output.as_mut().and_then(|output| output.running());
         self.ready = running.unwrap_or(true);
         if let Some(output) = &mut self.output {

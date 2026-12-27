@@ -949,6 +949,59 @@ mod tests {
     }
 
     #[test]
+    fn a_call_during_a_device_switch_ends_the_old_line() {
+        let fake = Fake::with("headset");
+        let mut audio = audio(&fake);
+        play(&mut audio, "line", Emit::Ui);
+        fake.loud().unwrap();
+        fake.unplug();
+        frame(&mut audio, 0.1);
+        check(&mut audio);
+        assert_eq!(audio.active_voices(Bus::Master), 1);
+
+        audio.set_interrupted(true);
+        frame(&mut audio, 0.2);
+        assert_eq!(audio.active_voices(Bus::Master), 0);
+        fake.plug("speaker", 48_000);
+        audio.set_interrupted(false);
+        check(&mut audio);
+        frame(&mut audio, 0.3);
+        fake.hear().unwrap();
+        frame(&mut audio, 0.4);
+        assert!(audio.has_output());
+        assert!(fake.loud().unwrap().iter().all(|s| s.abs() < 1e-4));
+    }
+
+    #[test]
+    fn a_beat_requested_without_a_device_reports_the_remaining_wait() {
+        let fake = Fake::with("headset");
+        let mut audio = audio(&fake);
+        let (theme, next) = (audio.sound("theme"), audio.sound("hum"));
+        audio.music(theme, 0.0);
+        frame(&mut audio, 0.25);
+        fake.unplug();
+        frame(&mut audio, 0.25);
+        check(&mut audio);
+        frame(&mut audio, 10.25);
+        assert_eq!(
+            audio.music_on(next, 0.0, 120.0, crate::Boundary::Beat),
+            Some(10.5)
+        );
+        fake.plug("speaker", 48_000);
+        check(&mut audio);
+        frame(&mut audio, 10.25);
+        assert_eq!(audio.music_layers()[0].map(|l| l.sound), theme);
+        frame(&mut audio, 10.5);
+        assert!(
+            audio
+                .music_layers()
+                .iter()
+                .flatten()
+                .any(|l| Some(l.sound) == next)
+        );
+    }
+
+    #[test]
     fn a_replacement_waits_for_music_commands_and_a_retired_stream_cannot_borrow() {
         let fake = Fake::with("headset");
         let mut audio = audio(&fake);
@@ -1527,6 +1580,25 @@ mod tests {
             waited += check(&mut audio);
         }
         assert!(fake.opens() < 140, "{} streams", fake.opens());
+    }
+
+    #[test]
+    fn output_installed_while_suspended_waits_for_resume_to_find_a_device() {
+        let fake = Fake::default();
+        let mut audio = Audio::with_capacity(4);
+        audio.set_suspended(true);
+        audio.enable_driver(Box::new(fake.clone())).unwrap();
+        let finds = fake.finds();
+        fake.plug("speaker", 48_000);
+        frame(&mut audio, 1.0);
+        check(&mut audio);
+        assert_eq!(fake.finds(), finds);
+        assert_eq!(fake.opens(), 0);
+
+        audio.set_suspended(false);
+        check(&mut audio);
+        frame(&mut audio, 1.1);
+        assert!(audio.has_output());
     }
 
     #[test]
