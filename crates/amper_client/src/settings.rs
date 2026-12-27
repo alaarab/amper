@@ -1327,6 +1327,25 @@ pub fn cache_dir() -> Option<std::path::PathBuf> {
     data_local_dir()
 }
 
+/// Deletes the pipeline cache from `files`, the player's backup, where it lay up to 0.3.29.
+#[cfg(target_os = "android")]
+pub(crate) fn drop_backed_up_cache(files: &std::path::Path, key: &str) {
+    if let Some(cache) = backed_up_cache(files, key, profile_dir("local").is_some()) {
+        let _ = std::fs::remove_dir_all(cache);
+    }
+}
+
+/// None with a `profile` of its own, since the player's files stay untouched then.
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+fn backed_up_cache(
+    files: &std::path::Path,
+    key: &str,
+    profile: bool,
+) -> Option<std::path::PathBuf> {
+    let key = valid_key(key).ok().filter(|_| !profile)?;
+    Some(files.join(key).join("pipeline-cache"))
+}
+
 /// What Android's `Context.getNoBackupFilesDir` names, from what `getFilesDir` does.
 #[cfg(any(test, target_os = "android"))]
 fn beside_backup(files: &std::path::Path) -> std::path::PathBuf {
@@ -1492,6 +1511,17 @@ mod tests {
             beside_backup(files),
             std::path::Path::new("/data/user/0/org.example.game/no_backup")
         );
+    }
+
+    #[test]
+    fn a_throwaway_profile_leaves_the_players_old_cache_alone() {
+        let files = std::path::Path::new("/data/user/0/org.example.game/files");
+        assert_eq!(
+            backed_up_cache(files, "game", false),
+            Some(files.join("game").join("pipeline-cache"))
+        );
+        assert_eq!(backed_up_cache(files, "game", true), None);
+        assert_eq!(backed_up_cache(files, "../other", false), None);
     }
 
     #[test]

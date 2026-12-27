@@ -65,10 +65,7 @@ pub fn run_android<G: Game>(
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
     if let Some(path) = app.internal_data_path() {
-        // Up to 0.3.29 the pipeline cache lay here, in the player's backup.
-        if let Ok(key) = crate::settings::valid_key(config.settings_key) {
-            let _ = std::fs::remove_dir_all(path.join(key).join("pipeline-cache"));
-        }
+        crate::settings::drop_backed_up_cache(&path, config.settings_key);
         let _ = crate::app::ANDROID_FILES_DIR.set(path);
     }
     let mut builder = EventLoop::with_user_event();
