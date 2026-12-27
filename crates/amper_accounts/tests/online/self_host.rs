@@ -563,9 +563,17 @@ impl RelayFixture {
         Join::new(connect(&self.config), PROTOCOL).with_ticket(ticket)
     }
 
-    /// Joins as this account. The lobby refuses it until it has seen its last link close, which
-    /// happens on another thread, so a refused join dials again.
     fn join(&mut self, account: i64, shared: bool) -> Box<dyn Transport> {
+        self.join_account(account, shared, false)
+    }
+
+    /// The lobby sees the previous link close on another thread. Only a reconnect
+    /// may retry while that notification is in flight.
+    fn rejoin(&mut self, account: i64) -> Box<dyn Transport> {
+        self.join_account(account, true, true)
+    }
+
+    fn join_account(&mut self, account: i64, shared: bool, reconnect: bool) -> Box<dyn Transport> {
         let mut join = self.dial(account);
         for _ in 0..2000 {
             self.lobby.poll();
@@ -575,6 +583,7 @@ impl RelayFixture {
                     (close.reason, close.is_full()),
                     (CloseReason::Refused, false)
                 );
+                assert!(reconnect, "unexpected refusal on initial join");
                 join = self.dial(account);
                 continue;
             }
@@ -600,6 +609,14 @@ impl RelayFixture {
         let bytes = serde_json::to_vec(&action).unwrap();
         serde_json::from_slice(&exchange(&mut self.lobby, socket, Some(&bytes))).unwrap()
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[should_panic(expected = "unexpected refusal on initial join")]
+async fn an_initial_join_does_not_retry_a_duplicate_account() {
+    let mut fixture = RelayFixture::bind(Router::new(), false).await;
+    let _connected = fixture.join(1, false);
+    let _duplicate = fixture.join(1, false);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1068,7 +1085,7 @@ async fn lost_ticket_response_requires_a_new_ticket() {
         );
     }
     drop(player);
-    let mut fresh = f.join(1, true);
+    let mut fresh = f.rejoin(1);
     assert!(matches!(
         &f.action(&mut *fresh, Action::Refresh)[..],
         [Update::Social(_)]
@@ -1349,7 +1366,7 @@ async fn full_queue_drains_in_order_across_final_next() {
 async fn disconnect_drops_held_invite_reply() {
     let (mut f, a, mut b) = held_invite(0).await;
     drop(a);
-    let mut rejoined = f.join(2, true);
+    let mut rejoined = f.rejoin(2);
     assert!(
         matches!(&f.action(&mut *rejoined,Action::Refresh)[..],[Update::Social(s)] if s.party.is_none())
     );
@@ -1378,7 +1395,7 @@ async fn deferred_action_boundaries() {
                 .send_frame(Channel::Control, br#""CreateParty""#)
                 .unwrap();
             drop(player);
-            let mut rejoined = f.join(3, true);
+            let mut rejoined = f.rejoin(3);
             assert!(
                 matches!(&f.action(&mut *rejoined,Action::Refresh)[..],[Update::Social(s)] if s.party.is_none())
             );
