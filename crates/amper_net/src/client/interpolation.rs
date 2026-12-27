@@ -216,10 +216,13 @@ fn sample_slot<'a, E: Entity + 'a, const N: usize>(
         fresh(entry)
     }) else {
         // Deferred in every view the client still has. What is shown stays; what is not shown
-        // may have despawned before, so it waits for a fresh sample.
-        let (_, waiting) = entity(newest?)?;
+        // may have despawned before, so it waits for a fresh sample. The record is empty if the
+        // server built on a view from before the spawn.
+        let waiting = entity(newest?);
         return shown
-            .filter(|shown| shown.entity.net_id() == waiting.net_id())
+            .filter(|shown| {
+                waiting.is_none_or(|(_, entity)| entity.net_id() == shown.entity.net_id())
+            })
             .map(|shown| Sampled {
                 held: true,
                 ..shown

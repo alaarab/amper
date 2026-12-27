@@ -552,7 +552,8 @@ estimate and derives three clocks from it.
   around `R(t)`: positions linearly, angles along the short arc, everything discrete from the older view.
 - **Stale entities.** An entity deferred in the newer view has no sample there; the client treats it as missing at
   that tick and interpolates or extrapolates from its last known samples. An entity deferred
-  in all of the client's views is held where it was last shown. One that is not shown waits for a fresh sample.
+  in all of the client's views is held where it was last shown, also if those views build on one from before its
+  spawn. One that is not shown waits for a fresh sample.
 - **Extrapolation.** Past the newest sample: units continue linearly from their last two samples for at most 6 ticks
    (100 ms), then hold. The game can use additional motion fields to extrapolate and clamp to world bounds.
 - **Lower floor.** With the interval floor and 60 Hz snapshots, `m2-gate` runs without holds and `bad` holds no

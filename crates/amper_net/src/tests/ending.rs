@@ -247,3 +247,26 @@ fn an_entity_deferred_for_the_whole_history_is_held_where_it_was() {
         assert_eq!(insert(seq, actor, true), (None, vec![], 0), "{seq}");
     }
 }
+
+#[test]
+fn an_entity_deferred_since_before_its_spawn_was_acknowledged_stays() {
+    let mut history = Baselines::default();
+    let mut remote = Interpolated::default();
+    let actor = Some((1, 10));
+    for seq in 1..=2 * BASELINES {
+        let mut view = Frame::<u32, Actor, Actor, 32, 0>::default();
+        // The spawn arrives, and the later views build on one that did not have it.
+        view.units.entities[0] = actor.filter(|_| seq == 1);
+        view.units.stale[0] = seq != 1;
+        assert!(history.insert(Baseline {
+            seq: seq as u16,
+            tick: seq as Tick,
+            view,
+            acknowledged: false,
+            last_event: None
+        }));
+        remote.sample(&history, seq as f64, Bounds::default());
+        let seen = remote.units[0].as_ref().map(|unit| unit.entity);
+        assert_eq!((seen, remote.despawned.len()), (actor, 0), "{seq}");
+    }
+}
