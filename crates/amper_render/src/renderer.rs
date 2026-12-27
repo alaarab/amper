@@ -319,6 +319,7 @@ pub struct Renderer {
     gi: [Option<crate::gi::Gi>; 2],
     /// Whether a refused volume and refused boxes were logged.
     gi_warned: [bool; 2],
+    warned_instances: bool,
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     live_textures: Vec<(std::path::PathBuf, crate::TextureSource, TextureView)>,
     format: GeometryFormat,
@@ -1803,6 +1804,7 @@ impl Renderer {
             layouts,
             gi: [None, None],
             gi_warned: [false; 2],
+            warned_instances: false,
             uniforms,
             bake_atlases: Vec::new(),
             frame_groups,
@@ -3603,6 +3605,7 @@ impl Renderer {
         );
         target.swap_streams(self);
         prepared?;
+        self.cut_instances(gpu.device);
         stats.record_uploads(FrameUploads {
             uniform_bytes: target.uniforms.uploaded,
             instance_bytes: upload_instances(gpu, &mut target.instances, &self.instance_data),
@@ -4087,6 +4090,7 @@ impl Renderer {
                 crate::sky::copy_cube(encoder, cube, self.defaults.sky());
             }
         }
+        self.cut_instances(gpu.device);
         let gi_view = self.write_uniforms(gpu.queue, frame, size, stats)?;
         stats.record_uploads(FrameUploads {
             uniform_bytes: self.uniforms.uploaded,
@@ -6276,6 +6280,13 @@ impl Renderer {
                     job.order,
                 )
             });
+            let limit = instance_limit(gpu.device);
+            if kept.jobs.len() > limit {
+                kept.jobs.truncate(limit);
+                if !std::mem::replace(&mut self.warned_instances, true) {
+                    log::warn!("{}", too_many_instances(limit));
+                }
+            }
             kept.chunks.rebuild(&kept.jobs);
             kept.instances.clear();
             kept.instances
@@ -6621,6 +6632,19 @@ impl Renderer {
         !self.nears_far_plane && opaque.all(|draw| self.programs[draw.program].hides_sky)
     }
 
+    /// A frame with more instances than the device can hold in a buffer loses the last ones,
+    /// not the device.
+    fn cut_instances(&mut self, device: &Device) {
+        let limit = instance_limit(device);
+        if self.instance_data.len() > limit {
+            if !std::mem::replace(&mut self.warned_instances, true) {
+                log::warn!("{}", too_many_instances(limit));
+            }
+            self.instance_data.truncate(limit);
+            fit_instances(&mut self.draws, limit);
+        }
+    }
+
     fn draw_view(
         &self,
         pass: &mut FramePass<'_, '_>,
@@ -6659,6 +6683,9 @@ impl Renderer {
         } else {
             instances
         };
+        if draw.count == 0 {
+            return false;
+        }
         let (model, mesh, primitive, variant, level, mirrored) = draw.key;
         let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
         let program = &self.programs[part.program];
@@ -9079,13 +9106,39 @@ fn batch_filtered(
     Some((first, end - first))
 }
 
+/// How many instances one buffer of this device can hold.
+fn instance_limit(device: &Device) -> usize {
+    (device.limits().max_buffer_size / size_of::<Instance>() as u64) as usize
+}
+
+fn too_many_instances(limit: usize) -> String {
+    format!(
+        "a frame needs more than the {limit} instances this device can hold: the rest is not drawn"
+    )
+}
+
+/// Cuts the draws of a frame down to the first `limit` instances. A cut draw may draw nothing.
+fn fit_instances(draws: &mut [Draw], limit: usize) {
+    let limit = u32::try_from(limit).unwrap_or(u32::MAX);
+    for draw in draws {
+        if draw.scatter.is_none() && !draw.static_instance {
+            draw.count = draw.count.min(limit.saturating_sub(draw.instance));
+            if draw.count == 0 {
+                draw.instance = 0;
+            }
+        }
+    }
+}
+
+/// Writes the instances, of which those past the limit of the device are left out.
 fn upload_instances(gpu: &GpuCx<'_>, instances: &mut Buffer, data: &[Instance]) -> usize {
-    let bytes = bytemuck::cast_slice(data);
+    let limit = gpu.device.limits().max_buffer_size;
+    let bytes = bytemuck::cast_slice(&data[..data.len().min(instance_limit(gpu.device))]);
     if bytes.len() as u64 > instances.size() {
         *instances = buffer(
             gpu.device,
             "instances",
-            (bytes.len() as u64).next_power_of_two(),
+            (bytes.len() as u64).next_power_of_two().min(limit),
             BufferUsages::VERTEX,
         );
     }
@@ -9710,6 +9763,10 @@ pub(crate) mod shared_texture_tests {
     };
 
     pub(crate) fn device() -> Result<(wgpu::Device, wgpu::Queue), Error> {
+        device_with(wgpu::Limits::downlevel_defaults())
+    }
+
+    fn device_with(required_limits: wgpu::Limits) -> Result<(wgpu::Device, wgpu::Queue), Error> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         descriptor.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(descriptor);
@@ -9719,7 +9776,7 @@ pub(crate) mod shared_texture_tests {
         }))?;
         Ok(pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
-                required_limits: wgpu::Limits::downlevel_defaults(),
+                required_limits,
                 ..Default::default()
             },
         ))?)
@@ -9935,6 +9992,58 @@ pub(crate) mod shared_texture_tests {
             assert_eq!(renderer.frame_stats().static_resolved, expected, "{ms} ms");
         }
         Ok(())
+    }
+
+    #[test]
+    fn instances_past_the_device_limit_are_left_out() -> Result<(), Error> {
+        let limit = 256 << 10;
+        let (device, queue) = device_with(wgpu::Limits {
+            max_buffer_size: limit,
+            ..wgpu::Limits::downlevel_defaults()
+        })?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut instances = buffer(&device, "small", 1024, BufferUsages::VERTEX);
+        let instance = Instance::new(
+            Mat4::IDENTITY,
+            None,
+            crate::Look::default().payload(),
+            [0; 3],
+        );
+        let count = limit as usize / size_of::<Instance>() + 1;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let uploaded = upload_instances(&gpu, &mut instances, &vec![instance; count]);
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(uploaded, (count - 1) * size_of::<Instance>());
+        Ok(())
+    }
+
+    #[test]
+    fn a_draw_past_the_last_instance_is_cut() {
+        let draw = |instance, count, static_instance| Draw {
+            scatter: None,
+            key: (0, 0, 0, None, 0, false),
+            program: 0,
+            pipeline: 0,
+            nearest_wins: false,
+            phase: MaterialPhase::Opaque,
+            queue: 0,
+            depth: 0.,
+            instance,
+            count,
+            static_instance,
+            order: 0,
+            view: 0,
+        };
+        let mut draws = [
+            draw(0, 4, false),
+            draw(4, 4, false),
+            draw(9, 4, false),
+            draw(9, 4, true),
+        ];
+        fit_instances(&mut draws, 6);
+        let cut = draws.map(|draw| (draw.instance, draw.count));
+        assert_eq!(cut, [(0, 4), (4, 2), (0, 0), (9, 4)]);
     }
 
     #[test]
