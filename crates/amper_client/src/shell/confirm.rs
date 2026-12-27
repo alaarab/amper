@@ -28,6 +28,10 @@ pub(crate) trait DisplayHost {
     }
     /// Whether the applied display has been on screen and the device still works.
     fn drew(&self) -> bool;
+    /// Whether nothing can be drawn now, because the window is minimized or covered.
+    fn hidden(&self) -> bool {
+        false
+    }
     /// Called only when the state machine chose rollback. True for an exact snapshot.
     fn begin_revert(&mut self) -> bool {
         false
@@ -149,6 +153,13 @@ impl DisplayConfirm {
     /// against a surface that never presents.
     pub(super) fn presented(&mut self, now: Instant) {
         if self.until.is_some_and(|deadline| now < deadline) {
+            self.until = Some(now + DISPLAY_CONFIRMATION);
+        }
+    }
+
+    /// The app is in front again. A kept change that has not been drawn gets its full time.
+    pub(super) fn shown_again(&mut self, now: Instant) {
+        if self.kept_trial && self.until.is_some() {
             self.until = Some(now + DISPLAY_CONFIRMATION);
         }
     }
@@ -477,6 +488,9 @@ impl DisplayConfirm {
                 if takeover { self.fallback.take() } else { None },
             ),
         };
+        if host.hidden() {
+            self.shown_again(now);
+        }
         let expired = self.until.is_some_and(|deadline| now >= deadline);
         let lost = self.until.is_some()
             && self.missing_since.is_some_and(|since| {
@@ -749,6 +763,7 @@ mod tests {
         rebuilds: u32,
         rebuild_time: Duration,
         drew: bool,
+        hidden: bool,
         settle: Duration,
         warm: bool,
         outputs: Vec<DisplayOutput>,
@@ -763,6 +778,9 @@ mod tests {
         }
         fn drew(&self) -> bool {
             self.drew
+        }
+        fn hidden(&self) -> bool {
+            self.hidden
         }
         fn preview_ready_at(&self, started: Instant) -> Instant {
             started + self.rebuild_time
@@ -1419,6 +1437,7 @@ mod tests {
             rebuilds: 0,
             rebuild_time: Duration::ZERO,
             drew: true,
+            hidden: false,
             settle: Duration::ZERO,
             warm,
             outputs: vec![output("DP-1", 0)],
@@ -1680,6 +1699,52 @@ mod tests {
         assert!(!confirm.step(&mut host, false, false, applying + DISPLAY_CONFIRMATION));
         assert_eq!(confirm.applied(), &old);
         assert_eq!(confirm.confirmed(), &old);
+    }
+
+    /// A quality that was kept and applied, but not drawn yet, with the time it was applied.
+    fn kept_undrawn() -> (DisplayConfirm, Host, Instant) {
+        let (mut confirm, mut host, now) = playing();
+        host.requested.quality.shadow_size = 1000;
+        host.drew = false;
+        confirm.step(&mut host, true, false, now);
+        let applying = now + REBUILD_SETTLE;
+        assert!(!confirm.step(&mut host, false, false, applying));
+        assert_eq!(host.rebuilds, 1);
+        (confirm, host, applying)
+    }
+
+    #[test]
+    fn a_kept_quality_waits_while_the_window_is_hidden() {
+        let (mut confirm, mut host, applying) = kept_undrawn();
+        let new = host.requested.clone();
+        host.hidden = true;
+        let mut at = applying;
+        while at < applying + DISPLAY_CONFIRMATION * 3 {
+            at += Duration::from_secs(1);
+            assert!(!confirm.step(&mut host, false, false, at));
+            assert_eq!(confirm.applied(), &new);
+        }
+        // Back in sight it has its full time again, and the picture confirms it.
+        host.hidden = false;
+        at += DISPLAY_CONFIRMATION - FRAME;
+        assert!(!confirm.step(&mut host, false, false, at));
+        host.drew = true;
+        assert!(confirm.step(&mut host, false, false, at + FRAME));
+        assert_eq!(confirm.confirmed(), &new);
+    }
+
+    #[test]
+    fn a_kept_quality_survives_a_time_without_frames() {
+        // A phone in the background and a hidden browser tab run no frames at all.
+        let (mut confirm, mut host, applying) = kept_undrawn();
+        let new = host.requested.clone();
+        let back = applying + DISPLAY_CONFIRMATION * 3;
+        confirm.shown_again(back);
+        assert!(!confirm.step(&mut host, false, false, back));
+        assert_eq!(confirm.applied(), &new);
+        host.drew = true;
+        assert!(confirm.step(&mut host, false, false, back + FRAME));
+        assert_eq!(confirm.confirmed(), &new);
     }
 
     #[test]

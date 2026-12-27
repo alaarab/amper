@@ -5,6 +5,13 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Fixed
+
+- A quality that was kept but not drawn yet is no longer taken back after 15 seconds in which the window was minimized
+  or hidden.
+
 ## [0.3.29] - 2026-12-26
 
 One fix for the start of a game.

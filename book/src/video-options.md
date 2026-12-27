@@ -154,7 +154,9 @@ If you change the preset again during the wait, the shell uses the latest select
 The countdown in `confirm_remaining` starts once a picture was drawn with the new quality.
 You can confirm earlier, in the frame of the edit or during the wait. The edit is then saved
 after that picture. A quality that the device cannot draw therefore never reaches
-the settings file. Another edit during the wait needs its own confirmation. The point
+the settings file. Another edit during the wait needs its own confirmation.
+A confirmed quality that has not been drawn within 15 seconds is taken back.
+That time stands still while the window is minimized or hidden. The point
 light budget needs no new renderer and changes with the next frame.
 For a slider, send `confirm_display` when the player releases it, not for each step:
 each confirmation can write the settings file.

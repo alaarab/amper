@@ -301,6 +301,8 @@ struct Live<G> {
     confirm: DisplayConfirm,
     #[cfg(not(target_arch = "wasm32"))]
     rollback: Option<display::WindowSnapshot>,
+    /// The window shows nothing, because it is minimized, covered or has no size.
+    hidden: bool,
     /// Sends `ShellEvent::SettingsApplied` once the applied settings present a frame.
     notify_applied: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -698,6 +700,7 @@ impl<G: Game> Live<G> {
             placement: &self.placement,
             #[cfg(not(target_arch = "wasm32"))]
             snapshot: self.rollback.as_ref(),
+            hidden: self.hidden,
             reverting: false,
             #[cfg(target_arch = "wasm32")]
             fullscreen: &self.gestures.fullscreen,
@@ -876,6 +879,7 @@ struct DisplayApplier<'a, G> {
     placement: &'a RefCell<super::placement::Placement>,
     #[cfg(not(target_arch = "wasm32"))]
     snapshot: Option<&'a display::WindowSnapshot>,
+    hidden: bool,
     reverting: bool,
     #[cfg(target_arch = "wasm32")]
     fullscreen: &'a Rc<super::fullscreen::Fullscreen>,
@@ -931,6 +935,10 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
     fn drew(&self) -> bool {
         let applied = self.runtime.display().applied.as_ref();
         applied.is_none_or(|applied| applied.presented) && self.surface.gpu.health.check().is_ok()
+    }
+
+    fn hidden(&self) -> bool {
+        self.hidden
     }
 
     fn begin_revert(&mut self) -> bool {
@@ -1896,6 +1904,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             confirm: DisplayConfirm::new(confirmed),
             #[cfg(not(target_arch = "wasm32"))]
             rollback: None,
+            hidden: false,
             notify_applied: false,
             acquired: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2226,6 +2235,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let minimized = self.occluded || live.surface.size.contains(&0);
         #[cfg(not(target_arch = "wasm32"))]
         let minimized = minimized || self.window_status.minimized;
+        live.hidden = minimized;
         if minimized {
             live.discard_image();
         }
@@ -2820,6 +2830,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             live.window = Arc::clone(&window);
             #[cfg(target_os = "ios")]
             live.runtime.window_event(&WindowEvent::Focused(true));
+            live.confirm.shown_again(Instant::now());
             self.lifecycle.resume(live)
         };
         #[cfg(target_os = "ios")]
@@ -3360,7 +3371,13 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         match event {
             Wake::Visibility => {
                 self.sync_page_focus();
+                let shows = page_shows();
                 if let Some(live) = &mut self.live {
+                    // This comes with each change of focus too. Only a return counts.
+                    if shows && std::mem::take(&mut live.hidden) {
+                        live.confirm.shown_again(Instant::now());
+                    }
+                    live.hidden = !shows;
                     live.runtime.poll_platform(&mut live.clock);
                     // A hidden page draws no frame, and the browser may drop it.
                     live.save_if_asked(self.config.settings_key);
@@ -3499,6 +3516,14 @@ fn frame_cap(cap: Option<u32>, background: bool, fifo: bool, refresh: Option<f64
     } else {
         cap.filter(|&cap| !fifo || refresh.is_none_or(|hz| f64::from(cap) + 0.5 < hz))
     }
+}
+
+/// Whether the page is shown.
+#[cfg(target_arch = "wasm32")]
+fn page_shows() -> bool {
+    web_sys::window()
+        .and_then(|window| window.document())
+        .is_none_or(|document| !document.hidden())
 }
 
 pub(crate) enum Wake {
