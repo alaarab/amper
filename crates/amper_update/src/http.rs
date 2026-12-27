@@ -358,6 +358,9 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(20)))
                 .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
             let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
             let request = lines.next().unwrap().unwrap();
             while !lines.next().unwrap().unwrap().is_empty() {}
@@ -387,6 +390,7 @@ mod tests {
         let mut source = HttpSource::new(base);
         source.agent = ureq::Agent::config_builder()
             .proxy(None)
+            .timeout_global(Some(Duration::from_secs(60)))
             .http_status_as_error(false)
             .build()
             .into();

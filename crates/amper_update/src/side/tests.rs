@@ -242,7 +242,10 @@ fn a_file_over_the_bound_is_neither_signed_nor_read_on() {
     // Reading stops at the bound, whatever the transport makes of the failed write.
     let mut sent = 0;
     let answer = servers().fetch(&keys(), None, &mut |_, out| {
-        while out.write_all(&[b'x'; 1000]).is_ok() {
+        for _ in 0..2 * MAX_SIDE_FILE / 1000 {
+            if out.write_all(&[b'x'; 1000]).is_err() {
+                break;
+            }
             sent += 1000;
         }
         // A smaller write after the bound does not count as the file either.

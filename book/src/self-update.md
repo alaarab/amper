@@ -164,7 +164,11 @@ match HttpSource::for_game("my-game").side_file(&servers, RELEASE_KEYS, current.
 | `Unreachable` | No connection, a body that was cut off, a redirect, or another HTTP status. Some storage hosts answer 403 for a file they do not have. |
 | `Refused` | A bad signature, an older counter, the same counter with other content, a file that is too large, or not a side file. |
 
-**Store `copy.signed`, the whole file as it was published**, in a place that an update or a new install does not clear. It holds the content and the counter together, so a stop at a bad moment cannot part them. A game with no stored copy and no shipped one accepts any file you ever signed for this name. A host can still hold a newer file back and go on offering the one the game has; the signature cannot show that.
+**Store `copy.signed`, the whole file as it was published**, in a place that an update or a new install does not clear. It holds the content and the counter together, so a stop at a bad moment cannot part them. A game with no stored copy and no shipped one accepts any file you ever signed for this name. The same holds for files newer than the shipped one when the stored copy is damaged: the example then starts from the shipped copy, so that one bad file does not turn the list off for good.
+
+When two copies of the game can run at once, hold a lock while you read the stored file again, pass it to `check` with the new `copy.signed`, and rename. Otherwise the slower copy could put an older file over a newer one.
+
+A host can still hold a newer file back and go on offering the one the game has; the signature cannot show that.
 
 With your own transport, call `SideFile::fetch` with a function that writes the body. It gets the path in the release directory, returns `io::ErrorKind::NotFound` when the host has no such file, and stops when a write fails, which happens after 1 MiB:
 
