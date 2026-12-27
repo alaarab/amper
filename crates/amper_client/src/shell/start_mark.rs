@@ -213,6 +213,11 @@ impl Start {
         self.fallback
     }
 
+    /// The fallback while it has not drawn a picture. A save must not store it yet.
+    pub fn unproven(&self) -> Option<Profile> {
+        self.fallback.filter(|_| !self.over)
+    }
+
     /// The quality this start began with.
     pub fn base(&self) -> Profile {
         self.fallback.unwrap_or(self.stored)

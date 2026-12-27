@@ -199,7 +199,8 @@ Only `preset`, `quality` and `render_scale` fall back. The game sees the quality
 `cx.settings.display` from the startup function on. `cx.display.error` says why it is another
 one, as it does for a rejected change, and the Video page shows it. The settings file keeps the
 player's quality until the other one has drawn a picture. Then the shell writes the new quality
-to the file, and nothing else. If the player saved another quality in the meantime, that one stays.
+to the file, and nothing else. If the player or another running copy saved another quality since
+the start read the file, that one stays.
 
 A game that loads its settings again in its startup function still gets the fallback. If it
 sets a quality of its own there, that one is used.

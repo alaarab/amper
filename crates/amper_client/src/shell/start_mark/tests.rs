@@ -325,7 +325,7 @@ fn only_the_quality_in_the_settings_file_falls_back() {
     std::fs::write(&file, before.to_string()).unwrap();
     drop(session);
 
-    Settings::save_quality(KEY, &fallback).unwrap();
+    assert!(Settings::save_quality(KEY, &Settings::stored_quality(KEY), &fallback).unwrap());
     let after = raw();
     assert_eq!(after["display"]["preset"], "low");
     for field in ["preset", "quality", "render_scale"] {
@@ -343,7 +343,7 @@ fn a_quality_of_the_video_page_comes_back_from_a_file_without_its_mark() {
     profile.quality.scale_range = [0.5, 1.5];
     profile.render_scale = Some(1.25);
     profile.quality.ssgi = true;
-    Settings::save_quality(KEY, &profile).unwrap();
+    assert!(Settings::save_quality(KEY, &Settings::stored_quality(KEY), &profile).unwrap());
     assert_eq!(Settings::stored_quality(KEY), profile);
     Settings::load(KEY).unwrap().save(KEY).unwrap();
 }
@@ -362,6 +362,41 @@ fn a_game_that_loads_its_settings_again_still_gets_the_fallback() {
     next.insist(&mut display);
     assert_eq!(display.preset, Medium);
     assert_eq!(next.message(&Profile::of(&display)), None);
+}
+
+#[test]
+fn a_quality_saved_by_another_copy_stays() {
+    let _folder = Folder::new("other-copy");
+    let mut settings = Settings::default();
+    settings.save(KEY).unwrap();
+    let stored = Settings::stored_quality(KEY);
+    settings.display.set_preset(Medium);
+    settings.audio.music = 0.25;
+    settings.save(KEY).unwrap();
+    assert!(!Settings::save_quality(KEY, &stored, &Profile::of(&preset(Low))).unwrap());
+    assert_eq!(Settings::load(KEY).unwrap().display.preset, Medium);
+    assert_eq!(Settings::load(KEY).unwrap().audio.music, 0.25);
+}
+
+#[test]
+fn a_refused_change_after_the_first_picture_leaves_the_mark() {
+    let folder = Folder::new("refused");
+    let mut refused = start(&preset(High));
+    let _done = refused.presented(refused.base()).unwrap();
+    refused.changing();
+    refused.changed(false);
+    crash(refused);
+    assert_eq!(fallback_after(&preset(High)), Some(Low));
+    // An applied one is not to blame on the stored quality.
+    for mark in folder.marks() {
+        std::fs::remove_file(mark).unwrap();
+    }
+    let mut applied = start(&preset(High));
+    let _done = applied.presented(applied.base()).unwrap();
+    applied.changing();
+    applied.changed(true);
+    crash(applied);
+    assert_eq!(fallback_after(&preset(High)), None);
 }
 
 /// How a process ends, and whether the next start has to take it for a crash.

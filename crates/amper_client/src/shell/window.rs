@@ -113,6 +113,8 @@ where
     let visibility = VisibilityWake::new(event_loop.create_proxy())?;
     #[cfg(target_arch = "wasm32")]
     let present_proxy = event_loop.create_proxy();
+    // Before the settings: a change by another copy in between then counts as newer.
+    let stored_quality = Settings::stored_quality(config.settings_key);
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let (mut settings, mut saved_display) =
         match Settings::load_for_window(config.settings_key, G::migrate_settings) {
@@ -190,7 +192,7 @@ where
         settings: Some(settings),
         window_session: None,
         start_mark: Rc::new(RefCell::new(start_mark)),
-        stored_quality: None,
+        stored_quality,
         saved_display,
         #[cfg(not(target_arch = "wasm32"))]
         opening_audio,
@@ -1377,8 +1379,8 @@ struct App<G, F> {
     window_session: Option<Rc<RefCell<WindowSession>>>,
     /// Shared with the browser's detached startup.
     start_mark: Rc<RefCell<Start>>,
-    /// The quality in the settings file while this start uses another one.
-    stored_quality: Option<Profile>,
+    /// The quality in the settings file when this start read it.
+    stored_quality: Profile,
     saved_display: bool,
     /// The audio device, opening since before the window. The game's runtime takes it.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1498,16 +1500,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         event_loop.exit();
     }
 
-    /// Keeps the quality in the settings file until the one this start uses instead drew.
+    /// Keeps the quality in the settings file until the one this start uses instead drew. Each
+    /// new window session needs this.
     fn hold_stored_quality(&mut self) {
-        let Some(fallback) = self.start_mark.borrow().fallback() else {
-            return;
-        };
-        if self.stored_quality.is_none() {
-            self.stored_quality = Some(Settings::stored_quality(self.config.settings_key));
-            if let Some(session) = &self.window_session {
-                session.borrow_mut().unproven = Some(fallback);
-            }
+        if let Some(session) = &self.window_session {
+            session.borrow_mut().unproven = self.start_mark.borrow().unproven();
         }
     }
 
@@ -1534,14 +1531,15 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let key = self.config.settings_key;
         let (stored, runtime) = (self.stored_quality, &mut live.runtime);
         let ended = start.finished(|shown| {
-            // The player or the game may have saved another choice meanwhile.
-            if stored != Some(Settings::stored_quality(key)) {
-                return true;
+            // The player or another copy may have saved another choice meanwhile.
+            match Settings::save_quality(key, &stored, &shown) {
+                Ok(saved) => runtime.video_kept |= saved && shown.needs_video(),
+                Err(error) => {
+                    warn(&format!("could not save settings: {error}"));
+                    return false;
+                }
             }
-            runtime.video_kept |= shown.needs_video();
-            Settings::save_quality(key, &shown)
-                .inspect_err(|error| warn(&format!("could not save settings: {error}")))
-                .is_ok()
+            true
         });
         if ended && let Some(session) = &self.window_session {
             session.borrow_mut().unproven = None;
@@ -3139,7 +3137,6 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         // The file gets the name and index of the chosen output, but never a substitute for it.
         let save_output = session.borrow().confirmed.chosen_display(&fitted.display) != requested;
         self.window_session = Some(session);
-        #[cfg(not(target_arch = "wasm32"))]
         self.hold_stored_quality();
         let settings = fitted.display.clone();
         #[cfg(not(target_arch = "wasm32"))]

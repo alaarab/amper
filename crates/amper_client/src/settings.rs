@@ -1188,18 +1188,27 @@ impl Settings {
 
     /// The quality in the file, or the one a missing or unreadable file stands for.
     pub(crate) fn stored_quality(key: &str) -> Profile {
-        let settings = read(key, false)
-            .ok()
-            .flatten()
-            .and_then(|data| Self::parse_with(&data, |_, _| {}).ok())
-            .unwrap_or_default();
-        Profile::of(&settings.display)
+        Self::quality_in(read(key, false).ok().flatten().as_deref())
     }
 
-    /// Replaces the quality in the file and nothing else.
-    pub(crate) fn save_quality(key: &str, profile: &Profile) -> Result<(), Error> {
+    fn quality_in(data: Option<&str>) -> Profile {
+        let settings = data.and_then(|data| Self::parse_with(data, |_, _| {}).ok());
+        Profile::of(&settings.unwrap_or_default().display)
+    }
+
+    /// Replaces the quality in the file and nothing else. False when the file has another one
+    /// than `stored` by now, which then stays.
+    pub(crate) fn save_quality(
+        key: &str,
+        stored: &Profile,
+        profile: &Profile,
+    ) -> Result<bool, Error> {
         use serde_json::Value;
-        let mut document = read(key, false)?
+        let data = read(key, false)?;
+        if Self::quality_in(data.as_deref()) != *stored {
+            return Ok(false);
+        }
+        let mut document = data
             .and_then(|data| serde_json::from_str(&data).ok())
             .filter(Value::is_object)
             .unwrap_or_else(|| serde_json::json!({}));
@@ -1215,7 +1224,8 @@ impl Settings {
             display["video"] = 1.into();
         }
         // The write brings back unknown fields inside `quality`.
-        write(key, &serde_json::to_string_pretty(&document)?)
+        write(key, &serde_json::to_string_pretty(&document)?)?;
+        Ok(true)
     }
 
     /// Check display, audio, accessibility, input and interface values together.
