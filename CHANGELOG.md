@@ -17,6 +17,8 @@ change a JSON key.
 - A game server whose name has several addresses is reached when the first of them does not answer, for example over an
   IPv6 connection that leads nowhere. Matches and downloads over WebTransport tried the first address only, and those
   over TCP waited on it until their time was up.
+- `transport::fetch`, `fetch_status`, `https_get` and `webtransport_get` work when they are called from inside a Tokio
+  runtime. They panicked. They still block the thread that calls them.
 - On Android the pipeline cache is no longer part of the player's backup. A large cache could push an app past the
   25 MB that Android backs up, and its saves were then left out as well.
 - A phone game that is put away while its renderer still warms up goes silent, hears `Game::suspended`, and has what it

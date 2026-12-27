@@ -14,7 +14,11 @@ use crate::{
     transport::DialFailure,
 };
 use rustls::{CertificateError, pki_types::ServerName};
-use std::{fmt, io, sync::Arc};
+use std::{
+    fmt, io,
+    sync::{Arc, mpsc},
+    thread,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::{Duration, timeout},
@@ -153,6 +157,52 @@ pub fn fetch_status(authority: &str, pin: [u8; 32]) -> Result<ServerStatus, Fetc
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error).into())
 }
 
+/// Runs `request` to its end while the calling thread waits and writes the body to `sink`. The
+/// request has a thread of its own, because the caller's can already be running a runtime, and
+/// that would not start another.
+fn wait(
+    sink: &mut dyn io::Write,
+    request: impl AsyncFnOnce(&mut dyn io::Write) -> Result<u64, FetchError> + Send,
+) -> Result<u64, FetchError> {
+    let (parts, body) = mpsc::sync_channel(0);
+    let (replies, written) = mpsc::channel();
+    thread::scope(|scope| {
+        let worker = thread::Builder::new()
+            .name("amper-net-fetch".into())
+            .spawn_scoped(scope, move || {
+                super::runtime()?.block_on(request(&mut Relay { parts, written }))
+            })?;
+        for part in body {
+            let part: Vec<u8> = part;
+            if replies.send(sink.write_all(&part)).is_err() {
+                break;
+            }
+        }
+        worker
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the request's thread panicked").into()))
+    })
+}
+
+/// Hands each part of a body to the thread in [wait] and waits until it is written.
+struct Relay {
+    parts: mpsc::SyncSender<Vec<u8>>,
+    written: mpsc::Receiver<io::Result<()>>,
+}
+
+impl io::Write for Relay {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let gone = || io::Error::from(io::ErrorKind::BrokenPipe);
+        self.parts.send(buf.to_vec()).map_err(|_| gone())?;
+        self.written.recv().map_err(|_| gone())??;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Drops the first `skip` bytes: the part of a whole answer the caller already has.
 struct Rest<'a> {
     sink: &'a mut dyn io::Write,
@@ -252,7 +302,7 @@ fn session_get(
 ) -> Result<u64, FetchError> {
     check_path(path)?;
     check_agent(authority)?;
-    super::runtime()?.block_on(async {
+    wait(sink, async |sink| {
         let client = wt_client(Some(pin)).map_err(|error| io::Error::other(error.to_string()))?;
         let url = parse_url(&format!("https://{authority}{path}"), |request| request.url)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server address"))?;
@@ -358,7 +408,9 @@ fn https_get_from(
 ) -> Result<u64, FetchError> {
     check_path(path)?;
     check_agent(authority)?;
-    super::runtime()?.block_on(get(authority, pin, path, offset, limit, sink))
+    wait(sink, async |sink| {
+        get(authority, pin, path, offset, limit, sink).await
+    })
 }
 
 async fn get(

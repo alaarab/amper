@@ -591,6 +591,32 @@ async fn a_silent_tcp_address_does_not_keep_the_next_from_being_dialled() {
     assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
 }
 
+/// A caller inside a runtime blocks its thread, but it gets the file, and its writer's error.
+#[tokio::test]
+async fn a_file_can_be_fetched_from_inside_a_runtime() {
+    let mut settings = config(CertificateConfig::dev());
+    settings.files = Some(FileRoutes::new(|_| {
+        Some(FileReply::Bytes {
+            body: vec![7; 200_000],
+            content_type: "application/octet-stream",
+        })
+    }));
+    let server = QuicServer::bind(settings).unwrap();
+    let authority = server.local_addr().to_string();
+    let pin = server.cert_hash().unwrap();
+    for get in [webtransport_get as Get, https_get] {
+        let mut body = Vec::new();
+        let length = get(&authority, pin, "/big", 1 << 20, &mut body).unwrap();
+        assert_eq!((length, body), (200_000, vec![7; 200_000]));
+        // Full after one byte.
+        let refused = get(&authority, pin, "/big", 1 << 20, &mut &mut [0; 1][..]);
+        let Err(FetchError::Io(error)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
+}
+
 /// The IO thread sends the game's keepalive on both transports while the game
 /// thread sends nothing and does not poll. When it is due is pinned on a
 /// virtual clock by `the_keepalive_is_due_only_while_the_game_is_silent_and_polling`.
