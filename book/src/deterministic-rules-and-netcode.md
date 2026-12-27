@@ -223,6 +223,11 @@ For a longer headless check, run
 `AMPER_NET_SOAK=1 cargo test -p amper_net --lib soak_ -- --test-threads=1 --nocapture`.
 It simulates an hour at 60 Hz and then 3,000 joins and departures on one seat.
 After warming up, each test checks that allocations and frees balance in count and bytes on its thread.
+
+To repeat connections on native loopback, run
+`AMPER_NET_EXTRA_BATCHES=248 cargo test -p amper_net --features server,client-native --lib native_server_polling_does_not_allocate_or_free_on_loopback`.
+Each of the two initial batches and every extra batch joins and closes two WebTransport and two WebSocket clients.
+
 When a sender reaches a control budget, later control frames wait behind that frame, even across a
 long gap between polls. A normal close follows the queued frames.
 

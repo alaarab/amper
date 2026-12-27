@@ -208,7 +208,15 @@ async fn native_server_polling_does_not_allocate_or_free_on_loopback() {
 
     let mut last_id = None;
     let reason = "replaced 🧪".repeat(20);
-    for rounds in [10, 2] {
+    // Four new clients per batch, alternating both native transports.
+    let extra = std::env::var("AMPER_NET_EXTRA_BATCHES")
+        .map(|count| {
+            count
+                .parse::<usize>()
+                .expect("number of four-client batches")
+        })
+        .unwrap_or(0);
+    for rounds in [10, 2].into_iter().chain(std::iter::repeat_n(1, extra)) {
         let mut peers = Vec::new();
         for kind in [
             TransportKind::WebTransport,
