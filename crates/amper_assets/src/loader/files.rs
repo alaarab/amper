@@ -168,8 +168,10 @@ impl Assets {
 
     /// Drops the stored bytes and marks the request as `Released`, even if its read is pending.
     pub fn release_file(&mut self, id: FileId) {
-        if id.owner == self.files.owner {
-            self.files.slots.remove(&id.index);
+        if id.owner == self.files.owner
+            && let Some(FileSlot::Loading { .. }) = self.files.slots.remove(&id.index)
+        {
+            self.streams.forget_file(id);
         }
     }
 }
