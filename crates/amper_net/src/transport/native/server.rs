@@ -1141,8 +1141,8 @@ async fn serve_session(
         io::Seek::seek(file, io::SeekFrom::Start(offset))?;
     }
     let length = length - offset;
-    let session = request.ok().await?;
-    let mut stream = session.open_uni().await?;
+    let session = within(request.ok()).await?;
+    let mut stream = within(session.open_uni()).await?;
     let sent = async {
         within(stream.write_all(&length.to_be_bytes())).await?;
         if let Some(FileReply::Bytes { body, .. }) = &reply {
