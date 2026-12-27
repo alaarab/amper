@@ -2972,7 +2972,14 @@ async fn failed_dials_report_why_they_failed() {
         }
     };
     let silent = ConnectConfig::new(silent_udp.local_addr().unwrap().to_string());
+    // wall-clock: a silent destination gets only the initial dial budget.
+    let begun = Instant::now();
     let report = dial_report(&mut connect_webtransport(&silent)).await;
+    let elapsed = begun.elapsed();
+    assert!(
+        elapsed >= CONNECT_TIMEOUT && elapsed < Duration::from_secs(5),
+        "{elapsed:?}"
+    );
     assert_eq!(report.failed, [Some((WebTransport, TimedOut)), None]);
     // Darwin silently drops SYNs for a bound, non-listening socket.
     // Release it just before the dial to exercise a real TCP refusal.
@@ -3276,6 +3283,13 @@ impl SlowLine {
         delay: Duration,
         mut lost: impl FnMut(u64) -> bool + Send + 'static,
     ) -> Self {
+        Self::with_delays(server, move |n| (!lost(n)).then_some(delay)).await
+    }
+
+    async fn with_delays(
+        server: SocketAddr,
+        mut next: impl FnMut(u64) -> Option<Duration> + Send + 'static,
+    ) -> Self {
         let any = (Ipv4Addr::LOCALHOST, 0);
         let near = Arc::new(tokio::net::UdpSocket::bind(any).await.unwrap());
         let far = Arc::new(tokio::net::UdpSocket::bind(any).await.unwrap());
@@ -3292,9 +3306,9 @@ impl SlowLine {
                     }
                     Ok(len) = far.recv(&mut down) => (false, down[..len].to_vec()),
                 };
-                if lost(number) {
+                let Some(delay) = next(number) else {
                     continue;
-                }
+                };
                 let (near, far) = (near.clone(), far.clone());
                 tokio::spawn(async move {
                     // wall-clock: the line's delay
@@ -3316,6 +3330,53 @@ impl Drop for SlowLine {
     fn drop(&mut self) {
         self.relay.abort();
     }
+}
+
+/// Replay the first 64 datagrams of the seed 3 line in #171. Microseconds, zero for loss.
+// Python: r = random.Random(3)
+// [0 if r.random() < .02 else round(r.uniform(100, 160) * 1000) for _ in range(64)]
+#[tokio::test]
+async fn seed_three_joins_with_100ms_delay_60ms_jitter_and_two_percent_loss() {
+    const TRACE: [u64; 64] = [
+        132654, 136235, 103932, 0, 115561, 159739, 150188, 138344, 138092, 131391, 140285, 145494,
+        118076, 151932, 143129, 142848, 123698, 126677, 152732, 108158, 157929, 137599, 130435,
+        121055, 135055, 140919, 151384, 140276, 151638, 154282, 142829, 149896, 117097, 151237,
+        105311, 124628, 117633, 152366, 136872, 143106, 152854, 130325, 118580, 135986, 111843,
+        136628, 102546, 118830, 153800, 127625, 138633, 133556, 156437, 125871, 114258, 158668,
+        132906, 0, 134798, 136948, 103605, 127975, 121155, 144282,
+    ];
+    assert_eq!(TRACE.iter().position(|&us| us == 0), Some(3));
+    let settings = ServerConfig::new(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
+        CertificateConfig::dev(),
+        test_policy(&[]),
+    );
+    let mut server = QuicServer::bind(settings).unwrap();
+    let line = SlowLine::with_delays(server.local_addr(), |n| {
+        let us = TRACE[(n as usize - 1) % TRACE.len()];
+        (us != 0).then(|| Duration::from_micros(us))
+    })
+    .await;
+    let mut endpoint = ConnectConfig::new(line.address.to_string());
+    endpoint.cert_hash = server.cert_hash();
+    // wall-clock: measure the dial against the client's five-second budget.
+    let begun = Instant::now();
+    let mut client = connect_webtransport(&endpoint);
+    let failed = until(|| {
+        let mut closed = false;
+        client.poll(&mut |event| closed |= matches!(event, Received::Closed(_)));
+        (closed || client.is_open()).then_some(closed)
+    })
+    .await;
+    assert!(
+        !failed,
+        "{:?} {:?}",
+        client.connect_report(),
+        server.admission_stats()
+    );
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    join(&mut server, &mut client).await;
+    assert_eq!(server.admission_stats(), AdmissionStats::default());
 }
 
 /// QUIC knows nothing of the line yet when one of the first datagrams is lost, and takes a second
