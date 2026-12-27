@@ -884,6 +884,7 @@ fn wait_for(path: &Path) {
         if path.exists() {
             return;
         }
+        // wall-clock: poll backoff for the file written by the other process
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     panic!("{} never came", path.display());

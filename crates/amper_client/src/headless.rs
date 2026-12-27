@@ -3562,6 +3562,7 @@ mod tests {
         let started = std::time::Instant::now();
         while client.game().waits && started.elapsed() < std::time::Duration::from_secs(10) {
             client.step(1);
+            // wall-clock: poll backoff while the loader thread restores the model
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(client.assets().error(id).is_some());

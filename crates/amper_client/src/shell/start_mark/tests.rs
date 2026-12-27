@@ -415,6 +415,7 @@ fn a_process_the_system_ends_takes_its_mark_back_and_a_killed_one_does_not() {
         TEST_CONFIG.set(Some(dir.into()));
         // Whatever goes wrong here, neither process waits for ever.
         std::thread::spawn(|| {
+            // wall-clock: hang guard if the parent fails to end this child
             std::thread::sleep(Duration::from_secs(30));
             std::process::abort();
         });
@@ -505,6 +506,7 @@ fn a_process_the_system_ends_takes_its_mark_back_and_a_killed_one_does_not() {
             if status.is_some() {
                 break;
             }
+            // wall-clock: poll backoff until the child exits, bounded by one minute
             std::thread::sleep(Duration::from_millis(100));
         }
         let Some(status) = status else {

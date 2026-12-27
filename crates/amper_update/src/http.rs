@@ -352,6 +352,7 @@ mod tests {
                 }
                 tries += 1;
                 assert!(tries < 10_000, "nobody asked");
+                // wall-clock: poll backoff for a bounded nonblocking accept loop
                 std::thread::sleep(Duration::from_millis(2));
             };
             stream.set_nonblocking(false).unwrap();
@@ -463,7 +464,8 @@ mod tests {
     }
 }
 
-/// Against the live host: `cargo test -p amper_update --features http -- --ignored live`.
+/// Set `AMPER_LIVE_PACKAGE` to a published package on the live host, then run
+/// `cargo test -p amper_update --features http -- --ignored live`.
 #[cfg(test)]
 #[test]
 #[ignore = "network"]
@@ -480,7 +482,9 @@ fn live_dl_amperhall_com() {
         .collect::<Vec<_>>()
         .try_into()
         .unwrap();
-    let source = HttpSource::new(&format!("{DEFAULT_HOST}/hellhalt/windows"));
+    let package =
+        std::env::var("AMPER_LIVE_PACKAGE").expect("set AMPER_LIVE_PACKAGE for the live test");
+    let source = HttpSource::new(&format!("{DEFAULT_HOST}/{package}/windows"));
     let manifest = source.manifest(&[key]).unwrap();
     assert!(
         !manifest.regions.is_empty(),

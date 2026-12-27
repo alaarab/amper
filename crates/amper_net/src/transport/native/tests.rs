@@ -509,6 +509,7 @@ async fn a_silent_address_does_not_keep_the_next_from_being_dialled() {
                 Ok(async move { connecting.await.map_err(ClientError::from) })
             };
             let failed = |error| ClientError::IoError(Arc::new(error));
+            // wall-clock: epoch for the dialler's address schedule
             let until = time::Instant::now() + CONNECT_TIMEOUT;
             super::client::dial_first(&addresses, until, connect, failed, |_| false).await
         }
@@ -607,6 +608,7 @@ async fn a_silent_tcp_address_does_not_keep_the_next_from_being_dialled() {
     let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = server.local_addr().unwrap();
     let dial = |addresses: Vec<SocketAddr>| async move {
+        // wall-clock: epoch for spacing address attempts within the handshake budget
         let until = time::Instant::now() + super::HANDSHAKE_TIMEOUT;
         let open = |socket| std::future::ready(Ok(socket));
         let same = std::convert::identity;
@@ -1148,8 +1150,15 @@ async fn a_file_is_found_among_the_other_streams_of_its_connection() {
             open.push(stream);
         }
         open[3].reset(1u32.into()).unwrap();
-        // The client's endpoint takes these before the file.
-        sleep(Duration::from_millis(50)).await;
+        // Wait for the client to reject the other session's stream. This puts the
+        // incomplete headers ahead of the file even on a busy host.
+        assert!(
+            timeout(WAIT, open[4].stopped())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
         let mut file = session.open_uni().await.unwrap();
         file.write_all(&2u64.to_be_bytes()).await.unwrap();
         file.write_all(b"hi").await.unwrap();

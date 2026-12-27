@@ -352,6 +352,7 @@ mod tests {
             (left_at(&display, size, [2100, 200]), Some([2100, 200])),
         ] {
             let mut placement = before;
+            // wall-clock: epoch for the substitute window placement
             placement.opened_elsewhere(Instant::now());
             assert!(
                 placement.pending(),
@@ -385,6 +386,7 @@ mod tests {
         let size = [1600, 900];
         let saved = [2100, 200];
         let mut placement = left_at(&display, size, saved);
+        // wall-clock: epoch for the substitute window placement
         placement.opened_elsewhere(Instant::now());
         for at in [None, Some([100, 77]), None, Some([100, 77])] {
             placement.record(&display, None, size, at, false);

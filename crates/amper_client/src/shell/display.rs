@@ -1942,6 +1942,7 @@ mod tests {
 
     #[test]
     fn a_window_without_images_is_configured_again_once() {
+        // wall-clock: epoch for the simulated image times
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
         let mut drought = Drought::default();
@@ -1962,6 +1963,7 @@ mod tests {
 
     #[test]
     fn only_an_idle_gpu_and_time_in_a_row_configure_a_window_again() {
+        // wall-clock: epoch for the simulated GPU and image times
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
         // A slow GPU still works on the frames that hold the images.
