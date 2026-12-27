@@ -570,7 +570,8 @@ directions.
 that is already dialling, `Join::connect(config, protocol)` dials first, and `with_body` appends the game's join
 bytes after the version and kind bytes, such as a room code or a defs digest. `poll` moves the handshake one step
 and returns a `JoinState`: `Connecting`, `Waiting`, `Seat(seat)` or `Closed(close)`. `wait` is the native blocking
-form of that loop with a deadline. Once a seat is known the game builds its session and calls `ready`, which sends
+form of that loop. Pass `Duration::MAX` to wait without a deadline. Once a seat is known the game builds its
+session and calls `ready`, which sends
 `Ready` and returns the connection for `ClientSession::frame` or `MatchLink::connect`.
 
 The handshake consumes no message except `Welcome`: reliable frames are held, datagrams keep the newest 64, and

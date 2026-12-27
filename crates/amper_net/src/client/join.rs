@@ -332,14 +332,14 @@ impl Join {
     /// [`Join::poll`] instead.
     #[allow(clippy::disallowed_methods)] // A host's blocking wait, not rules: the wall clock is fine here.
     pub fn wait(&mut self, timeout: Duration) -> Result<Seat, JoinError> {
-        let deadline = std::time::Instant::now() + timeout;
+        let start = std::time::Instant::now();
         loop {
             match self.poll()? {
                 JoinState::Seat(seat) => return Ok(seat),
                 JoinState::Closed(close) => return Err(JoinError::Closed(close)),
                 JoinState::Connecting | JoinState::Waiting => {}
             }
-            if std::time::Instant::now() >= deadline {
+            if start.elapsed() >= timeout {
                 return Err(JoinError::Timeout);
             }
             std::thread::sleep(JOIN_POLL);
@@ -354,6 +354,19 @@ mod progress_tests {
         client::{Failure, JoinProgress, JoinTask},
         transport::{MemServer, ServerTransport},
     };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blocking_join_accepts_an_unlimited_wait() {
+        let mut server = MemServer::for_attached_sessions();
+        let (conn, client) = server.connect();
+        let mut join = Join::new(Box::new(client), JoinProtocol::new(1, 1, 2, 3));
+        server
+            .send_frame(conn, Channel::Control, &[1, 2, 7])
+            .unwrap();
+        server.advance_to(Duration::from_secs(1));
+        assert_eq!(join.wait(Duration::MAX), Ok(7));
+    }
 
     #[test]
     fn full_before_welcome_is_visible_without_changing_legacy_poll() {
