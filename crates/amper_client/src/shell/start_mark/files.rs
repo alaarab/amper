@@ -121,6 +121,7 @@ impl Mark {
         }
     }
 
+    /// Removes the file, because this start says nothing about its quality any more.
     pub fn remove(self) {
         // Empty first: if the file cannot be removed, it still says nothing.
         let _ = self.file.set_len(0);

@@ -42,6 +42,7 @@ pub(crate) struct Profile {
 }
 
 impl Profile {
+    /// The part of `display` that a fallback replaces.
     pub fn of(display: &DisplaySettings) -> Self {
         Self {
             preset: display.preset,
@@ -50,6 +51,7 @@ impl Profile {
         }
     }
 
+    /// Replaces that part of `display`. Window, monitor and the rest stay.
     pub fn apply(self, display: &mut DisplaySettings) {
         display.preset = self.preset;
         display.quality = self.quality;

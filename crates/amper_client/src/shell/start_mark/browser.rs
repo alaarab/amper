@@ -46,6 +46,7 @@ impl Mark {
         }
     }
 
+    /// Takes back what this start tries.
     pub fn cut(&mut self) {
         // Without a text nothing was tried yet.
         if !self.text.is_empty() {
@@ -53,6 +54,7 @@ impl Mark {
         }
     }
 
+    /// Removes the entry, because this start says nothing about its quality any more.
     pub fn remove(self) {
         if !PANICKED.get()
             && let Some(storage) = storage()
