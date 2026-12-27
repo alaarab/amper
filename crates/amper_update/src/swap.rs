@@ -632,6 +632,16 @@ pub(crate) fn undo_waiting(dir: &Path) -> io::Result<Recovered> {
     }
 }
 
+/// Whether the program of `release` waits beside the running one for it to close.
+pub(crate) fn waits_for(dir: &Path, release: &Manifest) -> io::Result<bool> {
+    let Some(swap) = Swap::open(dir)? else {
+        return Ok(false);
+    };
+    Ok(release_id(&swap.journal.release) == release_id(release)
+        && !swap.settled(dir)?
+        && swap.waiting(dir)?.is_some())
+}
+
 /// [undo_waiting], but a new program that waits is left alone. False when one does.
 pub(crate) fn repair_unless_waiting(dir: &Path) -> io::Result<bool> {
     if let Some(swap) = Swap::open(dir)?

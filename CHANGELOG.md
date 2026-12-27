@@ -15,6 +15,11 @@ change a JSON key.
   file apart. See "Publish a small file beside the release" on the self-update page. Nothing changes for a game that
   does not use it.
 
+### Fixed
+
+- With two copies of a game open on Windows, the second one no longer cancels an update that the first one applied and
+  that waits for the game to close. `apply` returns an error there and leaves the update alone.
+
 ## [0.3.29] - 2026-12-26
 
 One fix for the start of a game.

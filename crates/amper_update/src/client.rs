@@ -5,7 +5,7 @@ use crate::{
     swap::{
         BRIEF_TRIES, JOURNAL_TEMP, LOCK_TRIES, Recovered, Swap, away_paths, can_wait, check_staged,
         hand_over_failed, interrupted, lock, new_path, old_path, refused, repair_unless_waiting,
-        running_program, undo_waiting, unprotected,
+        running_program, undo_waiting, unprotected, waits_for,
     },
     updates_off,
 };
@@ -341,7 +341,8 @@ impl Write for Checked<'_> {
 /// one is renamed away.
 ///
 /// Fails without changing anything when the install no longer fits `plan`, because another copy
-/// of the game updated it.
+/// of the game updated it. That also goes for a copy that left this release waiting on Windows:
+/// the new program takes over as soon as every copy has closed.
 pub fn apply(dir: &Path, remote: &Manifest, plan: &Plan) -> io::Result<()> {
     refuse_when_off()?;
     if hand_over_failed() {
@@ -350,6 +351,11 @@ pub fn apply(dir: &Path, remote: &Manifest, plan: &Plan) -> io::Result<()> {
         ));
     }
     let _held = lock(dir, LOCK_TRIES)?;
+    if waits_for(dir, remote)? {
+        return Err(io::Error::other(
+            "the update is ready and waits for the game to close; close every copy and start it again",
+        ));
+    }
     if undo_waiting(dir)? != Recovered::Nothing || self::plan(dir, remote)? != *plan {
         return Err(io::Error::other(
             "the installed files have changed; check for updates again",

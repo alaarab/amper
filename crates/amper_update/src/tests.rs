@@ -832,6 +832,35 @@ fn interrupted_before_the_program() -> (Dir, (Dir, Manifest), Plan) {
     (install, v2, plan)
 }
 
+/// Two copies of the game run: one applied the update and closes, the other applies it as well.
+#[test]
+fn a_second_copy_leaves_the_program_that_waits_for_the_first_one() {
+    let (install, (_, v2), old_plan) = interrupted_before_the_program();
+    let dir = &install.0;
+    let before = contents(dir);
+    // Its plan is from before the first one's update, or from after it.
+    for plan in [old_plan, plan(dir, &v2).unwrap()] {
+        assert!(apply(dir, &v2, &plan).is_err());
+        assert_eq!(contents(dir), before);
+    }
+    let mut rename = |from: &Path, to: &Path| fs::rename(from, to);
+    let taken = take_name(dir, 0, &mut rename, &mut || Ok(())).unwrap();
+    assert_eq!(taken, Recovered::Finished);
+    assert_eq!(install.read("game.exe"), "exe v2");
+}
+
+#[test]
+fn a_newer_release_replaces_the_one_that_waits() {
+    let (install, _, _) = interrupted_before_the_program();
+    let dir = &install.0;
+    let (v3, manifest) = release(&[("a.pak", "a3"), ("game.exe", "exe v3")], "v3");
+    let waiting = plan(dir, &manifest).unwrap();
+    assert!(apply(dir, &manifest, &waiting).is_err());
+    assert_eq!(install.read("a.pak"), "a1");
+    update(dir, &v3.0).unwrap();
+    assert_eq!(install.read("game.exe"), "exe v3");
+}
+
 #[test]
 fn a_game_installed_again_over_a_cut_update_stays_as_installed() {
     let (install, _, _) = interrupted_before_the_program();
