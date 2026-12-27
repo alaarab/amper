@@ -448,11 +448,12 @@ impl Swap {
             let parent = target(dir, path)?;
             let old = old_path(&parent);
             if exists(&old)? {
-                // A stop after creating the directory can leave it empty.
-                // Never remove an unrelated file that appeared inside it.
+                // After undoing the children, anything still here belongs to the player.
                 if exists(&parent)? {
                     step()?;
-                    fs::remove_dir(&parent)?;
+                    if fs::remove_dir(&parent).is_err() {
+                        preserve(&parent, &parent)?;
+                    }
                 }
                 step()?;
                 patient(|| fs::rename(&old, &parent))?;
@@ -507,11 +508,13 @@ impl Placed {
             return Ok(());
         }
         let old = old_path(&target);
-        if old.is_dir() {
+        if is_directory(&old) {
             // The release has a file where a directory was.
             step()?;
-            if self.is_new(dir)? {
+            if self.is_new(dir).unwrap_or(false) {
                 remove(&target)?;
+            } else if exists(&target)? {
+                preserve(&target, &target)?;
             }
             step()?;
             return patient(|| fs::rename(&old, &target));
