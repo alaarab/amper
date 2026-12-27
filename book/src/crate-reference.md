@@ -277,8 +277,10 @@ Self-update for a packaged game: a manifest of files, sizes and SHA-256 hashes; 
 serve; planning, downloading, verification, an atomic swap with a backup, cleanup and relaunch. The transport is
 the caller's, so an update fits into the game's own loading screen. Manifests are signed with an Ed25519 release key, and
 clients check them with `Manifest::parse_signed` ([Ship signed updates](self-update.md)).
+`SideFile` signs and checks a small file beside the release that changes more often than the build.
 
-Use it directly in a launcher or a dedicated update binary. It has no features.
+Use it directly in a launcher or a dedicated update binary. The feature `http` adds `http::HttpSource`, which downloads
+from an HTTPS host. It is off by default.
 
 ### `amper_accounts`
 

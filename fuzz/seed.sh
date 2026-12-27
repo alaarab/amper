@@ -15,4 +15,5 @@ find examples crates templates -name '*.anim.json' -size -20k | head -2 | xargs 
 find examples crates templates -name '*.prefab.json' -size -20k | head -3 | xargs -r cp -t $c/scene/
 cp crates/amper_client/src/intro/Alegreya-Bold.ttf $c/asset_json/
 printf '{"version":"v1","files":[{"path":"game","size":1,"sha256":"%s"}]}' "$(printf 'a%.0s' {1..64})" > $c/update/seed
+printf 'amper-side-file-v1 1 %s\n[]' "$(printf 'a%.0s' {1..128})" > $c/update/side
 printf '{"format":1}' > $c/save/seed
