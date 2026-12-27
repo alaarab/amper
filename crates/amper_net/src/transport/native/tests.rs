@@ -3286,9 +3286,9 @@ impl SlowLine {
         Self::with_delays(server, move |n| (!lost(n)).then_some(delay)).await
     }
 
-    async fn with_delays(
+    async fn with_delays<D: IntoIterator<Item = Duration>>(
         server: SocketAddr,
-        mut next: impl FnMut(u64) -> Option<Duration> + Send + 'static,
+        mut next: impl FnMut(u64) -> D + Send + 'static,
     ) -> Self {
         let any = (Ipv4Addr::LOCALHOST, 0);
         let near = Arc::new(tokio::net::UdpSocket::bind(any).await.unwrap());
@@ -3306,20 +3306,20 @@ impl SlowLine {
                     }
                     Ok(len) = far.recv(&mut down) => (false, down[..len].to_vec()),
                 };
-                let Some(delay) = next(number) else {
-                    continue;
-                };
-                let (near, far) = (near.clone(), far.clone());
-                tokio::spawn(async move {
-                    // wall-clock: the line's delay
-                    sleep(delay).await;
-                    let _ = if to_server {
-                        far.send(&body).await
-                    } else {
-                        near.send_to(&body, client.expect("the client spoke first"))
-                            .await
-                    };
-                });
+                for delay in next(number) {
+                    let body = body.clone();
+                    let (near, far) = (near.clone(), far.clone());
+                    tokio::spawn(async move {
+                        // wall-clock: the line's delay
+                        sleep(delay).await;
+                        let _ = if to_server {
+                            far.send(&body).await
+                        } else {
+                            near.send_to(&body, client.expect("the client spoke first"))
+                                .await
+                        };
+                    });
+                }
             }
         });
         Self { address, relay }
@@ -3376,6 +3376,56 @@ async fn seed_three_joins_with_100ms_delay_60ms_jitter_and_two_percent_loss() {
     );
     assert!(begun.elapsed() < Duration::from_secs(5));
     join(&mut server, &mut client).await;
+    assert_eq!(server.admission_stats(), AdmissionStats::default());
+}
+
+#[tokio::test]
+async fn native_join_reaches_ready_through_loss_duplication_and_reordering() {
+    use crate::client::{Join, JoinState};
+
+    let mut server = QuicServer::bind(ServerConfig::new(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
+        CertificateConfig::dev(),
+        test_policy(&[]),
+    ))
+    .unwrap();
+    // Drop the fourth packet. A late copy of the initial packet trails the
+    // next flight, and every third packet after that gets a second delivery.
+    let fast = Duration::from_millis(100);
+    let line = SlowLine::with_delays(server.local_addr(), move |n| match n {
+        1 => vec![fast, Duration::from_millis(600)],
+        4 => vec![],
+        n if n % 3 == 0 => vec![fast, SLOW],
+        _ => vec![SLOW],
+    })
+    .await;
+    let mut endpoint = ConnectConfig::new(line.address.to_string());
+    endpoint.cert_hash = server.cert_hash();
+    let mut client = connect_webtransport(&endpoint);
+    open(&mut client, TransportKind::WebTransport).await;
+
+    let mut join = Join::new(Box::new(client), JoinProtocol::new(1, 1, 2, 3)).with_body(&JOIN[2..]);
+    assert_eq!(join.poll(), Ok(JoinState::Waiting));
+    let id = server_join(&mut server).await;
+    server.send_frame(id, Channel::Control, &[1, 2, 7]).unwrap();
+    let state = until(|| match join.poll().unwrap() {
+        JoinState::Waiting => None,
+        state => Some(state),
+    })
+    .await;
+    assert_eq!(state, JoinState::Seat(7));
+    let _client = join.ready().unwrap();
+    until(|| {
+        let mut ready = false;
+        server.poll(&mut |conn, event| {
+            assert_eq!(conn, id);
+            assert_eq!(event, ServerEvent::Frame(Channel::Control, &[1, 3]));
+            assert!(!ready);
+            ready = true;
+        });
+        ready.then_some(())
+    })
+    .await;
     assert_eq!(server.admission_stats(), AdmissionStats::default());
 }
 
