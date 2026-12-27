@@ -509,7 +509,8 @@ async fn a_silent_address_does_not_keep_the_next_from_being_dialled() {
                 Ok(async move { connecting.await.map_err(ClientError::from) })
             };
             let failed = |error| ClientError::IoError(Arc::new(error));
-            super::client::dial_first(&addresses, connect, failed).await
+            let until = time::Instant::now() + CONNECT_TIMEOUT;
+            super::client::dial_first(&addresses, until, connect, failed).await
         }
     };
     // Poll the dialler before the deadline, without waiting for either handshake.
@@ -531,8 +532,8 @@ async fn a_silent_address_does_not_keep_the_next_from_being_dialled() {
     assert!(matches!(failed, Err(ClientError::QuinnError(_))));
 }
 
-/// Most hosts name `localhost` with an IPv6 and an IPv4 address. The server has only the second,
-/// and something that never answers has the first, as on a network whose IPv6 leads nowhere.
+/// The first address of a name never answers, as on a network whose IPv6 leads nowhere. The
+/// server has only the second.
 #[tokio::test]
 async fn a_name_is_dialled_at_every_address_it_has() {
     let mut settings = config(CertificateConfig::dev());
@@ -542,13 +543,13 @@ async fn a_name_is_dialled_at_every_address_it_has() {
             content_type: "text/plain",
         })
     }));
-    if ipv6_loopback().is_none() {
+    let Some(address) = ipv6_loopback() else {
         return;
-    }
+    };
     let mut server = QuicServer::bind(settings).unwrap();
-    let port = server.local_addr().port();
-    let _silent = UdpSocket::bind((Ipv6Addr::LOCALHOST, port));
-    let authority = format!("localhost:{port}");
+    let silent = UdpSocket::bind(address).unwrap();
+    let addresses = vec![silent.local_addr().unwrap(), server.local_addr()];
+    let authority = nat64::tests::localhost_at(addresses);
     let pin = server.cert_hash().unwrap();
     let mut dial = ConnectConfig::new(&authority);
     dial.cert_hash = Some(pin);
@@ -561,6 +562,19 @@ async fn a_name_is_dialled_at_every_address_it_has() {
         webtransport_get(&authority, pin, "/hello", 16, &mut body).map(|_| body)
     });
     assert_eq!(body.await.unwrap().unwrap(), b"hi");
+}
+
+/// Ten silent addresses, one after the other, would take all the time a connection has.
+#[tokio::test]
+async fn the_last_of_many_addresses_is_dialled_in_time() {
+    let server = QuicServer::bind(config(CertificateConfig::dev())).unwrap();
+    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut addresses = vec![silent.local_addr().unwrap(); 10];
+    addresses.push(server.local_addr());
+    let mut dial = ConnectConfig::new(nat64::tests::localhost_at(addresses));
+    dial.cert_hash = server.cert_hash();
+    let mut client = connect_webtransport(&dial);
+    open(&mut client, TransportKind::WebTransport).await;
 }
 
 /// The same for the TCP roads. Linux drops the handshake of a listener with a full queue, as a
@@ -578,16 +592,19 @@ async fn a_silent_tcp_address_does_not_keep_the_next_from_being_dialled() {
     }
     let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = server.local_addr().unwrap();
+    let until = time::Instant::now() + super::HANDSHAKE_TIMEOUT;
     let opened = timeout(
         super::HANDSHAKE_TIMEOUT / 2,
-        super::client::dial_tcp(&[silent, address]),
+        super::client::dial_tcp(&[silent, address], until),
     )
     .await
     .expect("the server's address is dialled while the first is silent");
     assert_eq!(opened.unwrap().peer_addr().unwrap(), address);
 
     drop(server);
-    let refused = super::client::dial_tcp(&[address]).await.unwrap_err();
+    let refused = super::client::dial_tcp(&[address], until)
+        .await
+        .unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
 }
 

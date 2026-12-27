@@ -21,7 +21,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    time::{Duration, timeout},
+    time::{Duration, Instant, timeout},
 };
 use tokio_rustls::TlsConnector;
 use web_transport_quinn::{ClientError, ConnectError, Session};
@@ -307,7 +307,8 @@ fn session_get(
         let client = wt_client(Some(pin)).map_err(|error| io::Error::other(error.to_string()))?;
         let url = parse_url(&format!("https://{authority}{path}"), |request| request.url)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server address"))?;
-        let (_client, session) = timeout(CONNECT, wt_connect(client, Some(pin), url))
+        let until = Instant::now() + CONNECT;
+        let (_client, session) = timeout(CONNECT, wt_connect(client, Some(pin), url, until))
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
             .map_err(session_refused)?;
@@ -429,8 +430,9 @@ async fn get(
     let port = port.parse().map_err(|_| bad_address())?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let name = ServerName::try_from(host.to_owned()).map_err(|_| bad_address())?;
+    let until = Instant::now() + CONNECT;
     let connect = async {
-        let tcp = dial_tcp(&nat64::lookup(host, port).await?).await?;
+        let tcp = dial_tcp(&nat64::lookup(host, port).await?, until).await?;
         tcp.set_nodelay(true)?;
         TlsConnector::from(Arc::new(tls)).connect(name, tcp).await
     };

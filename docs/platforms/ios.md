@@ -155,8 +155,8 @@ Name servers by hostname where you can. The native transport resolves a
 hostname through the system resolver, which on an IPv6-only network returns
 NAT64 addresses for an IPv4-only server, and binds its socket to the family of
 the address it dials. When a name has several addresses, the next one is dialled
-beside the last after a quarter of a second without an answer, on both
-transports, so an IPv6 address that leads nowhere does not hide an IPv4 one.
+beside the last after a quarter of a second without an answer, or sooner when
+there are many, on both transports, with IPv6 and IPv4 addresses in turn, so an IPv6 address that leads nowhere does not hide an IPv4 one.
 
 Match connections and `amper_net` downloads also reach a server given as an
 IPv4 literal there, such as the second address of `set_fallback_host`. Without
