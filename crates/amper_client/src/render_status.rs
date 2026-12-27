@@ -367,7 +367,10 @@ impl RenderStatus {
     pub(crate) fn set_uploaded(&self, id: ModelId, revision: u64) {
         let mut models = self.models();
         models.uploaded.insert(id.0, revision);
-        models.failed.remove(&id.0);
+        // A new renderer reports again what it took over, also when a later revision has failed.
+        if (models.failed.get(&id.0)).is_some_and(|(failed, _)| *failed <= revision) {
+            models.failed.remove(&id.0);
+        }
     }
 
     pub(crate) fn set_upload_error(&self, id: ModelId, revision: u64, error: String) {
@@ -534,6 +537,17 @@ mod tests {
         status.begin_frame();
         status.begin_frame();
         assert_eq!(status.asked_models(), [ModelId(3), ModelId(100)]);
+    }
+
+    #[test]
+    fn an_older_upload_that_is_reported_late_keeps_a_newer_failure() {
+        let status = RenderStatus::default();
+        let failed = |status: &RenderStatus| status.models().failed.contains_key(&1);
+        status.set_upload_error(ModelId(1), 2, "broken".into());
+        status.set_uploaded(ModelId(1), 1);
+        assert!(failed(&status));
+        status.set_uploaded(ModelId(1), 2);
+        assert!(!failed(&status));
     }
 
     #[test]

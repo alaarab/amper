@@ -26,7 +26,7 @@ change a JSON key.
 - `sphere`, `capsule`, `disc`, `lathe` and the other built-in shapes work above 65,536 vertices. They panicked in debug
   builds and had wrong triangles in release builds. With exactly 65,536 they could lack triangles in a browser.
 - A frame with more instances than the device can hold in one buffer loses the last ones, with a line in the log. It
-  used to end in a validation error.
+  used to end in a validation error. A single `MultiMesh` above that size still does.
 - A model whose released pixels cannot be loaded again leaves the upload queue after three attempts, so a still menu can
   save power.
 - A full test `Recorder` prints a line when it starts to drop calls.

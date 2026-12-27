@@ -3271,8 +3271,8 @@ mod tests {
         id: ModelId,
         budget: Option<usize>,
         show: Show,
-        /// Another model, which the scene draws before `id`.
-        first: Option<ModelId>,
+        /// Other models, which the scene draws before `id`.
+        first: Vec<ModelId>,
         uploaded: bool,
     }
 
@@ -3293,7 +3293,7 @@ mod tests {
                 cx.render.set_upload_budget(bytes);
             }
             self.uploaded = cx.render.uploaded(cx.assets, self.id);
-            if let Some(first) = self.first {
+            for &first in &self.first {
                 cx.scene.mesh(first, Affine3A::IDENTITY, &Look::default());
             }
             let view = TargetView {
@@ -3329,7 +3329,7 @@ mod tests {
                     id,
                     budget,
                     show,
-                    first: None,
+                    first: Vec::new(),
                     uploaded: false,
                 })
             },
@@ -3399,7 +3399,7 @@ mod tests {
         let assets = client.runtime.assets_mut();
         let first = assets.reserve_terrain()?;
         assets.publish_terrain(first, large_model(BLUE));
-        client.game().first = Some(first);
+        client.game().first = vec![first];
         client.step(4);
         // Its vertices leave main memory once all of a model is uploaded.
         let whole = |client: &Headless<Large>, id| {
@@ -3424,7 +3424,7 @@ mod tests {
         // The smallest budget: any other upload uses it up.
         let mut client = large(Some(1), Show::Ahead)?;
         let changing = client.runtime.assets_mut().reserve_terrain()?;
-        client.game().first = Some(changing);
+        client.game().first = vec![changing];
         for _ in 0..30 {
             let assets = client.runtime.assets_mut();
             assets.publish_terrain(changing, still(scene_model()));
@@ -3446,7 +3446,7 @@ mod tests {
         let [queued, changing] = [assets.reserve_terrain()?, assets.reserve_terrain()?];
         assets.publish_terrain(queued, painted(RED, 3584));
         client.game().id = queued;
-        client.game().first = Some(changing);
+        client.game().first = vec![changing];
         for _ in 0..3 {
             assert!(!client.game().uploaded);
             let assets = client.runtime.assets_mut();
@@ -3467,7 +3467,7 @@ mod tests {
         let [drawn, changing] = [assets.reserve_terrain()?, assets.reserve_terrain()?];
         assets.publish_terrain(drawn, painted(RED, 3584));
         client.game().id = drawn;
-        client.game().first = Some(changing);
+        client.game().first = vec![changing];
         for _ in 0..3 {
             assert!(!client.game().uploaded);
             let assets = client.runtime.assets_mut();
@@ -3487,7 +3487,7 @@ mod tests {
         let assets = client.runtime.assets_mut();
         let changing = assets.reserve_terrain()?;
         assets.publish_terrain(id, large_model(BLUE));
-        client.game().first = Some(changing);
+        client.game().first = vec![changing];
         for _ in 0..3 {
             assert!(!client.game().uploaded);
             let assets = client.runtime.assets_mut();
@@ -3613,14 +3613,28 @@ mod tests {
         let assets = client.runtime.assets_mut();
         let [queued, broken] = [assets.reserve_terrain()?, assets.reserve_terrain()?];
         assets.publish_terrain(queued, painted(RED, 3584));
-        let mut model = painted(BLUE, 1024);
+        // As large as the other one: beside what each frame draws anew, it would need a turn too.
+        let mut model = painted(BLUE, 3584);
         model.textures[0].mips[0].bytes.pop();
         assets.publish_terrain(broken, model);
+        let changing = assets.reserve_terrain()?;
+        // It has failed once before the other one waits behind what each frame draws anew.
+        client.game().first = vec![broken];
+        client.game().show = Show::Nothing;
+        client.step(1);
+        client.game().first = vec![changing, broken];
+        client.game().show = Show::Ahead;
         client.game().id = queued;
-        client.game().first = Some(broken);
-        client.step(3);
-        assert!(client.game().uploaded);
-        Ok(())
+        for _ in 0..4 {
+            assert!(!client.game().uploaded);
+            let assets = client.runtime.assets_mut();
+            assets.publish_terrain(changing, painted(BLUE, 1024));
+            client.step(1);
+            if client.game().uploaded {
+                return Ok(());
+            }
+        }
+        panic!("the broken model holds up the queued one");
     }
 
     #[cfg(target_os = "linux")]
