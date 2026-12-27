@@ -1422,7 +1422,11 @@ impl SurfaceGpu {
                         let polled = self.gpu.device.poll(wgpu::PollType::Poll);
                         polled.is_ok_and(|status| status.is_queue_empty())
                     };
-                    if self.drought.timed_out(crate::clock::Instant::now(), idle) {
+                    let unseen =
+                        window.is_visible() == Some(false) || window.is_minimized() == Some(true);
+                    if unseen {
+                        self.drought.restart();
+                    } else if self.drought.timed_out(crate::clock::Instant::now(), idle) {
                         log::warn!("the window got no image, configuring its surface again");
                         self.configure(window);
                     }
@@ -2111,7 +2115,7 @@ fn intro_surface_retry_reconfigure_and_suspend() {
     if std::env::var_os("DISPLAY").is_none() {
         return;
     }
-    struct Probe;
+    struct Probe(Option<Arc<Window>>);
     impl ApplicationHandler for Probe {
         fn window_event(
             &mut self,
@@ -2121,14 +2125,16 @@ fn intro_surface_retry_reconfigure_and_suspend() {
         ) {
         }
         fn resumed(&mut self, events: &ActiveEventLoop) {
-            let window = Arc::new(
-                events
-                    .create_window(
-                        Window::default_attributes()
-                            .with_inner_size(winit::dpi::PhysicalSize::new(640, 360)),
-                    )
-                    .unwrap(),
+            let window = events.create_window(
+                Window::default_attributes()
+                    .with_inner_size(winit::dpi::PhysicalSize::new(640, 360)),
             );
+            self.0 = Some(Arc::new(window.unwrap()));
+        }
+        fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+            let Some(window) = self.0.take_if(|window| window.is_visible() == Some(true)) else {
+                return;
+            };
             let mut display = DisplaySettings::default();
             let mut surface = pollster::block_on(SurfaceGpu::new(
                 descriptor(events),
@@ -2228,6 +2234,14 @@ fn intro_surface_retry_reconfigure_and_suspend() {
             surface.restore(&window).unwrap();
             assert!(surface.surface.is_some());
             a_dragged_window_keeps_its_size(&window);
+            // A window nobody sees is left as it is, however long it gets no image.
+            surface.resize(window.inner_size().into(), &window);
+            leave_one_image(&mut surface, &window);
+            drop(surface.acquire(&window).unwrap().unwrap());
+            window.set_visible(false);
+            for _ in 0..5 {
+                assert!(surface.acquire(&window).unwrap().is_none(), "configured");
+            }
             events.exit();
         }
     }
@@ -2236,6 +2250,6 @@ fn intro_surface_retry_reconfigure_and_suspend() {
         .with_any_thread(true)
         .build()
         .unwrap()
-        .run_app(&mut Probe)
+        .run_app(&mut Probe(None))
         .unwrap();
 }
