@@ -535,6 +535,12 @@ mod keyboard {
     }
 }
 
+#[cfg(any(target_os = "ios", test))]
+const RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+/// The longest time between two tries to get the session back.
+#[cfg(any(target_os = "ios", test))]
+const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
 // Session activation and a running audio unit are separate acknowledgements.
 #[cfg(any(target_os = "ios", test))]
 #[derive(Clone, Copy, Default)]
@@ -542,6 +548,12 @@ enum Recovery {
     #[default]
     Idle,
     Interrupted,
+    /// The interruption ended and sound should resume, but the session was not free yet.
+    Refused {
+        /// When to ask again, once a frame has set it.
+        next: Option<std::time::Instant>,
+        wait: std::time::Duration,
+    },
     Activated,
     Waiting {
         callbacks: u32,
@@ -558,7 +570,10 @@ struct Outstanding(std::cell::Cell<Recovery>);
 impl Outstanding {
     // An end without "should resume" leaves this true until the player leaves the app and comes back.
     fn interrupted(&self) -> bool {
-        matches!(self.0.get(), Recovery::Interrupted)
+        matches!(
+            self.0.get(),
+            Recovery::Interrupted | Recovery::Refused { .. }
+        )
     }
 
     fn began(&self) {
@@ -566,16 +581,26 @@ impl Outstanding {
     }
 
     fn ended(&self, should_resume: bool, activate: impl FnOnce() -> bool) {
-        if should_resume && matches!(self.0.get(), Recovery::Interrupted) && activate() {
+        if !should_resume || !self.interrupted() {
+            return;
+        }
+        if activate() {
             self.0.set(Recovery::Activated);
+        } else if matches!(self.0.get(), Recovery::Interrupted) {
+            self.0.set(Recovery::Refused {
+                next: None,
+                wait: RETRY,
+            });
         }
     }
 
     fn recover(&self, activate: impl FnOnce() -> bool, post: impl FnOnce()) {
         match self.0.get() {
-            Recovery::Interrupted if activate() => {
-                self.0.set(Recovery::Activated);
-                post();
+            Recovery::Interrupted | Recovery::Refused { .. } => {
+                if activate() {
+                    self.0.set(Recovery::Activated);
+                    post();
+                }
             }
             // A new foreground transition gives a stalled unit another chance.
             Recovery::Waiting {
@@ -592,12 +617,28 @@ impl Outstanding {
     }
 
     fn poll(&self, callbacks: u32, now: std::time::Instant, retry: impl FnOnce()) {
-        let delay = std::time::Duration::from_millis(500);
         match self.0.get() {
+            Recovery::Refused { next: None, wait } => {
+                self.0.set(Recovery::Refused {
+                    next: Some(now + wait),
+                    wait,
+                });
+            }
+            Recovery::Refused {
+                next: Some(next),
+                wait,
+            } if now >= next => {
+                let wait = (wait * 2).min(LONGEST_WAIT);
+                self.0.set(Recovery::Refused {
+                    next: Some(now + wait),
+                    wait,
+                });
+                retry();
+            }
             Recovery::Activated => {
                 self.0.set(Recovery::Waiting {
                     callbacks,
-                    next: now + delay,
+                    next: now + RETRY,
                     retries: 0,
                 });
             }
@@ -612,7 +653,7 @@ impl Outstanding {
                     // Posting is synchronous. Our own observer must not reset the budget.
                     self.0.set(Recovery::Waiting {
                         callbacks,
-                        next: now + delay,
+                        next: now + RETRY,
                         retries: retries + 1,
                     });
                     retry();
@@ -1104,6 +1145,48 @@ mod tests {
         state.ended(false, || panic!("resume was not allowed"));
         poll(14000, 9);
         assert_eq!(attempts.get(), 4);
+    }
+
+    #[test]
+    fn a_resume_that_ios_refuses_is_tried_again_until_the_session_is_free() {
+        let state = Outstanding::default();
+        // wall-clock: epoch for the injected retry clock
+        let start = std::time::Instant::now();
+        let tries = std::cell::Cell::new(0);
+        let poll = |ms, free: bool| {
+            state.poll(7, start + std::time::Duration::from_millis(ms), || {
+                tries.set(tries.get() + 1);
+                if free {
+                    // The observer hears the notice that a retry sends.
+                    state.ended(true, || true);
+                }
+            });
+        };
+        state.began();
+        poll(0, true);
+        assert_eq!(tries.get(), 0, "the call goes on");
+        state.ended(true, || false);
+        assert!(state.interrupted());
+        for frame in 0..600 {
+            poll(frame * 100, false);
+        }
+        assert!(state.interrupted());
+        assert!((5..=15).contains(&tries.get()), "{} tries", tries.get());
+        for frame in 600..700 {
+            poll(frame * 100, true);
+        }
+        assert!(!state.interrupted(), "no sound for the rest of the game");
+
+        // Another call, and an end that leaves the resume to the player.
+        state.began();
+        state.ended(true, || false);
+        state.began();
+        state.ended(false, || panic!("resume was not allowed"));
+        let before = tries.get();
+        for frame in 700..900 {
+            poll(frame * 100, true);
+        }
+        assert_eq!(tries.get(), before);
     }
 
     #[test]

@@ -38,6 +38,8 @@ change a JSON key.
   context. It could confirm a dialog at once.
 - In a browser with two controllers, one that leaves no longer presses again what the other one holds.
 - A held drag pad no longer jumps when the display's scale changes.
+- On iOS, sound comes back after a call when the system still refuses the audio session at the moment the call ends. The
+  game stayed silent until the player left it and came back.
 
 ## [0.3.29] - 2026-12-26
 
