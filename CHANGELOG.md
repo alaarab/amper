@@ -5,6 +5,17 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Fixed
+
+- A guest account is no longer lost after a failed connection. `AccountService::guest` and the stock account menu made a
+  new guest and overwrote the only key to the old one if the game had started without a connection. Now they go on with
+  the guest that the device has. "Create account" claims that guest too, and signing in to another account keeps it for
+  the next `guest` call.
+- Two running copies of a game share one guest, and a copy with an ended session no longer deletes the newer session of
+  the other. A full or read-only disk no longer fails a resume.
+
 ## [0.3.29] - 2026-12-26
 
 One fix for the start of a game.

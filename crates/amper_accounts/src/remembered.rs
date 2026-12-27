@@ -21,7 +21,16 @@ fn path(directory: &Path, authority: &str) -> PathBuf {
 }
 
 pub fn load(directory: &Path, authority: &str) -> Option<Remembered> {
-    serde_json::from_slice(&fs::read(path(directory, authority)).ok()?).ok()
+    read(directory, authority).ok().flatten()
+}
+
+/// Like [`load`], but tells a file that cannot be read now from one that is not there.
+pub fn read(directory: &Path, authority: &str) -> io::Result<Option<Remembered>> {
+    match fs::read(path(directory, authority)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn save(directory: &Path, authority: &str, value: Option<&Remembered>) -> io::Result<()> {

@@ -403,3 +403,7 @@ async fn https_session_and_guest_claim() {
 #[cfg(all(test, feature = "client"))]
 #[path = "../tests/online/self_host.rs"]
 mod self_host;
+
+#[cfg(all(test, feature = "screens"))]
+#[path = "../tests/online/kept_guest.rs"]
+mod kept_guest;

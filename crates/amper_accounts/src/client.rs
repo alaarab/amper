@@ -34,9 +34,21 @@ pub struct AccountService {
     origin: String,
     token: Option<Token>,
     player: Option<Player>,
+    /// The guest that a sign-in to another account replaced, for the next [`Self::guest`].
+    waiting_guest: Option<Token>,
+    /// Whether `token` has reached the disk.
+    #[cfg(not(target_arch = "wasm32"))]
+    saved: bool,
     #[cfg(not(target_arch = "wasm32"))]
     directory: PathBuf,
 }
+
+/// The name a waiting guest is remembered under, beside the origin's current session.
+#[cfg(not(target_arch = "wasm32"))]
+fn waiting(origin: &str) -> String {
+    format!("{origin}/guest")
+}
+
 impl AccountService {
     /// Supply a bare HTTPS origin and the game's private config directory (ignored on web).
     pub fn new(origin: &str, directory: PathBuf) -> Result<Self, Error> {
@@ -65,29 +77,36 @@ impl AccountService {
         }
         let origin = url.origin().ascii_serialization();
         #[cfg(not(target_arch = "wasm32"))]
-        let (http, token) = {
+        let (http, token, waiting_guest) = {
             let mut builder = Client::builder().redirect(reqwest::redirect::Policy::none());
             if let Some(pem) = ca {
                 builder = builder.tls_built_in_root_certs(false).add_root_certificate(
                     reqwest::Certificate::from_pem(pem).map_err(|_| Error::InvalidOrigin)?,
                 );
             }
-            let token = match crate::remembered::load(&directory, &origin) {
+            let load = |name: &str| match crate::remembered::load(&directory, name) {
                 Some(crate::Remembered::Session(t)) => Some(t),
                 _ => None,
             };
-            (builder.build().map_err(|_| Error::Transport)?, token)
+            (
+                builder.build().map_err(|_| Error::Transport)?,
+                load(&origin),
+                load(&waiting(&origin)),
+            )
         };
         #[cfg(target_arch = "wasm32")]
-        let (http, token) = {
+        let (http, token, waiting_guest) = {
             let _ = (directory, ca);
-            (Client::new(), None)
+            (Client::new(), None, None)
         };
         Ok(Self {
             http,
             origin,
+            #[cfg(not(target_arch = "wasm32"))]
+            saved: token.is_some(),
             token,
             player: None,
+            waiting_guest,
             #[cfg(not(target_arch = "wasm32"))]
             directory,
         })
@@ -98,19 +117,71 @@ impl AccountService {
     pub fn remembered(&self) -> bool {
         self.token.is_some()
     }
+    /// The session on this device's disk. Another running copy of the game may have put it there.
+    fn stored(&self) -> Result<Option<Token>, Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(crate::Remembered::Session(token)) =
+            crate::remembered::read(&self.directory, &self.origin).map_err(|_| Error::Storage)?
+        {
+            return Ok(Some(token));
+        }
+        Ok(None)
+    }
     fn save(&mut self, session: Option<Session>) -> Result<(), Error> {
-        (self.player, self.token) = match session {
+        let (player, token) = match session {
             Some(s) => (Some(s.player), Some(s.token)),
             None => (None, None),
         };
+        self.player = player;
+        let previous = std::mem::replace(&mut self.token, token);
         #[cfg(not(target_arch = "wasm32"))]
+        if let Some(token) = &self.token {
+            // A resume keeps its token, so it needs no working disk.
+            if self.saved && previous == self.token {
+                return Ok(());
+            }
+            self.saved = false;
+            self.write(&self.origin, Some(token))?;
+            self.saved = true;
+        } else if previous.is_some() && self.stored()? == previous {
+            // Another copy's newer session stays.
+            self.write(&self.origin, None)?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = previous;
+        Ok(())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write(&self, name: &str, token: Option<&Token>) -> Result<(), Error> {
         crate::remembered::save(
             &self.directory,
-            &self.origin,
-            self.token.clone().map(crate::Remembered::Session).as_ref(),
+            name,
+            token.cloned().map(crate::Remembered::Session).as_ref(),
         )
-        .map_err(|_| Error::Storage)?;
-        Ok(())
+        .map_err(|_| Error::Storage)
+    }
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&Token>,
+        data: impl Serialize,
+    ) -> Result<reqwest::Response, Error> {
+        let mut req = self
+            .http
+            .request(method, format!("{}/v1/{path}", self.origin))
+            .timeout(std::time::Duration::from_secs(25))
+            .json(&data);
+        if let Some(token) = token {
+            req = req.bearer_auth(B64.encode(token.as_bytes()));
+        }
+        let res = req.send().await.map_err(|_| Error::Transport)?;
+        if res.status().is_success() {
+            return Ok(res);
+        }
+        Err(Error::Refused(
+            res.json::<Failure>().await.map_err(|_| Error::Transport)?,
+        ))
     }
     async fn send(
         &mut self,
@@ -119,46 +190,120 @@ impl AccountService {
         auth: bool,
         data: impl Serialize,
     ) -> Result<reqwest::Response, Error> {
-        let mut req = self
-            .http
-            .request(method, format!("{}/v1/{path}", self.origin))
-            .timeout(std::time::Duration::from_secs(25))
-            .json(&data);
-        if auth {
-            req = req
-                .bearer_auth(B64.encode(self.token.as_ref().ok_or(Error::NoSession)?.as_bytes()));
-        }
-        let res = req.send().await.map_err(|_| Error::Transport)?;
-        if res.status().is_success() {
-            return Ok(res);
-        }
-        let failure = res.json::<Failure>().await.map_err(|_| Error::Transport)?;
-        if auth && failure.code == "SessionExpired" {
+        let token = if auth {
+            Some(self.token.clone().ok_or(Error::NoSession)?)
+        } else {
+            None
+        };
+        let result = self.request(method, path, token.as_ref(), data).await;
+        if auth && matches!(&result, Err(Error::Refused(f)) if f.code == "SessionExpired") {
             self.save(None)?
         }
-        Err(Error::Refused(failure))
+        result
     }
+    async fn session(
+        &mut self,
+        path: &str,
+        auth: bool,
+        data: impl Serialize,
+    ) -> Result<Session, Error> {
+        self.send(Method::POST, path, auth, data)
+            .await?
+            .json()
+            .await
+            .map_err(|_| Error::Transport)
+    }
+    /// The first of these sessions that is a guest's. Only the service's word that a session has
+    /// ended rules one out: a guest has no password, so its token must not be dropped on a guess.
+    async fn guest_among(
+        &self,
+        tokens: impl IntoIterator<Item = Option<Token>>,
+    ) -> Result<Option<Session>, Error> {
+        for token in tokens.into_iter().flatten() {
+            let session = match &self.player {
+                Some(player) if self.token.as_ref() == Some(&token) => Session {
+                    player: player.clone(),
+                    token,
+                },
+                _ => {
+                    let resumed = self
+                        .request(Method::POST, "sessions/resume", Some(&token), ())
+                        .await;
+                    match resumed {
+                        Ok(res) => res.json().await.map_err(|_| Error::Transport)?,
+                        Err(Error::Refused(f)) if f.code == "SessionExpired" => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+            };
+            if session.player.guest {
+                return Ok(Some(session));
+            }
+        }
+        Ok(None)
+    }
+    /// Sign in and replace the session on this device. A guest it belonged to waits for the next
+    /// [`Self::guest`].
     async fn login(
         &mut self,
         path: &str,
         auth: bool,
         data: impl Serialize,
     ) -> Result<Player, Error> {
-        let session: Session = self
-            .send(Method::POST, path, auth, data)
-            .await?
-            .json()
-            .await
-            .map_err(|_| Error::Transport)?;
+        let replaced = self
+            .guest_among([self.stored()?, self.token.clone()])
+            .await?;
+        let session = self.session(path, auth, data).await?;
+        let player = session.player.clone();
+        if let Some(guest) = replaced.filter(|guest| guest.player.account != player.account) {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.write(&waiting(&self.origin), Some(&guest.token))?;
+            self.waiting_guest = Some(guest.token);
+        }
+        self.save(Some(session))?;
+        Ok(player)
+    }
+    /// Play as this device's guest. A new one is made only if the service has none for the
+    /// sessions kept here; while it cannot be asked, this fails and keeps them.
+    pub async fn guest(&mut self) -> Result<Player, Error> {
+        let stored = self.stored()?;
+        let kept = [
+            self.token.clone(),
+            stored.clone(),
+            self.waiting_guest.clone(),
+        ];
+        let session = match self.guest_among(kept).await? {
+            Some(session) => session,
+            None => {
+                let new = self.session("guests", false, ()).await?;
+                // Another copy may have made this device's guest in the meantime.
+                let now = self.stored()?;
+                if now == stored {
+                    new
+                } else {
+                    self.guest_among([now]).await?.unwrap_or(new)
+                }
+            }
+        };
         let player = session.player.clone();
         self.save(Some(session))?;
         Ok(player)
     }
-    pub async fn guest(&mut self) -> Result<Player, Error> {
-        self.login("guests", false, ()).await
+    /// Sign in to the guest kept here, if any, after a resume that failed.
+    #[cfg(feature = "screens")]
+    pub(crate) async fn restore_guest(&mut self) -> Result<bool, Error> {
+        let kept = [self.token.clone(), self.stored()?];
+        let Some(session) = self.guest_among(kept).await? else {
+            return Ok(false);
+        };
+        self.save(Some(session))?;
+        Ok(true)
     }
     pub async fn resume(&mut self) -> Result<Player, Error> {
-        self.login("sessions/resume", true, ()).await
+        let session = self.session("sessions/resume", true, ()).await?;
+        let player = session.player.clone();
+        self.save(Some(session))?;
+        Ok(player)
     }
     pub async fn sign_in(&mut self, username: String, password: Password) -> Result<Player, Error> {
         self.login("sessions", false, Credentials { username, password })

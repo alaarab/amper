@@ -88,8 +88,15 @@ let join = join.with_ticket(accounts.ticket(&game_id).await?);
 ```
 
 Use `create` for a new player or `guest` for a device guest. Call `claim`
-while signed in as that guest to keep the same account ID. Sign out with
-`sign_out`. A password change replaces the session and revokes older ones.
+while signed in as that guest to keep the same account ID.
+
+A guest has no password, so the session on the device is the only way back to
+its progress. `guest` returns the guest this device already has and makes a
+new one only if there is none. Without a connection it fails and keeps the
+session. If a player signs in to another account, the guest waits on the
+device for the next `guest` call. In a browser it waits until the page closes.
+
+Sign out with `sign_out`. That ends a guest for good. A password change replaces the session and revokes older ones.
 Tickets remain valid for five minutes. Treat them as bearer credentials.
 Request a fresh one before each join.
 
@@ -103,7 +110,9 @@ Call `push(&mut ui, &accounts)` once. Pass UI action names to
 `action(&mut ui, name)`. Both calls can return an action. Run
 `action.run(&mut accounts).await` on your async executor and pass its result
 to `finish(&mut ui, &result)` on the UI thread. A successful session shows
-the player name. A guest can claim the account from that screen.
+the player name. A guest can claim the account from that screen. If the
+resume failed for lack of a connection, "Play as guest" and "Create account"
+go on with the guest that this device holds.
 The `account.continue` action pops the menu. Use it to enter the game.
 
 ## 6. Rotate the signing key
