@@ -1,5 +1,6 @@
 use crate::{
-    LOCAL_MANIFEST, MAX_FILE, MAX_FILES, MAX_MANIFEST, NEW_SUFFIX, OLD_SUFFIX, STAGING_DIR,
+    KEPT_SUFFIX, LOCAL_MANIFEST, MAX_FILE, MAX_FILES, MAX_MANIFEST, NEW_SUFFIX, OLD_SUFFIX,
+    STAGING_DIR,
     swap::{AWAY_SUFFIX, JOURNAL, JOURNAL_TEMP, LOCAL_TEMP, LOCK, REFUSED, STUCK, TRIED},
 };
 use serde::{Deserialize, Serialize};
@@ -208,6 +209,7 @@ pub(crate) fn reserved(path: &str) -> bool {
         || path.ends_with(OLD_SUFFIX)
         || path.ends_with(NEW_SUFFIX)
         || path.ends_with(AWAY_SUFFIX)
+        || path.ends_with(KEPT_SUFFIX)
 }
 
 /// The relative path a manifest entry names, or `None` when it could leave the install

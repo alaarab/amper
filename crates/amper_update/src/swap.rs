@@ -12,7 +12,8 @@
 //! Everything here runs under one lock file that is never renamed or deleted ([lock]).
 
 use crate::{
-    FileEntry, LOCAL_MANIFEST, Manifest, NEW_SUFFIX, OLD_SUFFIX, Plan, STAGING_DIR, hash_file,
+    FileEntry, KEPT_SUFFIX, LOCAL_MANIFEST, Manifest, NEW_SUFFIX, OLD_SUFFIX, Plan, STAGING_DIR,
+    hash_file,
     manifest::{hex, invalid, reserved},
     relaunch, safe_path, updates_off,
 };
@@ -165,8 +166,8 @@ impl Swap {
             // A copy left by an update before this one must not pass for this one's backup.
             step()?;
             let old = old_path(&target);
-            if remove(&old).is_err() {
-                // It may be in use, or a directory.
+            if !keep_directory(&old, &target) && remove(&old).is_err() {
+                // It may be in use.
                 move_away(&old, &target)?;
             }
             files.push(Placed {
@@ -358,6 +359,24 @@ impl Swap {
         for parent in self.journal.replaced_parents(dir)? {
             step()?;
             remove(&old_path(&parent))?;
+        }
+        for file in &self.journal.files {
+            let target = target(dir, &file.path)?;
+            let old = old_path(&target);
+            if is_directory(&old) {
+                // The files of the old release go; what is left is the player's.
+                for path in self.journal.removed.iter().filter_map(|path| {
+                    let (parent, rest) = path.split_at_checked(file.path.len())?;
+                    let same = parent == file.path
+                        || cfg!(windows) && parent.eq_ignore_ascii_case(&file.path);
+                    rest.strip_prefix('/').filter(|_| same)
+                }) {
+                    step()?;
+                    delete_dropped(&old, path, remove);
+                }
+                step()?;
+                keep_directory(&old, &target);
+            }
         }
         let mut stuck = Vec::new();
         for path in &self.journal.removed {
@@ -865,6 +884,39 @@ fn move_away(path: &Path, target: &Path) -> io::Result<PathBuf> {
 
 pub(crate) fn away_paths(target: &Path) -> impl Iterator<Item = PathBuf> {
     (0..4).map(move |n| beside(target, &format!(".{n}{AWAY_SUFFIX}")))
+}
+
+fn is_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+/// Gives the backup of a directory that a file replaced a name where the player finds it, or
+/// deletes it when it is empty. False when `backup` is no directory or could not be moved.
+pub(crate) fn keep_directory(backup: &Path, target: &Path) -> bool {
+    if !is_directory(backup) {
+        return false;
+    }
+    if fs::remove_dir(backup).is_ok() {
+        return true;
+    }
+    let free = (0..1000)
+        .map(|n| match n {
+            0 => beside(target, KEPT_SUFFIX),
+            n => beside(target, &format!(".{n}{KEPT_SUFFIX}")),
+        })
+        .find(|path| exists(path).is_ok_and(|taken| !taken));
+    let Some(kept) = free else {
+        return false;
+    };
+    let moved = patient(|| fs::rename(backup, &kept)).is_ok();
+    if moved {
+        log::warn!(
+            "{} is now a file of the game; other files that were in it are in {}",
+            target.display(),
+            kept.display()
+        );
+    }
+    moved
 }
 
 /// Checks the downloads again under the [lock]: another copy that downloads at the same time

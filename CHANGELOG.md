@@ -25,6 +25,9 @@ change a JSON key.
   existing program could.
 - A file that a release dropped and that could not be deleted, for example because another copy of the game used it, no
   longer stays for ever. `cleanup` tries again at the next start, and so does the next update.
+- When a release puts a file in the place of a directory, files of the player's own in that directory are now kept in
+  `<name>.update-kept` (`amper_update::KEPT_SUFFIX`), and the old release's files in it are deleted. All of them used to
+  stay in a hidden backup, and after a few such changes the update failed.
 
 ## [0.3.29] - 2026-12-26
 

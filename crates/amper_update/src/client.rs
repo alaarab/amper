@@ -4,9 +4,9 @@ use crate::{
     safe_path,
     swap::{
         BRIEF_TRIES, JOURNAL_TEMP, LOCK_TRIES, Recovered, Swap, applied, away_paths, can_wait,
-        check_staged, delete_stuck, hand_over_failed, interrupted, lock, new_path, old_path,
-        refused, repair_unless_waiting, running_program, stuck, undo_waiting, unprotected,
-        waits_for,
+        check_staged, delete_stuck, hand_over_failed, interrupted, keep_directory, lock, new_path,
+        old_path, refused, repair_unless_waiting, running_program, stuck, undo_waiting,
+        unprotected, waits_for,
     },
     updates_off,
 };
@@ -334,7 +334,8 @@ impl Write for Checked<'_> {
 /// Moves the staged files into place and records `remote` as the applied manifest. The files it
 /// replaces are kept beside the new ones (`<name>.update-old`) until [cleanup]; on any failure
 /// they are put back and the install is as it was. Once the release is recorded, the files it no
-/// longer lists are deleted, with any directory that empties; one that cannot be deleted is left
+/// longer lists are deleted, with any directory that empties. Where a file takes the place of a
+/// directory, other files in it are kept in `<name>.update-kept` ([KEPT_SUFFIX](crate::KEPT_SUFFIX)); one that cannot be deleted is left
 /// behind, and [cleanup] and the next release try again. Fails with updates off ([updates_off]).
 ///
 /// A process that stops halfway leaves a journal, and the next start repairs the install
@@ -413,6 +414,10 @@ pub fn cleanup(dir: &Path) {
     for entry in &local.files {
         if let Some(path) = safe_path(&entry.path) {
             let target = dir.join(path);
+            // An engine up to 0.3.29 left directories under these names.
+            for backup in away_paths(&target).chain([old_path(&target)]) {
+                keep_directory(&backup, &target);
+            }
             let _ = fs::remove_file(old_path(&target));
             let _ = fs::remove_file(new_path(&target));
             for away in away_paths(&target) {

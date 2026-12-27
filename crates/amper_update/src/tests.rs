@@ -1057,6 +1057,31 @@ fn a_file_in_place_of_a_directory_can_be_undone() {
 }
 
 #[test]
+fn a_players_file_outlives_the_directory_a_release_drops() {
+    let (v1, _) = release(&[("maps/one", "1"), ("maps/sub/two", "2")], "v1");
+    let (v2, _) = release(&[("maps", "packed")], "v2");
+    let install = Dir::new();
+    let dir = &install.0;
+    // Back and forth, more often than there are names for files in use.
+    for round in 0..6 {
+        update(dir, &v1.0).unwrap();
+        install.write("maps/sub/custom", &format!("mine {round}"));
+        update(dir, &v2.0).unwrap();
+        cleanup(dir);
+        assert_eq!(install.read("maps"), "packed");
+        let left: Vec<_> = contents(dir)
+            .into_iter()
+            .filter(|(path, _)| path != "maps" && !path.starts_with(LOCAL_MANIFEST))
+            .collect();
+        // Every file of the player, and nothing of the old release.
+        let mut mine: Vec<_> = left.iter().map(|(_, text)| text.clone()).collect();
+        mine.sort();
+        let all: Vec<_> = (0..=round).map(|n| format!("mine {n}")).collect();
+        assert_eq!(mine, all, "{left:?}");
+    }
+}
+
+#[test]
 fn a_lost_backup_asks_for_a_new_install() {
     let (install, _, _) = interrupted_before_the_program();
     fs::remove_file(install.0.join("a.pak.update-old")).unwrap();
