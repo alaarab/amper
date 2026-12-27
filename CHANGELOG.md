@@ -45,6 +45,7 @@ change a JSON key.
   of speech could end unheard there.
 - `Audio::music(None, 0.0)` also ends the outgoing track of a crossfade and a fade to silence. Either played on until its
   own fade was over.
+- While a large sound bank is prepared, each frame costs less: 1 ms instead of 24 ms for 4096 cues in a debug build.
 
 ## [0.3.29] - 2026-12-26
 
