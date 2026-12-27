@@ -230,6 +230,55 @@ mod tests {
     }
 
     #[test]
+    fn a_button_held_through_a_frame_without_an_action_set_is_not_pressed_again() {
+        let map = DataPath::from_bytes(
+            "platform.json",
+            br#"{"contexts":{
+                "match":{"actions":{"attack":{"kind":"button"}}},
+                "menu":{"active":false,"actions":{"confirm":{"kind":"button"}}}
+            }}"#
+            .as_slice(),
+            0,
+        );
+        let poll = |input: &mut Input, held| {
+            input.poll_gamepads_with(true, |set, frame| {
+                let Some(set) = set else {
+                    return false;
+                };
+                let (action, ..) = set.actions().next().unwrap();
+                frame.set(action, [f32::from(held), 0.0], None);
+                true
+            });
+            input.sample(FrameTime::default());
+        };
+        for reload in [false, true] {
+            let mut input = Input::default();
+            input.load_actions(&map).unwrap();
+            let [attack, confirm] = ["attack", "confirm"].map(|name| input.action(name));
+            let [game, menu] = ["match", "menu"].map(|name| input.context(name).unwrap());
+            poll(&mut input, true);
+            assert_eq!(input.state().pressed(attack), 1);
+            input.set_context(game, false);
+            for _ in 0..2 {
+                poll(&mut input, true);
+            }
+            if reload {
+                input.load_actions(&map).unwrap();
+                input.set_context(game, false);
+            }
+            input.set_context(menu, true);
+            for _ in 0..2 {
+                poll(&mut input, true);
+                assert_eq!(input.state().pressed(confirm), 0, "reload {reload}");
+                assert!(!input.state().held(confirm));
+            }
+            poll(&mut input, false);
+            poll(&mut input, true);
+            assert_eq!(input.state().pressed(confirm), 1);
+        }
+    }
+
+    #[test]
     fn platform_and_keyboard_share_edges_and_suspend_together() {
         let mut input = Input::default();
         input

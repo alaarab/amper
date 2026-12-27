@@ -34,6 +34,8 @@ change a JSON key.
 - An iPhone or iPad game shows its window again when iOS disconnects its scene in the background and connects a new one.
 - `transport::fetch` and `webtransport_get` read a short file whose server has already closed the session. On a busy
   computer they lost it: `webtransport_get` failed, and `fetch` went on to TCP, which not every network lets through.
+- With Steam Input, a button held while the game has no active context for a frame is not pressed again in the next
+  context. It could confirm a dialog at once.
 
 ## [0.3.29] - 2026-12-26
 
