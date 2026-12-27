@@ -9,7 +9,7 @@ pub(crate) struct Held {
 }
 
 pub(crate) enum Replaced {
-    Yes(Vec<Token>),
+    Yes,
     Changed,
 }
 
@@ -42,13 +42,17 @@ impl Device {
         _: Option<&[Token]>,
     ) -> io::Result<Replaced> {
         self.waiting.retain(|token| token != new);
-        let moved: Vec<_> = own
-            .iter()
-            .filter(|own| !self.waiting.contains(own))
-            .cloned()
-            .collect();
-        self.waiting.extend(moved.iter().cloned());
-        Ok(Replaced::Yes(moved))
+        for own in own {
+            if !self.waiting.contains(own) {
+                self.waiting.push(own.clone());
+            }
+        }
+        Ok(Replaced::Yes)
+    }
+
+    /// A page has room for every session.
+    pub fn full(&self) -> bool {
+        false
     }
 
     /// The service said that this session has ended.

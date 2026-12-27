@@ -99,7 +99,10 @@ Several running copies of a game can share the config directory.
 
 `sign_in` and the other password calls also succeed if the session cannot be
 stored. It then lasts as long as the client. `guest` returns `Storage` if it
-cannot read or store the only key to the guest.
+cannot read or store the only key to the guest. A new guest is then not signed
+in, so nobody plays an account that is lost on exit. Tell the player and call
+`guest` again: it tries to store the same guest. The config directory must be on
+a file system with file locks.
 
 Sign out with `sign_out`. That ends a guest for good. A password change replaces the session and revokes older ones.
 Tickets remain valid for five minutes. Treat them as bearer credentials.

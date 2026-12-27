@@ -24,6 +24,8 @@ change a JSON key.
 - Two running copies of a game share one guest, and neither deletes or overwrites a session of the other. A damaged
   session file is moved aside. A sign-in with a password and a resume work without a working disk; the session then lasts
   as long as the game runs.
+- `AccountService::guest` returns `Storage` and does not sign in a new guest that it could not store. The next call tries
+  to store the same guest. It also stores the guest again if its file was damaged or deleted while the game ran.
 - A player learns that the match finished even if the last datagram is lost, comes late or was never sent, and also after
   a reconnect. For this the server sends 8 datagrams of 8 bytes to each client, at least 100 ms apart, once the client
   has acknowledged the final view, if the game sets the `finished` flag. Older clients ignore them.

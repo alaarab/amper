@@ -1,8 +1,9 @@
 //! A guest's session is the only way back to its progress, so nothing may replace it by accident.
 use super::*;
 use amper_accounts::{
-    Password,
+    Password, Remembered, Token,
     client::{AccountService, Error as ClientError},
+    remembered,
     screens::Action,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -325,6 +326,119 @@ async fn an_ended_session_does_not_use_up_the_attempts_of_the_right_password() {
     }
     let signed_in = client.sign_in("River".into(), password()).await;
     assert_eq!(signed_in.unwrap(), river);
-    // The ended one is gone from the device.
+    client.ticket("arena").await.unwrap();
+}
+
+#[tokio::test]
+async fn an_ended_session_goes_when_the_guest_is_looked_for() {
+    let online = Online::start().await;
+    let mut client = online.client();
+    client.create("River".into(), password()).await.unwrap();
+    let (current, ended) = online.files().remove(0);
+    client.sign_out().await.unwrap();
+    std::fs::write(&current, &ended).unwrap();
+    let mut client = online.client();
+    client.sign_in("River".into(), password()).await.unwrap();
+    client.sign_out().await.unwrap();
+    assert!(online.files().iter().any(|(_, bytes)| *bytes == ended));
+    let guest = client.guest().await.unwrap();
     assert_eq!(online.files().len(), 1);
+    assert_eq!(online.client().guest().await.unwrap(), guest);
+}
+
+#[tokio::test]
+async fn a_sign_in_is_stored_when_every_waiting_place_is_taken() {
+    let online = Online::start().await;
+    online
+        .client()
+        .create("River".into(), password())
+        .await
+        .unwrap();
+    for n in 0..16 {
+        let session = Remembered::Session(Token::from_bytes([n; 32]));
+        let place = format!("{}/waiting/{n}", online.origin);
+        remembered::save(online.dir.path(), &place, Some(&session)).unwrap();
+    }
+    let mut client = online.client();
+    let lake = client.create("Lake".into(), password()).await.unwrap();
+    assert_eq!(online.client().resume().await.unwrap(), lake);
+}
+
+#[tokio::test]
+async fn a_guest_whose_file_is_damaged_or_gone_is_stored_again() {
+    let online = Online::start().await;
+    let mut client = online.client();
+    let guest = client.guest().await.unwrap();
+    let (current, _) = online.files().remove(0);
+    std::fs::write(&current, "damaged").unwrap();
+    assert_eq!(client.guest().await.unwrap(), guest);
+    assert_eq!(online.client().guest().await.unwrap(), guest);
+    std::fs::remove_file(&current).unwrap();
+    assert_eq!(client.guest().await.unwrap(), guest);
+    assert_eq!(online.client().guest().await.unwrap(), guest);
+}
+
+#[tokio::test]
+async fn a_new_guest_that_is_not_stored_is_not_played() {
+    let online = Online::start().await;
+    let mut client = online.client();
+    let first = client.guest().await.unwrap();
+    let lock = online.files().remove(0).0.with_extension("lock");
+    client.sign_out().await.unwrap();
+    // Without the lock nothing can be written.
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(client.guest().await, Err(ClientError::Storage)));
+        assert!(!client.remembered() && client.player().is_none());
+        assert!(matches!(client.resume().await, Err(ClientError::NoSession)));
+        assert!(matches!(
+            client.ticket("arena").await,
+            Err(ClientError::NoSession)
+        ));
+    }
+    std::fs::remove_dir(&lock).unwrap();
+    let guest = client.guest().await.unwrap();
+    // The service made one guest for all three calls.
+    assert_eq!(guest.account, first.account + 1);
+    assert_eq!(online.client().guest().await.unwrap(), guest);
+}
+
+#[tokio::test]
+async fn a_guest_gives_up_while_other_copies_keep_storing_sessions() {
+    let online = Online::start().await;
+    // Sessions of an account and then of a guest, made on another device.
+    let other = tempfile::tempdir().unwrap();
+    let mut copy =
+        AccountService::pinned(&online.origin, other.path().into(), &online.pem).unwrap();
+    let mut sessions = Vec::new();
+    for n in 0..4 {
+        match n {
+            0 => copy.create("River".into(), password()).await,
+            3 => copy.guest().await,
+            _ => copy.sign_in("River".into(), password()).await,
+        }
+        .unwrap();
+        sessions.push(remembered::load(other.path(), &online.origin).unwrap());
+    }
+    let guest = copy.player().cloned().unwrap();
+
+    let mut client = online.client();
+    let (mut ready, mut go) = online.hold("/v1/guests");
+    let (result, ()) = tokio::join!(client.guest(), async {
+        for (n, session) in sessions.iter().enumerate() {
+            ready.await.unwrap();
+            remembered::save(online.dir.path(), &online.origin, Some(session)).unwrap();
+            let next = if n + 1 < sessions.len() {
+                online.hold("/v1/sessions/resume")
+            } else {
+                (oneshot::channel().1, oneshot::channel().0)
+            };
+            go.send(()).unwrap();
+            (ready, go) = next;
+        }
+    });
+    assert!(matches!(result, Err(ClientError::Storage)), "{result:?}");
+    assert!(client.player().is_none());
+    assert_eq!(client.guest().await.unwrap(), guest);
 }

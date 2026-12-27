@@ -24,8 +24,8 @@ pub(crate) struct Held {
 }
 
 pub(crate) enum Replaced {
-    /// The new session is stored. These moved to a waiting place.
-    Yes(Vec<Token>),
+    /// The new session is stored.
+    Yes,
     /// Another copy stored a session that the caller doesn't know yet. Nothing was written.
     Changed,
 }
@@ -87,7 +87,6 @@ impl Device {
             }
         }
         let current = self.current();
-        let mut moved = Vec::new();
         // Where the current file went, to bring it back if the new one cannot be written.
         let mut aside = None;
         match read(&current)? {
@@ -96,7 +95,6 @@ impl Device {
                 let place = self.free_place()?;
                 fs::rename(&current, &place)?;
                 aside = Some(place);
-                moved.push(token);
             }
             File::Damaged => {
                 let place = (0..WAITING)
@@ -112,7 +110,6 @@ impl Device {
             for own in own {
                 if !self.held().tokens.contains(own) {
                     write(&self.free_place()?, own)?;
-                    moved.push(own.clone());
                 }
             }
             write(&current, new)
@@ -124,7 +121,7 @@ impl Device {
             return Err(error);
         }
         self.clear(self.waiting(), new);
-        Ok(Replaced::Yes(moved))
+        Ok(Replaced::Yes)
     }
 
     /// The service said that this session has ended.
@@ -150,13 +147,20 @@ impl Device {
         }
     }
 
+    /// Whether no waiting place is free.
+    pub fn full(&self) -> bool {
+        self.free_place().is_err()
+    }
+
     fn free_place(&self) -> io::Result<PathBuf> {
         self.waiting()
             .find(|place| matches!(read(place), Ok(File::None)))
             .ok_or(io::ErrorKind::StorageFull.into())
     }
 
-    /// Held for a few file operations only, never during a request.
+    /// Held for a few file operations only, never during a request. Nothing is written without it.
+    /// Linux, Android, Windows, macOS and iOS all have it; a folder on a file system without locks
+    /// can't store a session.
     fn lock(&self) -> io::Result<fs::File> {
         fs::create_dir_all(&self.directory)?;
         let file = fs::OpenOptions::new()
@@ -168,10 +172,6 @@ impl Device {
             match file.try_lock() {
                 Ok(()) => return Ok(file),
                 Err(fs::TryLockError::WouldBlock) => std::thread::sleep(LOCK_PAUSE),
-                // A platform without file locks runs one copy of a game.
-                Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {
-                    return Ok(file);
-                }
                 Err(fs::TryLockError::Error(e)) => return Err(e),
             }
         }

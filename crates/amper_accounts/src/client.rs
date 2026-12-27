@@ -44,6 +44,9 @@ pub struct AccountService {
     device: Device,
     /// Sessions that could not be stored when another one replaced them.
     unstored: Vec<Token>,
+    /// A new guest that could not be stored. Nobody has played it, and it isn't signed in until it
+    /// is stored.
+    new_guest: Option<Session>,
 }
 
 /// How often [`AccountService::guest`] starts over because other copies store sessions meanwhile.
@@ -103,6 +106,7 @@ impl AccountService {
             token,
             player: None,
             unstored: Vec::new(),
+            new_guest: None,
         })
     }
     pub fn player(&self) -> Option<&Player> {
@@ -118,19 +122,20 @@ impl AccountService {
         let account = self.player.as_ref().is_some_and(|player| !player.guest);
         self.token.iter().filter(|_| account).cloned().collect()
     }
-    /// Sign in to this session and store it. It is in use even if it cannot be stored. A session it
-    /// replaces waits on the device unless it is spent; returns the ones that began to wait.
+    /// Sign in to this session and store it. A session it replaces waits on the device unless it is
+    /// spent. If it cannot be stored, it is in use all the same, unless it `must_store`.
     fn install(
         &mut self,
         session: Session,
         spent: &[Token],
         known: Option<&[Token]>,
+        must_store: bool,
     ) -> Result<Replaced, Error> {
         let new = session.token;
         // A resume keeps its token, so it needs no working disk.
         if self.saved && self.token.as_ref() == Some(&new) {
             self.player = Some(session.player);
-            return Ok(Replaced::Yes(Vec::new()));
+            return Ok(Replaced::Yes);
         }
         let mut own = self.unstored.clone();
         own.extend(self.token.clone());
@@ -138,6 +143,9 @@ impl AccountService {
         let stored = self.device.replace(&new, &own, spent, known);
         if matches!(stored, Ok(Replaced::Changed)) {
             return Ok(Replaced::Changed);
+        }
+        if must_store && stored.is_err() {
+            return Err(Error::Storage);
         }
         self.saved = stored.is_ok();
         self.unstored = if self.saved { Vec::new() } else { own };
@@ -253,45 +261,55 @@ impl AccountService {
         }
         Ok(None)
     }
-    /// Sign in with a password. This works whatever the disk says, and asks about the session it
-    /// replaces only afterwards, so an old one cannot use up the attempts of the right password.
+    /// Sign in with a password. This works whatever the disk says. A session it replaces waits
+    /// unasked until [`Self::guest`] looks for a guest: the service counts each ended one as a failed
+    /// attempt, and enough of them lock this player out.
     async fn login(
         &mut self,
         path: &str,
         auth: bool,
         data: impl Serialize,
     ) -> Result<Player, Error> {
-        let own = self.token.clone();
         let session = self.session(path, auth, data).await?;
         let player = session.player.clone();
         let mut spent = self.spent();
         if auth {
             // The service has replaced this one itself.
-            spent.extend(own.clone());
+            spent.extend(self.token.clone());
         }
-        let guest = own.filter(|_| self.player.as_ref().is_some_and(|player| player.guest));
-        if let Ok(Replaced::Yes(waiting)) = self.install(session, &spent, None) {
-            for token in waiting.iter().filter(|token| guest.as_ref() != Some(token)) {
-                if self.ask(token, &mut spent).await.is_err() {
+        if self.install(session.clone(), &spent, None, false).is_err() && self.device.full() {
+            // Only now is one asked about: the first that is no guest's makes room.
+            for token in self.device.held().tokens {
+                if !spent.contains(&token)
+                    && !matches!(self.ask(&token, &mut spent).await, Ok(Some(_)))
+                {
                     break;
                 }
             }
+            let _ = self.install(session, &spent, None, false);
         }
         Ok(player)
     }
     /// Play as this device's guest. A new one is made only if the service has none for the
-    /// sessions kept here; while it cannot be asked, this fails and keeps them.
+    /// sessions kept here; while it cannot be asked, this fails and keeps them. Returns
+    /// [`Error::Storage`] if the guest is not stored on the device, or if other copies of the game
+    /// keep storing sessions. A new guest is then not signed in, and the next call tries to store
+    /// the same one.
     pub async fn guest(&mut self) -> Result<Player, Error> {
         let mut spent = self.spent();
-        let mut new: Option<Session> = None;
-        for attempt in 1.. {
+        for _ in 0..GUEST_TRIES {
             let held = self.device.held();
+            // The file can be damaged or gone since it was written.
+            self.saved &= self
+                .token
+                .as_ref()
+                .is_some_and(|token| held.tokens.contains(token));
             let mut tokens: Vec<_> = self.token.iter().cloned().collect();
             tokens.extend(held.tokens.iter().chain(&self.unstored).cloned());
             if let Some(kept) = self.guest_among(tokens, &mut spent).await? {
                 let player = kept.player.clone();
                 let on_device = held.tokens.contains(&kept.token);
-                let stored = self.install(kept, &spent, None);
+                let stored = self.install(kept, &spent, None, !on_device);
                 return if on_device {
                     Ok(player)
                 } else {
@@ -301,19 +319,19 @@ impl AccountService {
             if held.unreadable {
                 return Err(Error::Storage);
             }
-            let session = match new.take() {
+            let session = match self.new_guest.clone() {
                 Some(session) => session,
                 None => self.session("guests", false, ()).await?,
             };
-            // Another copy may have made this device's guest in the meantime. The last try gives
-            // up on sharing it; it still overwrites nothing.
-            let known = (attempt < GUEST_TRIES).then_some(spent.as_slice());
-            match self.install(session.clone(), &spent, known)? {
-                Replaced::Yes(_) => return Ok(session.player),
-                Replaced::Changed => new = Some(session),
+            self.new_guest = Some(session.clone());
+            let player = session.player.clone();
+            // Another copy may have made this device's guest in the meantime.
+            if let Replaced::Yes = self.install(session, &spent, Some(&spent), true)? {
+                self.new_guest = None;
+                return Ok(player);
             }
         }
-        unreachable!("the last try stores the guest or fails")
+        Err(Error::Storage)
     }
     /// Sign in to the guest whose session is the current one here, if it is a guest's, after a
     /// resume that failed.
@@ -327,14 +345,14 @@ impl AccountService {
         let Some(session) = self.guest_among(own, &mut spent).await? else {
             return Ok(false);
         };
-        let _ = self.install(session, &spent, None);
+        let _ = self.install(session, &spent, None, false);
         Ok(true)
     }
     pub async fn resume(&mut self) -> Result<Player, Error> {
         let session = self.session("sessions/resume", true, ()).await?;
         let player = session.player.clone();
         let spent = self.spent();
-        let _ = self.install(session, &spent, None);
+        let _ = self.install(session, &spent, None, false);
         Ok(player)
     }
     pub async fn sign_in(&mut self, username: String, password: Password) -> Result<Player, Error> {
