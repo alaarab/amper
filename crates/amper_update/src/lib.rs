@@ -17,6 +17,8 @@
 //! - [`cleanup`]: remove backups and staging left by an earlier run.
 //! - [`relaunch`]: start the new executable and exit the current one.
 //! - [`Region`]: a server address with its certificate pin, for the client's server list.
+//! - [`SideFile`]: a small signed file beside the release that changes more often than the build.
+//!   It is signed at publish, and fetched, checked and never replaced by an older one.
 //!
 //! # Features
 //!
@@ -70,12 +72,14 @@ pub mod http;
 mod manifest;
 mod regions;
 mod release;
+mod side;
 mod swap;
 
 pub use client::{Plan, apply, cleanup, download, download_resumable, plan, relaunch};
 pub use manifest::{FileEntry, Manifest, hash_file, safe_path};
 pub use regions::{MAX_REGIONS, Region, check_regions, parse_regions, regions_json};
 pub use release::{Release, Releases, Response};
+pub use side::{MAX_SIDE_FILE, SideAnswer, SideCopy, SideFile, SideMark, SideRefusal};
 pub use swap::{Recovered, recover};
 
 /// Where the server answers with the manifest.

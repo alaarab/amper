@@ -2,14 +2,17 @@
 //! release directory a game server serves.
 //!
 //! The host serves the release directory as-is: `<base>/manifest.json`, `<base>/regions.json`
-//! and each file at `<base>/files/<path>`, by its manifest path rather than its hash. The
+//! and each file at `<base>/files/<path>`, by its manifest path rather than its hash. A signed
+//! file beside the release is at `<base>/side/<name>` ([HttpSource::side_file]). The
 //! manifest's signature covers the version and files, so it is checked with the game's release
 //! keys exactly as a server's answer is; TLS only has to get the bytes there.
 //!
 //! A download the network cuts off continues where it stopped with an HTTP `Range` request, so
 //! a large file is not fetched again from the start.
 
-use crate::{FileEntry, MAX_MANIFEST, Manifest, PLATFORM, manifest::invalid};
+use crate::{
+    FileEntry, MAX_MANIFEST, Manifest, PLATFORM, SideAnswer, SideFile, SideMark, manifest::invalid,
+};
 use std::{
     io::{self, Read, Write},
     time::Duration,
@@ -68,6 +71,29 @@ impl HttpSource {
             manifest.regions = regions;
         }
         Ok(manifest)
+    }
+
+    /// Fetches the release's side file `<base>/side/<name>` and checks it ([SideFile::fetch]).
+    /// HTTP 404 and 410 are [SideAnswer::Missing]; any other status than 200 is
+    /// [SideAnswer::Unreachable], also the 403 with which some storage hosts answer for a file
+    /// they do not have. It waits for the host, so call it off the game's main thread.
+    pub fn side_file(
+        &self,
+        file: &SideFile,
+        keys: &[[u8; 32]],
+        accepted: Option<&SideMark>,
+    ) -> SideAnswer {
+        file.fetch(keys, accepted, &mut |path, out| {
+            let url = format!("{}/{path}", self.base);
+            let response = self.agent.get(&url).call().map_err(io::Error::other)?;
+            match response.status().as_u16() {
+                200 => {}
+                404 | 410 => return Err(io::ErrorKind::NotFound.into()),
+                status => return Err(invalid(format!("{url}: HTTP {status}"))),
+            }
+            io::copy(&mut response.into_body().into_reader(), out).map_err(io::Error::other)?;
+            Ok(())
+        })
     }
 
     /// Writes one listed file's body to `out`, for [crate::download]. When the connection drops
@@ -305,6 +331,78 @@ mod tests {
         let mut rest = Vec::new();
         source.fetch_from(&entry, 250_001, &mut rest).unwrap();
         assert_eq!(rest, body[250_001..]);
+    }
+
+    /// Answers one request with exactly these bytes and closes. Returns the base URL and the
+    /// request line.
+    fn answer(raw: Vec<u8>) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/game/linux/", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let request = lines.next().unwrap().unwrap();
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            // The client may hang up before it has read everything.
+            let _ = stream.write_all(&raw);
+            request
+        });
+        (base, served)
+    }
+
+    #[test]
+    fn a_side_file_over_http_is_good_missing_unreachable_or_refused() {
+        use crate::SideRefusal;
+        let seed = [7; 32];
+        let keys = [Manifest::public_key(&seed)];
+        let file = SideFile::new("game/linux", "servers.json").unwrap();
+        let signed = file.sign(3, b"[1]", &seed).unwrap();
+        let ask = |head: &str, body: &[u8]| {
+            let (base, served) = answer([head.as_bytes(), b"\r\n\r\n", body].concat());
+            let result = HttpSource::new(&base).side_file(&file, &keys, None);
+            let request = served.join().unwrap();
+            assert_eq!(request, "GET /game/linux/side/servers.json HTTP/1.1");
+            result
+        };
+        let length = |n: usize| format!("HTTP/1.1 200 OK\r\nContent-Length: {n}");
+
+        let SideAnswer::New(copy) = ask(&length(signed.len()), &signed) else {
+            panic!("a good file is new");
+        };
+        assert_eq!(
+            (copy.content.as_slice(), copy.mark.counter),
+            (&b"[1]"[..], 3)
+        );
+
+        // The body of an answer without 200 is never taken for the file.
+        for status in ["404 Not Found", "410 Gone"] {
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}", signed.len());
+            assert!(matches!(ask(&head, &signed), SideAnswer::Missing));
+        }
+        for status in [
+            "403 Forbidden",
+            "500 Oops",
+            "503 Busy",
+            "206 Partial Content",
+        ] {
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}", signed.len());
+            assert!(matches!(ask(&head, &signed), SideAnswer::Unreachable(_)));
+        }
+        let cut = ask(&length(signed.len()), &signed[..signed.len() - 1]);
+        assert!(matches!(cut, SideAnswer::Unreachable(_)), "{cut:?}");
+
+        // Without a length the body could go on for ever: reading stops at the bound.
+        let endless = ask("HTTP/1.1 200 OK\r\nConnection: close", &vec![b'x'; 8 << 20]);
+        assert!(matches!(
+            endless,
+            SideAnswer::Refused(SideRefusal::TooLarge)
+        ));
+
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let gone = HttpSource::new(&base).side_file(&file, &keys, None);
+        assert!(matches!(gone, SideAnswer::Unreachable(_)), "{gone:?}");
     }
 
     #[test]
