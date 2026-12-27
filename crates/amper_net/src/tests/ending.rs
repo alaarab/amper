@@ -47,3 +47,51 @@ fn a_player_learns_that_the_match_finished_without_the_final_datagram() {
         assert_eq!(player.counters().malformed, 0);
     }
 }
+
+#[test]
+fn a_spectator_receives_the_final_view_and_every_reliable_event_once() {
+    // End before the first snapshot, on the snapshot tick and between two, and lose the datagram
+    // of the first snapshot tick from the end on.
+    for (end, explicit) in [(1, false), (40, false), (41, false), (40, true), (41, true)] {
+        let last = time(u64::from(end).next_multiple_of(4) - 1);
+        let mut server = MemServer::for_attached_sessions();
+        let (conn, mut link) = server.connect_with(MAX_DATAGRAM, move |packet| {
+            if packet.direction == Direction::ToClient
+                && packet.channel.is_none()
+                && packet.now == last
+            {
+                MemAction::Drop
+            } else {
+                MemAction::DeliverAfter(Duration::ZERO)
+            }
+        });
+        let mut game = authority(1, false, false);
+        game.replicator().end = (!explicit).then_some(end);
+        game.reserve_spectators(1);
+        let source = game.add_spectator_source(SpectatorFixture, SpectatorSource::Live);
+        game.attach_spectator(conn, 0, spectator_config(source), Duration::ZERO)
+            .unwrap();
+        let mut spectator = spectator_session();
+        let mut received = Vec::new();
+        for step in 0..u64::from(end) + 120 {
+            if explicit && step == u64::from(end) {
+                game.finish();
+            }
+            pump(&mut game, &mut server, &mut link, &mut spectator, step);
+            received.extend(
+                spectator
+                    .events()
+                    .iter()
+                    .map(|due| due.event)
+                    .filter(|&event| event < 20_000),
+            );
+        }
+        let mut expected: Vec<_> = (1..=end).collect();
+        if end >= 18 {
+            expected.splice(18..18, 1000..1000 + EVENT_CAPACITY as u32 + 3);
+        }
+        assert_eq!(received, expected, "end {end} {explicit}");
+        assert_eq!(spectator.snapshots().newest().unwrap().tick, end);
+        assert_eq!(spectator.counters().malformed, 0);
+    }
+}

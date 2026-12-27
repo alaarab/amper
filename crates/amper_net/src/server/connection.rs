@@ -448,7 +448,8 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         terminal: bool,
     ) {
         let Some(peer) = &mut self.peer else { return };
-        if terminal && !peer.terminal {
+        let ending = terminal && !peer.terminal;
+        if ending {
             // No later snapshot can carry an unacknowledged event. Supersede
             // any earlier join keyframe, even if its ack is still in flight.
             if self
@@ -481,7 +482,8 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             self.inputs.take_feedback()
         };
         let tick = world.tick();
-        let stationary = (peer.camera.is_some() || terminal && peer.keyframe.is_some())
+        let stationary = !ending
+            && (peer.camera.is_some() || terminal && peer.keyframe.is_some())
             && self
                 .baselines
                 .newest_tick()

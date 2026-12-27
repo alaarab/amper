@@ -727,9 +727,10 @@ loop:
   matches passes one raw clock to every call. Between steps the host may change the world (`world_mut`) to queue
   commands the next step applies. After each step the journal record is made from the world (`set_journal`), and a
   delayed spectator replica is handed the same view (`SpectatorReplica::follow`). When the match ends
-  (`finish`, or `Replicate::ended`) the world and seat inputs stop. Player connections receive the final
+  (`finish`, or `Replicate::ended`) the world and seat inputs stop. Every connection receives the final
   view on the keyframe stream and outstanding reliable events on the control stream. This happens on
-  the ending step for `Replicate::ended` and the next scheduled step for an explicit `finish`. A complete
+  the ending step for `Replicate::ended` and the next scheduled step for an explicit `finish`. A
+  spectator gets it on its first snapshot tick on which its source shows the last tick of the match. A complete
   final datagram can arrive first with the same sequence. Tail steps retry an unacknowledged or failed
   final frame without dropping the player,
   and serve any newly admitted connection the final view with a fresh event sequence. The schedule tick

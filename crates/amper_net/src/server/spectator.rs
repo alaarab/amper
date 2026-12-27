@@ -144,6 +144,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Slot<R, P, NU,
         filler: &mut dyn Spectate<R, P>,
         source: &mut Source<R, P>,
         due: bool,
+        terminal: bool,
         shadow: Option<&mut Decoded<R, P, NU, NX>>,
     ) {
         let Some(peer) = &self.connection.peer else {
@@ -174,7 +175,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Slot<R, P, NU,
                 source,
                 now,
                 shadow,
-                false,
+                terminal,
             );
         }
     }

@@ -861,6 +861,9 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerMatch<R,
                 };
                 let interval = config.snapshot_interval_ticks.get();
                 let due = next_snapshot_tick(self.generation, interval, live_tick) == live_tick;
+                // The source has played the match to its end: no later snapshot can carry what
+                // this one leaves out.
+                let terminal = self.ended_at.is_some_and(|end| tick >= end);
                 let before = slot.connection.counters.snapshots;
                 slot.publish(
                     index,
@@ -871,6 +874,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerMatch<R,
                     &mut *feed.filler,
                     &mut self.source,
                     due,
+                    terminal,
                     self.shadow.as_deref_mut(),
                 );
                 note_sent(

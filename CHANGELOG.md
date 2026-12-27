@@ -18,6 +18,8 @@ change a JSON key.
 - A player learns that the match finished even if the last datagram is lost, comes late or was never sent, and also after
   a reconnect. For this the server sends 8 datagrams of 8 bytes to each client in the first second after the end, if the
   game sets the `finished` flag. Older clients ignore them.
+- Spectators receive the final view and all reliable events of a match, also when the last datagram is lost. This costs
+  one keyframe for each spectator at the end.
 - A seat that a bot hands back no longer repeats the player's input from before the bot.
 
 ## [0.3.29] - 2026-12-26
