@@ -115,3 +115,41 @@ fn the_final_view_holds_a_unit_that_came_on_the_last_step_into_a_full_table() {
     assert_eq!((last.tick, units), (END, expected));
     assert_eq!(player.counters().malformed, 0);
 }
+
+#[test]
+fn an_entity_deferred_for_the_whole_history_is_held_where_it_was() {
+    let mut history = Baselines::default();
+    let mut remote = Interpolated::default();
+    let mut insert = |seq: usize, entity, stale| {
+        let mut view = Frame::<u32, Actor, Actor, 32, 0>::default();
+        view.units.entities[0] = entity;
+        view.units.stale[0] = stale;
+        assert!(history.insert(Baseline {
+            seq: seq as u16,
+            tick: seq as Tick,
+            view,
+            acknowledged: false,
+            last_event: None
+        }));
+        let holds = remote.sample(&history, seq as f64, Bounds::default());
+        let seen = remote.units[0]
+            .as_ref()
+            .map(|unit| (unit.entity, unit.held));
+        let gone = remote.despawned.clone();
+        (seen, gone, holds)
+    };
+    let actor = Some((1, 10));
+    assert_eq!(insert(1, actor, false), (Some(((1, 10), false)), vec![], 0));
+    for seq in 2..=2 * BASELINES {
+        let (seen, gone, _) = insert(seq, actor, true);
+        assert_eq!((seen.map(|(unit, _)| unit), gone), (actor, vec![]), "{seq}");
+    }
+    let next = 2 * BASELINES + 1;
+    assert_eq!(
+        insert(next, actor, true),
+        (Some(((1, 10), true)), vec![], 1)
+    );
+    assert_eq!(insert(next + 1, None, false), (None, vec![1], 0));
+    // A late copy of the old view does not bring it back.
+    assert_eq!(insert(next + 2, actor, true), (None, vec![], 0));
+}

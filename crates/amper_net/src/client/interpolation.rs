@@ -132,7 +132,10 @@ impl<F: Clone, U: Entity, X: Entity, const NU: usize, const NX: usize>
             .map(|entry| entry.view.fixed.clone());
         let mut holds = 0;
         for (slot, out) in self.units.iter_mut().enumerate() {
+            let shown = out.take();
+            let from = shown.as_ref().map(|sample| sample.entity.net_id());
             let sampled = sample_slot(
+                shown,
                 past.iter()
                     .rev()
                     .map(|entry| (entry.tick, &entry.view.units)),
@@ -143,6 +146,7 @@ impl<F: Clone, U: Entity, X: Entity, const NU: usize, const NX: usize>
             );
             replace(
                 out,
+                from,
                 sampled,
                 &mut holds,
                 &mut self.spawned,
@@ -150,7 +154,10 @@ impl<F: Clone, U: Entity, X: Entity, const NU: usize, const NX: usize>
             );
         }
         for (slot, out) in self.effects.iter_mut().enumerate() {
+            let shown = out.take();
+            let from = shown.as_ref().map(|sample| sample.entity.net_id());
             let sampled = sample_slot(
+                shown,
                 past.iter()
                     .rev()
                     .map(|entry| (entry.tick, &entry.view.effects)),
@@ -161,6 +168,7 @@ impl<F: Clone, U: Entity, X: Entity, const NU: usize, const NX: usize>
             );
             replace(
                 out,
+                from,
                 sampled,
                 &mut holds,
                 &mut self.spawned,
@@ -173,12 +181,12 @@ impl<F: Clone, U: Entity, X: Entity, const NU: usize, const NX: usize>
 
 fn replace<E: Entity>(
     out: &mut Option<Sampled<E>>,
+    from: Option<NetId>,
     next: Option<Sampled<E>>,
     holds: &mut u64,
     spawned: &mut Vec<NetId>,
     despawned: &mut Vec<NetId>,
 ) {
-    let from = out.as_ref().map(|sample| sample.entity.net_id());
     let into = next.as_ref().map(|sample| sample.entity.net_id());
     if from != into {
         spawned.extend(into);
@@ -189,6 +197,7 @@ fn replace<E: Entity>(
 }
 
 fn sample_slot<'a, E: Entity + 'a, const N: usize>(
+    shown: Option<Sampled<E>>,
     mut past: impl Iterator<Item = (Tick, &'a Slots<E, N>)>,
     mut future: impl Iterator<Item = (Tick, &'a Slots<E, N>)>,
     slot: usize,
@@ -201,7 +210,24 @@ fn sample_slot<'a, E: Entity + 'a, const N: usize>(
     let entity = |(tick, table): (Tick, &'a Slots<E, N>)| {
         table.entities[slot].as_ref().map(|entity| (tick, entity))
     };
-    let older = entity(past.find(fresh)?)?;
+    let mut newest = None;
+    let Some(older) = past.find(|entry| {
+        newest.get_or_insert(*entry);
+        fresh(entry)
+    }) else {
+        // Deferred in every view the client still has: it is there, only its last sample is gone.
+        let (tick, waiting) = entity(newest?)?;
+        let mut sample = shown
+            .filter(|shown| shown.entity.net_id() == waiting.net_id())
+            .unwrap_or_else(|| Sampled {
+                entity: waiting.clone(),
+                motion: waiting.motion(tick),
+                held: true,
+            });
+        sample.held = true;
+        return Some(sample);
+    };
+    let older = entity(older)?;
     let next = future.find(fresh);
     let newer = next.and_then(entity);
     let previous = if next.is_none() && render > f64::from(older.0) {
