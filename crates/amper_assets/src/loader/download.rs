@@ -3,7 +3,7 @@
 use std::cell::Cell;
 
 use amper_client_core::Error;
-use js_sys::{Array, Promise, Reflect, Uint8Array};
+use js_sys::{Array, Function, Promise, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
@@ -16,7 +16,7 @@ use crate::io::{
 };
 
 thread_local! {
-    /// The chunks and answers all downloads have received.
+    /// The chunks all downloads have received.
     static ARRIVALS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -67,7 +67,6 @@ pub(super) struct Download {
     window: Window,
     url: String,
     signal: Option<AbortSignal>,
-    answer_expected: bool,
     retries: Retries,
     /// Set after a failure. The browser may have kept an error page, so ask the server.
     skip_cache: bool,
@@ -85,7 +84,6 @@ impl Download {
             window: window.clone(),
             url: url.to_owned(),
             signal: None,
-            answer_expected: false,
             retries: Retries::default(),
             skip_cache: false,
         }
@@ -94,13 +92,6 @@ impl Download {
     /// Ends the download, and any wait before another try, when `signal` aborts.
     pub(super) fn cancelled_by(mut self, signal: &AbortSignal) -> Self {
         self.signal = Some(signal.clone());
-        self
-    }
-
-    /// Treats a server that sends no answer like a response that stops, see [Stall]. Other downloads
-    /// leave that wait to the browser. Not together with [Self::cancelled_by].
-    pub(super) fn answer_expected(mut self) -> Self {
-        self.answer_expected = true;
         self
     }
 
@@ -142,15 +133,19 @@ impl Download {
         if self.skip_cache {
             init.set_cache(RequestCache::Reload);
         }
-        if !self.answer_expected {
-            init.set_signal(self.signal.as_ref());
-            return JsFuture::from(self.window.fetch_with_str_and_init(&self.url, &init))
-                .await
-                .map_err(js_error)?
-                .dyn_into()
-                .map_err(js_error);
-        }
+        // A stalled request ends alone, so that it can be made again under the caller's signal.
         let request = AbortController::new().map_err(js_error)?;
+        if let Some(signal) = &self.signal {
+            if signal.aborted() {
+                request.abort();
+            }
+            let abort: Function = Reflect::get(&request, &"abort".into())
+                .and_then(JsCast::dyn_into)
+                .map_err(js_error)?;
+            signal
+                .add_event_listener_with_callback("abort", &abort.bind0(&request))
+                .map_err(js_error)?;
+        }
         init.set_signal(Some(&request.signal()));
         let answer = self.window.fetch_with_str_and_init(&self.url, &init);
         let Some(response) = unless_stalled(&self.window, &answer).await? else {
@@ -279,7 +274,11 @@ impl Body {
             return Ok(None);
         }
         let data = Reflect::get(&result, &"value".into()).map_err(js_error)?;
-        Ok(Some(data.dyn_into().map_err(js_error)?))
+        let chunk: Uint8Array = data.dyn_into().map_err(js_error)?;
+        if chunk.length() > 0 {
+            ARRIVALS.set(ARRIVALS.get() + 1);
+        }
+        Ok(Some(chunk))
     }
 }
 
@@ -306,10 +305,11 @@ async fn unless_stalled(window: &Window, arrival: &Promise) -> Result<Option<JsV
         let result = result.map_err(js_error)?;
         // The timer resolves with nothing.
         if !result.is_undefined() {
-            ARRIVALS.set(ARRIVALS.get() + 1);
             return Ok(Some(result));
         }
-        if stall.waited(ARRIVALS.get()) {
+        // Nothing decodes in a hidden page, so its unread downloads may hold up the others.
+        let hidden = window.document().is_some_and(|page| page.hidden());
+        if !hidden && stall.waited(ARRIVALS.get()) {
             return Ok(None);
         }
     }

@@ -209,13 +209,13 @@ impl Retries {
     }
 }
 
-/// How long a response may bring nothing before the file is asked for again, in milliseconds. A phone
+/// How long a request may bring nothing before the file is asked for again, in milliseconds. A phone
 /// that changes networks can be silent for most of a minute.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) const STALL_AFTER: i32 = 60_000;
 
-/// Finds a response that has stopped without an end. It counts only time in which no download got a
-/// byte, so neither a slow connection nor one that serves the other files first is cut off.
+/// Finds a request without an answer, or a response that has stopped without an end. It counts only time
+/// in which no download got a byte, so a request may wait behind others for as long as those go on.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) struct Stall {
     silent: i32,
@@ -236,7 +236,7 @@ impl Stall {
         }
     }
 
-    /// Call after each [Self::STEP] without a chunk. True when the response has stalled.
+    /// Call after each [Self::STEP] without a chunk. True when the request has stalled.
     pub fn waited(&mut self, arrivals: u64) -> bool {
         if arrivals != self.arrivals {
             *self = Self::new(arrivals);
