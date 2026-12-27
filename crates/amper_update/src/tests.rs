@@ -681,6 +681,34 @@ fn recovery_preserves_a_replacement_at_a_planned_new_path() {
 }
 
 #[test]
+fn finishing_a_directory_conversion_keeps_unknown_or_edited_files() {
+    let (v1, _) = release(&[("maps", "packed")], "v1");
+    let (v2, _) = release(&[("maps/one", "data")], "v2");
+    for (legacy, contents) in [(false, "mine"), (true, "packed")] {
+        let (install, remote, plan) = ready_to_swap(&v1.0, &Release::new(&v2.0));
+        let dir = &install.0;
+        install.write("maps", contents);
+        install.write("maps.update-kept", "taken");
+        let swap = Swap::begin(dir, &remote, &plan, None, false, &mut || Ok(())).unwrap();
+        swap.place(dir, &mut || Ok(())).unwrap();
+        if legacy {
+            let path = dir.join(JOURNAL);
+            let mut journal: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            journal.as_object_mut().unwrap().remove("removed_hashes");
+            fs::write(path, journal.to_string()).unwrap();
+            assert_eq!(recover(dir).unwrap(), Recovered::Finished);
+        } else {
+            swap.finish(dir, &mut || Ok(())).unwrap();
+        }
+        assert_eq!(recover(dir).unwrap(), Recovered::Nothing);
+        assert_eq!(install.read("maps/one"), "data");
+        assert_eq!(install.read("maps.update-kept"), "taken");
+        assert_eq!(install.read("maps.1.update-kept"), contents);
+    }
+}
+
+#[test]
 fn recovery_retries_when_all_preservation_names_are_taken() {
     let (v1, _) = release(&[("maps/one", "one")], "v1");
     let (v2, _) = release(&[("maps", "packed")], "v2");

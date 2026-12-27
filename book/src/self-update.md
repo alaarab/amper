@@ -81,6 +81,9 @@ match amper_update::recover(&install) {
 
 A release can replace an installed file with a directory. For example, when `maps` becomes
 `maps/one`, the updater saves the original file until it can finish the swap or restore it.
+If the original differs from the previous release or its hash is unavailable, finishing the
+swap moves it to `maps.update-kept`. If that name is taken, the updater tries
+`maps.1.update-kept` and then higher numbers.
 
 The other way round, a file can replace a directory. Files that a player put into that directory are then moved to `<name>.update-kept` beside it, for example `maps.update-kept`. The updater never deletes them. The log says where they are.
 
