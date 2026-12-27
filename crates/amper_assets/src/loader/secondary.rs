@@ -37,6 +37,17 @@ enum WorkId {
     File(FileId),
 }
 
+impl Streams {
+    /// Drops a file that has not started, with the bytes its path may hold.
+    pub(super) fn forget_file(&mut self, file: FileId) {
+        let keep = |work: &Work| !matches!(work, Work::File(id, _) if *id == file);
+        for waiting in self.packs.iter_mut().filter_map(|p| p.waiting.as_mut()) {
+            waiting.retain(|(_, _, work)| keep(work));
+        }
+        self.ready.retain(|_, work| keep(work));
+    }
+}
+
 impl Assets {
     /// Declare the already requested assets needed to play. Secondary requests
     /// stay dormant until a frame marked with [Self::mark_playable] presents.

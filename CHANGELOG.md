@@ -103,6 +103,26 @@ change a JSON key.
 - A quality that a game changes and confirms in its very first frame is saved once a picture was drawn with it, as at any
   other time, and no longer at once.
 
+### Fixed
+
+- A game no longer crashes at the start when it was saved in windowed mode on a chosen monitor and the system lists no
+  monitor at that moment. The window opens where the system puts it, and the choice stays saved.
+  That place is not remembered as the player's own unless they move the window.
+- A download in the browser that gets no answer, or stops without an end, is made again after a minute in which no
+  download received a byte. The asset loaded for ever. A slow connection is left alone while bytes keep coming.
+- A download in the browser whose tries bring almost nothing new gives up and shows the reload message. One new byte
+  gave it all its tries back, so it could fetch the start of a file again and again.
+- `Assets::release_file` ends a download in the browser that is under way. It ran on unseen, so more than two secondary
+  downloads could compete at once.
+- `Assets::release_file` frees the bytes inside the path of a file from `defer_file` that has not started. They stayed
+  in memory until its pack opened.
+- In the browser, a pack or a `.glb` may have a query in its address, such as `level.zpak?v=7`. The pack was read as a
+  `.glb` and failed.
+- A window that gets no picture for two seconds while the graphics card has nothing to do is set up again once. It
+  stayed frozen until it was resized or minimized. A hidden window and a slow graphics card are left alone.
+- Terrain and `Tuning` files in the browser are no longer cut off after ten seconds on a slow connection. As with other
+  downloads, only a minute without any byte gives a try up.
+
 ## [0.3.29] - 2026-12-26
 
 One fix for the start of a game.

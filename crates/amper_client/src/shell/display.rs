@@ -374,6 +374,56 @@ pub(super) fn same_window(display: &DisplaySettings, applied: &DisplaySettings) 
         && display.monitor_name == applied.monitor_name
 }
 
+/// How long a window may get no image before its surface is configured again.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+const NO_IMAGE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Finds a window that gets no image although the GPU has nothing to do, as when images were lost.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+#[derive(Debug, Default)]
+struct Drought {
+    /// The first and the latest of the timeouts in a row.
+    timeouts: Option<(crate::clock::Instant, crate::clock::Instant)>,
+    /// Set by a new configuration, and moved on by every timeout after it. A window that nobody
+    /// sees can time out for good, so another one waits until images have come for the limit or the
+    /// surface is a new one. Nothing resizes a hidden window again and again.
+    renewed: Option<crate::clock::Instant>,
+}
+
+#[cfg(any(test, not(target_arch = "wasm32")))]
+impl Drought {
+    /// Call after each timeout. True when the surface should be configured again. `idle` tells
+    /// whether the GPU has finished its work: a slow one still owes the window its images.
+    fn timed_out(&mut self, now: crate::clock::Instant, idle: impl FnOnce() -> bool) -> bool {
+        // Nothing was asked of the window for a while, so that time does not count.
+        let first = self
+            .timeouts
+            .filter(|(_, last)| now.saturating_duration_since(*last) < NO_IMAGE_LIMIT)
+            .map_or(now, |(first, _)| first);
+        self.timeouts = Some((first, now));
+        if let Some(renewed) = &mut self.renewed {
+            *renewed = now;
+            return false;
+        }
+        if now.saturating_duration_since(first) < NO_IMAGE_LIMIT || !idle() {
+            return false;
+        }
+        self.renewed = Some(now);
+        true
+    }
+
+    fn got_image(&mut self, now: crate::clock::Instant) {
+        self.timeouts = None;
+        self.renewed
+            .take_if(|since| now.saturating_duration_since(*since) >= NO_IMAGE_LIMIT);
+    }
+
+    /// The window cannot get an image now, or its surface was configured.
+    fn restart(&mut self) {
+        self.timeouts = None;
+    }
+}
+
 /// What [`apply_with_snapshot`] may do to the window.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -518,10 +568,9 @@ pub(super) fn apply_with_snapshot(
             window.set_outer_position(position);
         } else if status.placement
             && position.is_none()
-            && let Some(index) = fitted.display.monitor
-            && Some(index) != current
+            && let Some([x, y]) =
+                outputs::chosen_position(&fitted.display, &status.outputs, current, size)
         {
-            let [x, y] = outputs::centered(&status.outputs[index], size);
             window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
         }
     }
@@ -749,6 +798,8 @@ pub struct SurfaceGpu {
     /// An acquired image was dropped without being presented. Vulkan never gets it back, so the
     /// surface needs a new swapchain before the next acquire.
     image_dropped: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    drought: Drought,
     /// Device and queue used to render this window.
     pub gpu: GpuDevice,
     /// Current physical width and height, with zero dimensions suppressing acquisition.
@@ -1090,6 +1141,8 @@ impl SurfaceGpu {
             config,
             supported,
             image_dropped: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            drought: Drought::default(),
             gpu,
             size,
             recreated: 0,
@@ -1203,6 +1256,7 @@ impl SurfaceGpu {
         self.image_dropped = false;
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.drought = Drought::default();
             if let Some(start) = self.paused_at.take() {
                 let pause = start.elapsed();
                 if let Some(intro) = &mut self.intro {
@@ -1277,6 +1331,10 @@ impl SurfaceGpu {
     pub fn resize(&mut self, size: [u32; 2], window: &Window) {
         if self.size != size {
             self.size = size;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.drought = Drought::default();
+            }
             self.configure(window);
         }
     }
@@ -1288,6 +1346,8 @@ impl SurfaceGpu {
     }
 
     pub(super) fn configure(&mut self, window: &Window) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.drought.restart();
         // A window without a size is not configured below.
         self.image_dropped &= self.size.contains(&0);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1331,6 +1391,8 @@ impl SurfaceGpu {
     /// Reports unrecoverable surface or device failures.
     pub fn acquire(&mut self, window: &Arc<Window>) -> Result<Option<Acquired>, Error> {
         if self.size.contains(&0) {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.drought.restart();
             return Ok(None);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1353,7 +1415,27 @@ impl SurfaceGpu {
         let (texture, reconfigure) = match current {
             CurrentSurfaceTexture::Success(texture) => (texture, false),
             CurrentSurfaceTexture::Suboptimal(texture) => (texture, true),
-            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => {
+            CurrentSurfaceTexture::Timeout => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let idle = || {
+                        let polled = self.gpu.device.poll(wgpu::PollType::Poll);
+                        polled.is_ok_and(|status| status.is_queue_empty())
+                    };
+                    let unseen =
+                        window.is_visible() == Some(false) || window.is_minimized() == Some(true);
+                    if unseen {
+                        self.drought.restart();
+                    } else if self.drought.timed_out(crate::clock::Instant::now(), idle) {
+                        log::warn!("the window got no image, configuring its surface again");
+                        self.configure(window);
+                    }
+                }
+                return Ok(None);
+            }
+            CurrentSurfaceTexture::Occluded => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.drought.restart();
                 return Ok(None);
             }
             CurrentSurfaceTexture::Outdated => {
@@ -1366,6 +1448,10 @@ impl SurfaceGpu {
                 #[cfg(target_os = "ios")]
                 amper_platform::ios::fit_layers(window);
                 self.surface = Some(surface);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.drought = Drought::default();
+                }
                 #[cfg(target_arch = "wasm32")]
                 self.check.recreate();
                 self.configure(window);
@@ -1373,6 +1459,8 @@ impl SurfaceGpu {
             }
             CurrentSurfaceTexture::Validation => return Err("surface validation failed".into()),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.drought.got_image(crate::clock::Instant::now());
         Ok(Some(Acquired {
             texture,
             reconfigure,
@@ -1844,6 +1932,56 @@ mod tests {
             None
         );
     }
+
+    /// The seconds, out of `from..to`, at which a window that only times out is configured again.
+    fn renewals(drought: &mut Drought, start: Instant, from: u64, to: u64) -> Vec<u64> {
+        (from..to)
+            .filter(|&s| drought.timed_out(start + Duration::from_secs(s), || true))
+            .collect()
+    }
+
+    #[test]
+    fn a_window_without_images_is_configured_again_once() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut drought = Drought::default();
+        assert_eq!(renewals(&mut drought, start, 0, 100), [2]);
+
+        // Hidden, it takes the few images of the new surface and then gets none again.
+        drought.got_image(at(100));
+        assert!(renewals(&mut drought, start, 101, 200).is_empty());
+        drought.got_image(at(200));
+        assert!(renewals(&mut drought, start, 201, 300).is_empty());
+
+        // Images keep coming, so the next loss is a new one.
+        for s in 300..303 {
+            drought.got_image(at(s));
+        }
+        assert_eq!(renewals(&mut drought, start, 303, 400), [305]);
+    }
+
+    #[test]
+    fn only_an_idle_gpu_and_time_in_a_row_configure_a_window_again() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        // A slow GPU still works on the frames that hold the images.
+        let mut drought = Drought::default();
+        assert!(!(0..100).any(|s| drought.timed_out(at(s), || false)));
+        assert!(drought.timed_out(at(100), || true));
+
+        // The GPU is not even asked before the limit.
+        let mut drought = Drought::default();
+        assert!(!drought.timed_out(at(0), || panic!("asked")));
+        assert!(!drought.timed_out(at(1), || panic!("asked")));
+        // An image, a new surface or a covered window starts the count again.
+        drought.got_image(at(1));
+        assert!(renewals(&mut drought, start, 2, 4).is_empty());
+        drought.restart();
+        assert!(renewals(&mut drought, start, 4, 6).is_empty());
+        // So does the time a minimized window asked for nothing.
+        assert!(renewals(&mut drought, start, 600, 602).is_empty());
+        assert_eq!(renewals(&mut drought, start, 602, 603), [602]);
+    }
 }
 
 /// Needs a window, and a process can have only one event loop, so the intro test calls it.
@@ -1939,6 +2077,31 @@ fn a_lost_image_does_not_freeze_the_window(surface: &mut SurfaceGpu, window: &Ar
     assert!(image.is_some(), "frozen after a failed picture");
     surface.discard(image);
     surface.intro = Some(Player::new(&surface.gpu, surface.format(), SafeArea::ZERO).unwrap());
+
+    // Images are lost where nothing notices it.
+    let lose_images = |surface: &mut SurfaceGpu| {
+        leave_one_image(surface, window);
+        drop(surface.acquire(window).unwrap().unwrap());
+    };
+    let recovers = |surface: &mut SurfaceGpu| {
+        // wall-clock: each acquire without an image waits a second
+        let lost = std::time::Instant::now();
+        while lost.elapsed() < Duration::from_secs(8) {
+            if let Some(image) = surface.acquire(window).unwrap() {
+                surface.discard(Some(image));
+                return true;
+            }
+        }
+        false
+    };
+    lose_images(surface);
+    assert!(recovers(surface), "frozen for good");
+    // Another size makes the surface a new one, so losing its images at once is no hidden window.
+    let size = surface.size;
+    surface.resize([480, 270], window);
+    surface.resize(size, window);
+    lose_images(surface);
+    assert!(recovers(surface), "frozen after a resize");
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1952,7 +2115,7 @@ fn intro_surface_retry_reconfigure_and_suspend() {
     if std::env::var_os("DISPLAY").is_none() {
         return;
     }
-    struct Probe;
+    struct Probe(Option<Arc<Window>>);
     impl ApplicationHandler for Probe {
         fn window_event(
             &mut self,
@@ -1962,14 +2125,16 @@ fn intro_surface_retry_reconfigure_and_suspend() {
         ) {
         }
         fn resumed(&mut self, events: &ActiveEventLoop) {
-            let window = Arc::new(
-                events
-                    .create_window(
-                        Window::default_attributes()
-                            .with_inner_size(winit::dpi::PhysicalSize::new(640, 360)),
-                    )
-                    .unwrap(),
+            let window = events.create_window(
+                Window::default_attributes()
+                    .with_inner_size(winit::dpi::PhysicalSize::new(640, 360)),
             );
+            self.0 = Some(Arc::new(window.unwrap()));
+        }
+        fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+            let Some(window) = self.0.take_if(|window| window.is_visible() == Some(true)) else {
+                return;
+            };
             let mut display = DisplaySettings::default();
             let mut surface = pollster::block_on(SurfaceGpu::new(
                 descriptor(events),
@@ -2069,6 +2234,14 @@ fn intro_surface_retry_reconfigure_and_suspend() {
             surface.restore(&window).unwrap();
             assert!(surface.surface.is_some());
             a_dragged_window_keeps_its_size(&window);
+            // A window nobody sees is left as it is, however long it gets no image.
+            surface.resize(window.inner_size().into(), &window);
+            leave_one_image(&mut surface, &window);
+            drop(surface.acquire(&window).unwrap().unwrap());
+            window.set_visible(false);
+            for _ in 0..5 {
+                assert!(surface.acquire(&window).unwrap().is_none(), "configured");
+            }
             events.exit();
         }
     }
@@ -2077,6 +2250,6 @@ fn intro_surface_retry_reconfigure_and_suspend() {
         .with_any_thread(true)
         .build()
         .unwrap()
-        .run_app(&mut Probe)
+        .run_app(&mut Probe(None))
         .unwrap();
 }

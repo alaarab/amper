@@ -3172,6 +3172,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         {
             self.window_size.request(&settings, Instant::now());
             self.window_size.placed(placed.as_ref());
+            if settings
+                .monitor
+                .is_some_and(|index| index >= status.outputs.len())
+            {
+                self.placement.borrow_mut().opened_elsewhere(Instant::now());
+            }
             let maximized = placed.is_some_and(|place| place.maximized);
             #[cfg(target_os = "windows")]
             {

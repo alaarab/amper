@@ -146,6 +146,9 @@ fn inside(output: &DisplayOutput, at: [i32; 2], size: [u32; 2]) -> [i32; 2] {
 pub(crate) struct Placement {
     place: Option<Place>,
     changed: Option<Instant>,
+    /// Set while the window is where the system put it instead of on the chosen output, which was
+    /// not listed. Holds that position once the window has come to rest there.
+    substitute: Option<Option<[i32; 2]>>,
 }
 
 impl Placement {
@@ -158,12 +161,20 @@ impl Placement {
         Self {
             place,
             changed: None,
+            substitute: None,
         }
     }
 
     /// Where the window was last, if that is known.
     pub fn place(&self) -> Option<&Place> {
         self.place.as_ref()
+    }
+
+    /// The window opened while its chosen output was not listed. Until the player moves it, its
+    /// position is not theirs.
+    pub fn opened_elsewhere(&mut self, now: Instant) {
+        self.substitute = Some(None);
+        self.touched(now);
     }
 
     /// The window moved, changed size or changed its maximized state.
@@ -204,6 +215,19 @@ impl Placement {
         }
         let mut asked = Asked::of(display);
         asked.chosen = chosen.filter(|_| chosen != asked.size);
+        let given = match (&mut self.substitute, position) {
+            (Some(at_rest), Some(at)) => maximized || *at_rest.get_or_insert(at) == at,
+            _ => false,
+        };
+        let position = if given {
+            let before = self.place.as_ref();
+            before
+                .filter(|place| place.asked.same_monitor(&asked))
+                .and_then(|place| place.position)
+        } else {
+            self.substitute = None;
+            position
+        };
         let place = if maximized {
             let normal = self.place.as_ref();
             Place {
@@ -313,6 +337,44 @@ mod tests {
             restored(&placement, &display, &desk()),
             Some(([960, 1040], Some([-8, 0])))
         );
+    }
+
+    #[test]
+    fn a_substitute_for_a_missing_output_is_not_the_players_place() {
+        let display = windowed(Some([1600, 900]), Some((1, "Right")));
+        let size = [1600, 900];
+        let given = [100, 77];
+        // Before: never opened, or left on the chosen output.
+        for (before, expected) in [
+            (Placement::default(), None),
+            (left_at(&display, size, [2100, 200]), Some([2100, 200])),
+        ] {
+            let mut placement = before;
+            placement.opened_elsewhere(Instant::now());
+            assert!(
+                placement.pending(),
+                "its place is taken in though no event comes"
+            );
+            placement.record(&display, None, size, Some(given), false);
+            assert_eq!(
+                restored(&placement, &display, &desk()),
+                Some((size, expected))
+            );
+            // Another size and the maximized state are the player's all the same.
+            placement.record(&display, None, [1411, 803], Some(given), false);
+            placement.record(&display, None, [1920, 1017], Some([-8, -8]), true);
+            let place = placement.place().unwrap();
+            assert_eq!((place.size, place.maximized), ([1411, 803], true));
+            assert_eq!(place.position, expected);
+            // Now the player moves it there on purpose, and back.
+            for at in [[300, 90], given] {
+                placement.record(&display, None, size, Some(at), false);
+                assert_eq!(
+                    restored(&placement, &display, &desk()),
+                    Some((size, Some(at)))
+                );
+            }
+        }
     }
 
     #[test]

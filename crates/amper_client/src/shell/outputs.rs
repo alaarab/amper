@@ -256,6 +256,19 @@ pub(crate) fn centered(output: &DisplayOutput, size: [u32; 2]) -> [i32; 2] {
     [offset(0), offset(1)]
 }
 
+/// Where a window of `size` goes when the settings choose another output than the one holding it.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) fn chosen_position(
+    display: &DisplaySettings,
+    outputs: &[DisplayOutput],
+    current: Option<usize>,
+    size: [u32; 2],
+) -> Option<[i32; 2]> {
+    let index = display.monitor.filter(|&index| Some(index) != current)?;
+    // `fit` keeps the choice while no output is listed.
+    Some(centered(outputs.get(index)?, size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +462,22 @@ mod tests {
         let fitted = fit(&request, &outputs, Some(0), true);
         assert_eq!(fitted.monitor, Some(1));
         assert_eq!(fitted.display.monitor_name.as_deref(), Some("DP-2"));
+    }
+
+    #[test]
+    fn a_chosen_output_without_any_listed_leaves_the_window_in_place() {
+        let request = on(0, "DP-1", WindowMode::Windowed);
+        let fitted = fit(&request, &[], None, true);
+        // The choice stays saved for when the output is listed again.
+        assert_eq!(fitted.display.monitor, Some(0));
+        let size = [1280, 720];
+        assert_eq!(chosen_position(&fitted.display, &[], None, size), None);
+
+        let outputs = [output("DP-1", 0), output("DP-2", 1920)];
+        let chosen = on(1, "DP-2", WindowMode::Windowed);
+        let position = |current| chosen_position(&chosen, &outputs, current, size);
+        assert_eq!(position(Some(0)), Some([2240, 180]));
+        assert_eq!(position(Some(1)), None);
     }
 
     #[test]

@@ -1,17 +1,24 @@
 //! Browser downloads that try again when a request fails or stops partway.
 
+use std::cell::Cell;
+
 use amper_client_core::Error;
-use js_sys::{Promise, Reflect, Uint8Array};
+use js_sys::{Array, Function, Promise, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    AbortSignal, ReadableStreamDefaultReader, RequestCache, RequestInit, Response, Window,
+    AbortController, AbortSignal, ReadableStreamDefaultReader, RequestCache, RequestInit, Response,
+    Window,
 };
 
-use crate::io::{DownloadVersion as Version, optional_sidecar_missing, retriable};
+use crate::io::{
+    DownloadVersion as Version, Retries, STALL_AFTER, Stall, optional_sidecar_missing, retriable,
+};
 
-/// Waits before each further try, in milliseconds. `web/load.js` has the same ones.
-const RETRY_AFTER: [i32; 3] = [500, 1500, 4000];
+thread_local! {
+    /// The chunks all downloads have received.
+    static ARRIVALS: Cell<u64> = const { Cell::new(0) };
+}
 
 const FAILED: &str = "Part of the game did not load. Check your connection, then reload.";
 
@@ -60,8 +67,7 @@ pub(super) struct Download {
     window: Window,
     url: String,
     signal: Option<AbortSignal>,
-    timeout: Option<u32>,
-    tries: usize,
+    retries: Retries,
     /// Set after a failure. The browser may have kept an error page, so ask the server.
     skip_cache: bool,
 }
@@ -78,8 +84,7 @@ impl Download {
             window: window.clone(),
             url: url.to_owned(),
             signal: None,
-            timeout: None,
-            tries: 0,
+            retries: Retries::default(),
             skip_cache: false,
         }
     }
@@ -87,12 +92,6 @@ impl Download {
     /// Ends the download, and any wait before another try, when `signal` aborts.
     pub(super) fn cancelled_by(mut self, signal: &AbortSignal) -> Self {
         self.signal = Some(signal.clone());
-        self
-    }
-
-    /// Gives each try this many milliseconds.
-    pub(super) fn timeout(mut self, ms: u32) -> Self {
-        self.timeout = Some(ms);
         self
     }
 
@@ -134,16 +133,26 @@ impl Download {
         if self.skip_cache {
             init.set_cache(RequestCache::Reload);
         }
-        if let Some(ms) = self.timeout {
-            init.set_signal(Some(&AbortSignal::timeout_with_u32(ms)));
-        } else {
-            init.set_signal(self.signal.as_ref());
+        // A stalled request ends alone, so that it can be made again under the caller's signal.
+        let request = AbortController::new().map_err(js_error)?;
+        if let Some(signal) = &self.signal {
+            if signal.aborted() {
+                request.abort();
+            }
+            let abort: Function = Reflect::get(&request, &"abort".into())
+                .and_then(JsCast::dyn_into)
+                .map_err(js_error)?;
+            signal
+                .add_event_listener_with_callback("abort", &abort.bind0(&request))
+                .map_err(js_error)?;
         }
-        JsFuture::from(self.window.fetch_with_str_and_init(&self.url, &init))
-            .await
-            .map_err(js_error)?
-            .dyn_into()
-            .map_err(js_error)
+        init.set_signal(Some(&request.signal()));
+        let answer = self.window.fetch_with_str_and_init(&self.url, &init);
+        let Some(response) = unless_stalled(&self.window, &answer).await? else {
+            request.abort();
+            return Err(stalled());
+        };
+        response.dyn_into().map_err(js_error)
     }
 
     /// Waits before the next try. Returns `error` when none is left or the load was cancelled.
@@ -152,11 +161,10 @@ impl Download {
         if cancelled(&self.signal) {
             return Err(crate::io::SUPERSEDED.into());
         }
-        let Some(&ms) = RETRY_AFTER.get(self.tries) else {
+        let Some(ms) = self.retries.take() else {
             load_failed(FAILED);
             return Err(error);
         };
-        self.tries += 1;
         self.skip_cache = true;
         log::warn!("{}: {error}, trying again in {ms} ms", self.url);
         let window = &self.window;
@@ -225,7 +233,7 @@ impl Body {
                 return Err("download exceeds the size limit".into());
             }
             if let Some(download) = &mut self.download {
-                download.tries = 0;
+                download.retries.received(self.received);
             }
             return Ok(Some(chunk));
         }
@@ -253,7 +261,11 @@ impl Body {
     async fn read_chunk(&mut self) -> Result<Option<Uint8Array>, Error> {
         #[cfg(feature = "load-profile")]
         let _timer = crate::load_profile::Stage::Fetch.time();
-        let result = JsFuture::from(self.reader.read()).await.map_err(js_error)?;
+        let window = web_sys::window().ok_or("fetch requires a browser window")?;
+        let Some(result) = unless_stalled(&window, &self.reader.read()).await? else {
+            cancel(&self.reader);
+            return Err(stalled());
+        };
         if Reflect::get(&result, &"done".into())
             .map_err(js_error)?
             .as_bool()
@@ -262,7 +274,11 @@ impl Body {
             return Ok(None);
         }
         let data = Reflect::get(&result, &"value".into()).map_err(js_error)?;
-        Ok(Some(data.dyn_into().map_err(js_error)?))
+        let chunk: Uint8Array = data.dyn_into().map_err(js_error)?;
+        if chunk.length() > 0 {
+            ARRIVALS.set(ARRIVALS.get() + 1);
+        }
+        Ok(Some(chunk))
     }
 }
 
@@ -270,6 +286,37 @@ impl Drop for Body {
     fn drop(&mut self) {
         cancel(&self.reader);
     }
+}
+
+/// The object `arrival` resolves with, or None when the connection has stalled.
+async fn unless_stalled(window: &Window, arrival: &Promise) -> Result<Option<JsValue>, Error> {
+    let mut stall = Stall::new(ARRIVALS.get());
+    loop {
+        let mut timer = None;
+        let step = Promise::new(&mut |resolve, _| {
+            timer = window
+                .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, Stall::STEP)
+                .ok();
+        });
+        let result = JsFuture::from(Promise::race(&Array::of2(arrival, &step))).await;
+        if let Some(timer) = timer {
+            window.clear_timeout_with_handle(timer);
+        }
+        let result = result.map_err(js_error)?;
+        // The timer resolves with nothing.
+        if !result.is_undefined() {
+            return Ok(Some(result));
+        }
+        // Nothing decodes in a hidden page, so its unread downloads may hold up the others.
+        let hidden = window.document().is_some_and(|page| page.hidden());
+        if !hidden && stall.waited(ARRIVALS.get()) {
+            return Ok(None);
+        }
+    }
+}
+
+fn stalled() -> Error {
+    format!("no data for {} s", STALL_AFTER / 1000).into()
 }
 
 fn read(response: &Response) -> Result<(ReadableStreamDefaultReader, Version), Error> {

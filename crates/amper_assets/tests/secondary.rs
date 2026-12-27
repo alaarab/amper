@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use amper_assets::{Assets, FileState, Model, TexturePacking, write_zpak};
 use amper_client_core::{DataPath, DataRoot, Error};
 
@@ -76,5 +78,34 @@ fn bounded_work_and_priority_across_packs() -> Result<(), Error> {
     assets.finish_stream_frame(true);
     assert!(matches!(assets.file(low), FileState::Ready(_)));
     assert!(assets.defer_file(first, file("extra"), 1).is_err());
+    Ok(())
+}
+
+#[test]
+fn releasing_a_dormant_file_frees_its_bytes() -> Result<(), Error> {
+    let mut assets = Assets::new(DataRoot::new("."));
+    let first = assets.reserve_path(DataPath::new("missing.zpak"), None, true)?;
+    let blocked = assets.stream_pack(&[first], &[]);
+    let open = assets.stream_pack(&[], &[]);
+    let mut defer = |pack, name| -> Result<_, Error> {
+        let bytes: Arc<[u8]> = Arc::from(&b"data"[..]);
+        let weak = Arc::downgrade(&bytes);
+        let id = assets.defer_file(pack, DataPath::from_bytes(name, bytes, 0), 1)?;
+        Ok((id, weak))
+    };
+    let (dormant, dormant_bytes) = defer(blocked, "dormant")?;
+    let (kept, kept_bytes) = defer(blocked, "kept")?;
+    let (started, _) = defer(open, "started")?;
+    let (queued, queued_bytes) = defer(open, "queued")?;
+    assert!(assets.mark_playable(open));
+    assets.finish_stream_frame(true);
+    assert!(matches!(assets.file(started), FileState::Ready(_)));
+
+    assets.release_file(dormant);
+    assets.release_file(queued);
+    assert!(dormant_bytes.upgrade().is_none(), "its pack never opened");
+    assert!(queued_bytes.upgrade().is_none(), "its turn had not come");
+    assert!(kept_bytes.upgrade().is_some());
+    assert!(matches!(assets.file(kept), FileState::Loading));
     Ok(())
 }

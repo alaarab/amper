@@ -534,7 +534,7 @@ impl Assets {
             .checked_add(1)
             .ok_or("asset revision exhausted")?;
         #[cfg(target_arch = "wasm32")]
-        let is_pack = crate::io::is_pack(path.as_path());
+        let is_pack = crate::io::is_pack(&path);
         #[cfg(target_arch = "wasm32")]
         let request = web::PackRequest::new()?;
         #[cfg(target_arch = "wasm32")]

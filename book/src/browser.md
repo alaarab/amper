@@ -90,6 +90,13 @@ page shows a message with **Reload** and **Dismiss** buttons, and the asset repo
 server does not have (HTTP 403 or 404) reports its error at once, without a message. For files your game loads itself,
 call `amper_client::assets::download(url).await`. It does the same, and returns `None` for a missing file.
 
+A request without an answer, or a response that stops without an end, is made again too, once no download has received a
+byte for a minute. A slow connection may take as long as it needs while bytes keep coming, but one that is silent for a
+whole minute is given up. Time in a hidden page does not count.
+
+Each try fetches the file from its start. A large file gets its three tries back whenever it has got 1 MiB further, or
+an eighth of what it already had if that is more.
+
 The page loads the engine's script and wasm before any of that can help. Copy the functions in
 `crates/amper_assets/web/load.js` into the page's own module script and use them for those files:
 
@@ -224,6 +231,7 @@ downloads only after successful scene presentation with pipelines warm.
 Skipped frames and loading UI cannot open the queue. Each pack opens once.
 
 The queue starts one request per presented scene frame with up to two active.
+Releasing a file ends its download and gives its place to the next one.
 Larger priorities go first across eligible packs. Equal priorities follow
 declaration order. Use the near ID until `model_complete(far)`, then select
 the far ID when appropriate. Register custom materials for both IDs. Standalone

@@ -275,7 +275,7 @@ fn slot_paths(slot: &Slot) -> Vec<PathBuf> {
     let mut paths = vec![slot.path.as_path().to_owned()];
     if let Some(sidecar) = &slot.sidecar {
         paths.push(sidecar.as_path().to_owned());
-    } else if !is_pack(slot.path.as_path()) {
+    } else if !is_pack(&slot.path) {
         paths.push(default_sidecar(slot.path.as_path()));
     }
     paths.extend(slot.dependencies.iter().cloned());
