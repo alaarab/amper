@@ -297,8 +297,8 @@ pub(super) fn wt_config(cert_hash: Option<[u8; 32]>) -> Result<quinn::ClientConf
 /// Opens a session with `client`, made by [wt_client] for the same `cert_hash`. Every address of
 /// a name is tried, see [dial_first]. A server given as an IPv4 literal is dialled through the
 /// gateway of an IPv6-only network. Without a pin the certificate is checked against the name or
-/// literal; a pin already says which certificate it is. The caller stops waiting at `until`. Keep the returned client while the session is
-/// in use.
+/// literal; a pin already says which certificate it is. The caller stops waiting at `until`. Keep
+/// the returned client while the session is in use.
 pub(super) async fn wt_connect(
     client: Client,
     cert_hash: Option<[u8; 32]>,
@@ -391,8 +391,8 @@ const NEXT_ADDRESS: Duration = Duration::from_millis(250);
 /// The first connection that opens to one of `addresses`, which are all the same server. Each
 /// is dialled when the one before failed or did not answer for [NEXT_ADDRESS], so an address
 /// out of reach does not use up the caller's time, which ends at `until`. The last is dialled
-/// with half of that time left. A failure that `last` picks ends the search. Otherwise it fails as the first that failed, or with
-/// what `failed` makes of an error in here.
+/// with half of that time left. A failure that `last` picks ends the search. Otherwise it fails as
+/// the first that failed, or with what `failed` makes of an error in here.
 pub(super) async fn dial_first<T, E, F>(
     addresses: &[SocketAddr],
     until: time::Instant,
