@@ -18,6 +18,7 @@ change a JSON key.
   25 MB that Android backs up, and its saves were then left out as well.
 - A phone game that is put away while its renderer still warms up goes silent, hears `Game::suspended`, and has what it
   asks to save written. It heard nothing and its music could play on.
+- A finger or key held while the app goes to the background no longer stays held after the player comes back.
 
 ## [0.3.29] - 2026-12-26
 
