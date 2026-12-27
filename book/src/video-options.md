@@ -216,8 +216,9 @@ can a power cut or a hard reboot before the first picture: a driver that stops t
 ends the same way.
 
 Each running copy has its own mark. A start waits up to a quarter of a second to be sure that
-the mark of another copy, which is loading at that moment, is not a dead one. The marks and the qualities that worked are in the folder `start`
-of the game's local data, so a settings file from another computer does not bring them along.
+the mark of another copy, which is loading at that moment, is not a dead one. The marks and the
+qualities that worked are in the folder `start` of the game's local data, so a settings file from
+another computer does not bring them along.
 A browser keeps them in local storage and needs Web Locks for them, which only pages with a
 secure origin have. On other pages no start is marked. A folder that cannot be written
 costs the mark, never the start.
