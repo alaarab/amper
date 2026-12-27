@@ -363,7 +363,8 @@ pub trait Entity: Delta {
 - **Slot assignment is per connection and lives in `amper_net`.** The game hands over its entities as a list sorted by
   `NetId`; the session keeps each net id in the slot it had and gives new ones the lowest free slot. A freed slot is
   not reused until the client has acknowledged a snapshot in which it was empty, so an older baseline can never
-  confuse two entities.
+  confuse two entities. The final view of a match cannot wait for that. In it a new entity takes the slot of one that
+  left, because the view goes out as a keyframe and the client drops its older baselines for it.
 - **Records.** Each record is `slot` (7 bits), `op` (2 bits), payload:
 
 | `op` | Meaning | Payload |

@@ -95,3 +95,23 @@ fn a_spectator_receives_the_final_view_and_every_reliable_event_once() {
         assert_eq!(spectator.counters().malformed, 0);
     }
 }
+
+#[test]
+fn the_final_view_holds_a_unit_that_came_on_the_last_step_into_a_full_table() {
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, mut link) = server.connect();
+    let mut game = authority(1, false, true);
+    game.replicator().end = Some(END);
+    game.replicator().relief = Some(END);
+    game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    let mut player = session();
+    for step in 0..u64::from(END) + 60 {
+        pump(&mut game, &mut server, &mut link, &mut player, step);
+    }
+    let last = player.snapshots().newest().unwrap();
+    let mut units: Vec<_> = last.view.units.entities.iter().flatten().copied().collect();
+    units.sort_unstable();
+    let expected: Vec<_> = (2..=33).map(|id| (id, END as i32)).collect();
+    assert_eq!((last.tick, units), (END, expected));
+    assert_eq!(player.counters().malformed, 0);
+}

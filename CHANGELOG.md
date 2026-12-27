@@ -20,6 +20,7 @@ change a JSON key.
   game sets the `finished` flag. Older clients ignore them.
 - Spectators receive the final view and all reliable events of a match, also when the last datagram is lost. This costs
   one keyframe for each spectator at the end.
+- The final view of a match shows a unit or effect that came on the last step into a full table.
 - A seat that a bot hands back no longer repeats the player's input from before the bot.
 
 ## [0.3.29] - 2026-12-26

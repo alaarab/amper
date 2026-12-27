@@ -535,10 +535,19 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         self.counters.duplicate_view_ids += (normalize(&mut source.units, Entity::net_id)
             + normalize(&mut source.effects, Entity::net_id))
             as u64;
+        let (units, effects) = (&source.units, &source.effects);
         let mut current = View::<R, P, NU, NX> {
             fixed: source.fixed.clone(),
-            units: self.units.sync(seq, &source.units, Entity::net_id),
-            effects: self.effects.sync(seq, &source.effects, Entity::net_id),
+            units: if terminal {
+                self.units.sync_last(seq, units, Entity::net_id)
+            } else {
+                self.units.sync(seq, units, Entity::net_id)
+            },
+            effects: if terminal {
+                self.effects.sync_last(seq, effects, Entity::net_id)
+            } else {
+                self.effects.sync(seq, effects, Entity::net_id)
+            },
         };
         let answers = peer
             .last_ack_progress

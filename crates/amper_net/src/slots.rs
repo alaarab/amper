@@ -187,6 +187,27 @@ impl<const N: usize> Assignment<N> {
         table
     }
 
+    /// Like [`Self::sync`] for the last view of all, which cannot wait for an acknowledgement: a
+    /// new entity takes the slot of one that left. Only for a view sent as a keyframe, because the
+    /// client drops the older ones for it.
+    pub fn sync_last<T>(
+        &mut self,
+        seq: u16,
+        entities: &[T],
+        id: impl Fn(&T) -> NetId,
+    ) -> Slots<T, N>
+    where
+        T: Clone,
+    {
+        self.sync(seq, entities, &id);
+        for assigned in &mut self.slots {
+            if matches!(assigned, Assigned::Quarantined { .. }) {
+                *assigned = Assigned::Free;
+            }
+        }
+        self.sync(seq, entities, id)
+    }
+
     pub fn acknowledge(&mut self, seq: u16, view: &impl Vacancy<N>) {
         for (assigned, vacant) in self.slots.iter_mut().zip(view.vacant()) {
             if vacant
