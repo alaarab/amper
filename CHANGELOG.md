@@ -15,6 +15,11 @@ change a JSON key.
   file apart. See "Publish a small file beside the release" on the self-update page. Nothing changes for a game that
   does not use it.
 
+### Fixed
+
+- A custom widget that is held while its screen is loaded again gets `UiInput::PointerLeft`. Before, the widget that
+  took its place in the new screen got it, and the held one went on dragging.
+
 ## [0.3.29] - 2026-12-26
 
 One fix for the start of a game.

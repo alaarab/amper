@@ -2139,6 +2139,14 @@ impl Ui {
             .as_deref()
             .and_then(|name| screen.named(name, class))
             .map(|i| screen.dom.instances[i].id);
+        // A press on the old screen ends here: the new one may have another widget in its place.
+        if let Some(pressed) = self.pressed
+            && let Some(held) = self.held
+            && self.screens.get_index_of(&name) == Some(held.screen.0 as usize)
+        {
+            self.held = None;
+            self.widget_input(held, pressed, &UiInput::PointerLeft);
+        }
         let (index, _) = self.screens.insert_full(name, screen);
         let id = ScreenId(index as u32);
         self.placed.retain(|node| node.screen != id);
