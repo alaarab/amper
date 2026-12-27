@@ -150,6 +150,8 @@ fn an_entity_deferred_for_the_whole_history_is_held_where_it_was() {
         (Some(((1, 10), true)), vec![], 1)
     );
     assert_eq!(insert(next + 1, None, false), (None, vec![1], 0));
-    // A late copy of the old view does not bring it back.
-    assert_eq!(insert(next + 2, actor, true), (None, vec![], 0));
+    // Late copies of the old view do not bring it back, not even when nothing else is left.
+    for seq in next + 2..next + 2 + 2 * BASELINES {
+        assert_eq!(insert(seq, actor, true), (None, vec![], 0), "{seq}");
+    }
 }

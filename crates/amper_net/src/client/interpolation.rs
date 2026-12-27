@@ -215,17 +215,15 @@ fn sample_slot<'a, E: Entity + 'a, const N: usize>(
         newest.get_or_insert(*entry);
         fresh(entry)
     }) else {
-        // Deferred in every view the client still has: it is there, only its last sample is gone.
-        let (tick, waiting) = entity(newest?)?;
-        let mut sample = shown
+        // Deferred in every view the client still has. What is shown stays; what is not shown
+        // may have despawned before, so it waits for a fresh sample.
+        let (_, waiting) = entity(newest?)?;
+        return shown
             .filter(|shown| shown.entity.net_id() == waiting.net_id())
-            .unwrap_or_else(|| Sampled {
-                entity: waiting.clone(),
-                motion: waiting.motion(tick),
+            .map(|shown| Sampled {
                 held: true,
+                ..shown
             });
-        sample.held = true;
-        return Some(sample);
     };
     let older = entity(older)?;
     let next = future.find(fresh);
