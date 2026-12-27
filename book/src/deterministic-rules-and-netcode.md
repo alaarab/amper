@@ -227,7 +227,8 @@ a datagram.
 
 **Snapshots.** The server keeps a ring of recent quantised views per client. Every input datagram acknowledges the
 newest snapshot the client holds. The server encodes the next snapshot against the newest acknowledged view, or
-sends a keyframe when there is no usable baseline. An entity gets a per-connection slot when it enters view, so an
+sends a keyframe when there is no usable baseline. Resetting the baseline history drops
+the old entity values and keeps the storage for the next snapshots. An entity gets a per-connection slot when it enters view, so an
 unchanged entity costs nothing and a changed one costs its slot, a mask and the changed fields.
 
 **Match completion.** When `Replicate::ended` returns true, players receive the final view on the keyframe

@@ -74,6 +74,11 @@ impl<T, const N: usize> Default for Packed<T, N> {
 }
 
 impl<T: Clone, const N: usize> Packed<T, N> {
+    /// Drop entity payloads while retaining the space reserved for the next view.
+    pub fn clear(&mut self) {
+        self.entities.clear();
+    }
+
     /// Replaces what is packed with the taken slots of `table`.
     pub fn store(&mut self, table: Slots<T, N>) {
         self.entities.clear();
