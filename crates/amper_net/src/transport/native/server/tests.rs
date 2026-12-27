@@ -7,8 +7,7 @@ use std::{net::Ipv4Addr, pin::pin};
 const WAIT: Duration = Duration::from_secs(60);
 
 #[cfg(feature = "client-native")]
-#[tokio::test]
-async fn stalled_file_stream_setup_releases_the_download_permit() {
+fn file_peers() -> (quinn::Endpoint, web_transport_quinn::Client, FileRoutes) {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let certs = Arc::new(Certificates::new(CertificateConfig::dev(), addr.ip()).unwrap());
     let tls =
@@ -21,14 +20,43 @@ async fn stalled_file_stream_setup_releases_the_download_permit() {
     transport.max_concurrent_uni_streams(1u32.into());
     config.transport_config(Arc::new(transport));
     let client = web_transport_quinn::Client::from(config);
-    let url = format!("https://{}/file", endpoint.local_addr().unwrap());
-    let url = client::parse_url(&url, |request| request.url).unwrap();
     let routes = FileRoutes::new(|_| {
         Some(FileReply::Bytes {
             body: vec![1],
             content_type: "application/octet-stream",
         })
     });
+    (endpoint, client, routes)
+}
+
+#[cfg(feature = "client-native")]
+#[tokio::test]
+async fn a_range_rejection_returns_the_permit_before_acknowledgement() {
+    let (endpoint, client, routes) = file_peers();
+    let url = format!("https://{}/file?offset=2", endpoint.local_addr().unwrap());
+    let url = client::parse_url(&url, |request| request.url).unwrap();
+    let accept = async {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        web_transport_quinn::Request::accept(conn).await.unwrap()
+    };
+    let mut dial = pin!(client.connect(url));
+    let request = tokio::select! {
+        result = time::timeout(WAIT, accept) => result.unwrap(),
+        _ = &mut dial => panic!("dial ended before the request was accepted"),
+    };
+    let downloads = Semaphore::new(1);
+    // Poll once, before this runtime can deliver the response to the client.
+    let mut response = pin!(serve_session(request, &routes, &downloads));
+    assert!(futures_util::poll!(&mut response).is_pending());
+    assert_eq!(downloads.available_permits(), 1);
+}
+
+#[cfg(feature = "client-native")]
+#[tokio::test]
+async fn stalled_file_stream_setup_releases_the_download_permit() {
+    let (endpoint, client, routes) = file_peers();
+    let url = format!("https://{}/file", endpoint.local_addr().unwrap());
+    let url = client::parse_url(&url, |request| request.url).unwrap();
     let downloads = Semaphore::new(1);
     let serve = async {
         let conn = endpoint.accept().await.unwrap().await.unwrap();

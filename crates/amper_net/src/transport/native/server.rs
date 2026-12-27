@@ -1135,6 +1135,7 @@ async fn serve_session(
         return Ok(request.reject(StatusCode::SERVICE_UNAVAILABLE).await?);
     };
     if offset > 0 && offset >= length {
+        drop(_permit);
         return Ok(request.reject(StatusCode::RANGE_NOT_SATISFIABLE).await?);
     }
     if let Some(file) = &mut file {
