@@ -7,121 +7,78 @@ change a JSON key.
 
 ## [Unreleased]
 
-### Added
+## [0.3.30] - 2026-12-27
 
-- `amper_update::SideFile` signs a small extra file for a release, such as a list of servers, with the release key, and
-  checks it in the game. `HttpSource::side_file` fetches it, and `SideFile::fetch` does so with your own transport. An
-  older copy is refused. The answer tells a new file, an unchanged one, a missing one, an unreachable host and a refused
-  file apart. See "Publish a small file beside the release" on the self-update page. Nothing changes for a game that
-  does not use it.
-- `settings::cache_dir()` names the folder for files that can be made again. On iOS and Android it is outside the
-  player's backup.
-
-### Fixed
-
-- A game server whose name has several addresses is reached when the first of them does not answer, for example over an
-  IPv6 connection that leads nowhere. Matches and downloads over WebTransport tried the first address only, and those
-  over TCP waited on it until their time was up. The search goes on when an address takes a TCP connection and then
-  stays silent, it reaches the last of many addresses in time, and a certificate that is refused ends it at once.
-- `transport::fetch`, `fetch_status`, `https_get` and `webtransport_get` work when they are called from inside a Tokio
-  runtime. They panicked. They still block the thread that calls them.
-- On Android the pipeline cache is no longer part of the player's backup. A large cache could push an app past the
-  25 MB that Android backs up, and its saves were then left out as well.
-- A phone game that is put away while its renderer still warms up goes silent, hears `Game::suspended`, and has what it
-  asks to save written. It heard nothing and its music could play on.
-- A phone game that loses or gets the focus while it is in the background follows it when the player comes back. When it
-  got the focus back there, touches and sound stayed off for as long as the game ran.
-- A finger or key held while the app goes to the background no longer stays held after the player comes back.
-- On an iPhone or iPad with "Prefer Cross-Fade Transitions", or with a floating iPad keyboard, closing or moving the
-  keyboard no longer makes the whole screen count as covered.
-- An iPhone or iPad game shows its window again when iOS disconnects its scene in the background and connects a new one.
-
-### Fixed
-
-- A guest account is no longer lost after a failed connection. `AccountService::guest` and the stock account menu made a
-  new guest and overwrote the only key to the old one if the game had started without a connection. Now they go on with
-  the guest that the device has. "Create account" claims that guest too, and signing in to another account keeps it for
-  the next `guest` call.
-- Two running copies of a game share one guest, and neither deletes or overwrites a session of the other. A damaged
-  session file is moved aside. A sign-in with a password and a resume work without a working disk; the session then lasts
-  as long as the game runs.
-- `AccountService::guest` returns `Storage` and does not sign in a new guest that it could not store. The next call tries
-  to store the same guest. It also stores the guest again if its file was damaged or deleted while the game ran.
-- A player learns that the match finished even if the last datagram is lost, comes late or was never sent, and also after
-  a reconnect. For this the server sends 8 datagrams of 8 bytes to each client, at least 100 ms apart, once the client
-  has acknowledged the final view, if the game sets the `finished` flag. Older clients ignore them.
-- The final view arrives whole if a host calls `finish` right after a snapshot, also with acknowledgements or keyframes
-  that come late. If it differs from that snapshot, the server sends its keyframe at least four times.
-- `finished` stays set until a rejoin, and the predicted world of a finished match goes back to the server's last state.
-- Spectators receive the final view and all reliable events of a match, also when the last datagram is lost. This costs
-  one keyframe for each spectator at the end.
-- The final view of a match shows a unit or effect that came on the last step into a full table.
-- An entity that the server deferred in 32 snapshots in a row no longer vanishes until its next update.
-- The steps a bot plays count toward the six for which the server repeats a seat's last input. A seat that a bot hands
-  back after longer than that starts neutral.
-- With two copies of a game open on Windows, the second one no longer cancels an update that the first one applied and
-  that waits for the game to close. `apply` returns an error there and leaves the update alone.
-- An update that gives the game's only program another name is now refused also in an install without an applied
-  manifest, such as one copied from an archive. It used to go through, and the old program then ran with the new files.
-- On Linux and macOS a program or script that an update adds, or brings back, can be started. Only one that replaced an
-  existing program could.
-- When a release puts a file in the place of a directory, files of the player's own in that directory are now kept in
-  `<name>.update-kept` (`amper_update::KEPT_SUFFIX`), and the old release's files in it are deleted. All of them used to
-  stay in a hidden backup, and after a few such changes the update failed.
-- An update deletes the files that a release dropped only after it has recorded that release, except those of a
-  directory that a file replaces. With a full disk it could
-  delete them again at a later start, and with them a file the player had made under such a name meanwhile.
-- A crash report whose trace cannot be deleted stays in the review. The trace used to stay behind unseen.
-- The review of crash reports goes on when a report is no longer there, because another copy of the game decided it. It
-  used to return an error for every later choice.
-- `Inbox::decide` finds a report when the caller names its folder another way than the inbox does. On Windows it refused
-  every path that did not come from `pending`.
-- A saved dead zone out of range, as after an edit of the settings file by the player, no longer resets all bindings.
-  Only the dead zones go back to the defaults.
+Amper tries every server address, restores input and sound after interruptions, and recovers from a start
+that failed before the first picture. Players and spectators receive the final match state even when a
+datagram goes missing.
 
 ### Upgrading from 0.3.29
 
-- `DisplayStatus::error` can be set from the first frame on, without a display change before it. Show it as you show a
-  rejected change.
-- On Windows, end a game that still loads with `cx.shell.quit`. After `std::process::exit` the next start takes it for a
-  crash.
+- Keep the engine dependencies and the `wgpu-hal` patch on the same tag. See the 0.3 release notes in the book.
+- Check `DisplayStatus::error` from the first frame. It can now report a fallback to a working quality.
+  A confirmed quality is saved only after it draws a picture. On Windows, use `cx.shell.quit` to quit
+  during loading. An abrupt process exit can count as a failed start.
+- After a frame that lays out the UI without drawing it, `ui.immediate().quads` is empty.
+- Handle `Storage` from `AccountService::guest` when a new guest cannot be saved. Retrying reuses that guest.
+
+### Added
+
+- `settings::cache_dir()` locates files that can be regenerated. On iOS and Android they stay out of backups.
+- `RenderStatus::upload_error` reports why a model failed to upload. Custom shells can use
+  `Renderer::take_failed_uploads` to offer a fallback.
+- `Ui::discard_immediate` clears queued quads, rich text and world UI when a frame draws no UI.
+- `amper_update::SideFile` signs a small companion file with the release key. Fetch it with
+  `HttpSource::side_file` or your own transport. The client checks the signature and rejects older copies.
 
 ### Fixed
 
-- A quality that takes the graphics device down no longer ends every start the same way. The next start notices that the
-  one before showed no picture, uses the last quality that drew one on this computer, or Low if none ever did, and tells
-  the player in `DisplayStatus::error`. The settings file changes only after that quality has drawn a picture, and only
-  in its quality. Closing the game while it loads does not count. See "After a start without a picture" in the book's
-  Video options.
-- A quality that was kept but not drawn yet is no longer taken back after 15 seconds in which the window was minimized
-  or hidden.
-- A change of lights, scale or VSync between applying a kept quality and its first picture no longer loses the choice.
-- A quality confirmed twice before its first picture, with a change of lights, scale or VSync in between, is saved with
-  that change.
-- A quality that a game confirms after it was applied but before it was drawn, or in a browser while the renderer still
-  loads, is saved once a picture was drawn with it. A player who leaves before that keeps the old one.
-- A quality that a game changes and confirms in its very first frame is saved once a picture was drawn with it, as at any
-  other time, and no longer at once.
+- Guest sign-in and account creation preserve the current guest after a connection failure. Concurrent
+  copies running this version share the guest and respect each other's sessions. A damaged session file
+  is set aside. Password sign-in and resume can still work in memory when the disk is unavailable.
+- Clients learn that a match ended after packet loss, late acknowledgements or a reconnect. Prediction
+  returns to the final server state. Spectators receive the last view and all reliable events. The server
+  repeats the end notice eight times per client and sends one final keyframe per spectator.
+- Final snapshots include late arrivals in a full table. Repeatedly deferred entities stay visible, and
+  time under bot control counts toward the limit on replaying a seat's last input.
+- WebTransport joins can recover from a lost early packet on a slow connection. The default server
+  handshake limit rises from two seconds to four. Native clients allow up to five seconds total if the
+  server responds, retain the 2.5-second limit for silent servers and report a server timeout promptly.
+- Connections and downloads try other server addresses when a connection stalls before the session opens.
+  A rejected certificate ends the attempt. Blocking fetch functions can run inside a Tokio runtime, and a
+  short file remains readable after its session closes, including when an older server sends the whole
+  file to resume a partial download.
+- Phone games save and suspend even while the renderer starts. Returning restores focus and audio without
+  leaving keys or touches held. On iOS, a reconnected scene shows its window again, and sound retries after
+  a call. Android keeps the pipeline cache out of the backup.
+- A failed graphics start falls back to the last quality that drew a picture, or Low on the first recovery.
+  Hidden windows pause the confirmation timer. Changes to lighting, scale or VSync preserve a pending choice.
+- A missing monitor no longer prevents opening a window. A visible native window that stops receiving
+  pictures while the GPU is idle tries to restore its surface after two seconds.
+- Browser downloads retry after a minute without progress across active downloads. Repeated attempts with
+  little new data eventually stop. Releasing a file cancels its download or frees its deferred data.
+  Pack and model URLs can include a query. Slow terrain and tuning downloads can continue while progress lasts.
+- Deferred models get an upload turn, and a model whose pixels cannot be restored leaves the queue after
+  three failures. Outlines and lighting ignore triangles with missing vertices. Built-in shapes support more
+  than 65,536 vertices. Draws trim excess instances to fit device limits. A single oversized `MultiMesh`
+  can still exceed those limits.
+- Reloading a screen cancels held presses. Scrolling and changing focus no longer activate the wrong
+  control. Blocking transitions stop accessibility clicks on game controls. Long lists find their scroll
+  containers faster, and momentum survives a delayed lift. On iOS, AutoFill follows changes to sign-in forms.
+- Controller changes and context switches no longer repeat held presses. A held drag pad keeps its position
+  across scale changes. Floating and dismissed keyboards report the area they cover more accurately.
+- Background audio pauses even when the device keeps playing. Stopping music immediately ends both sides
+  of a crossfade. Preparing a large bank spends less time looking up cues each frame.
+- A second Windows process leaves a pending update alone. Updates reject an unexpected executable rename,
+  preserve user files when a directory becomes a file and keep new programs executable on Linux and macOS.
+  Recovery checks the contents before removing a dropped file or undoing a new one. It retries when it
+  cannot move a replaced directory to a free backup name.
+- Crash report review copes with concurrent decisions, undeletable traces and equivalent paths. An invalid
+  dead zone resets only the dead zones.
 
-### Fixed
+### Testing limits
 
-- A game no longer crashes at the start when it was saved in windowed mode on a chosen monitor and the system lists no
-  monitor at that moment. The window opens where the system puts it, and the choice stays saved.
-  That place is not remembered as the player's own unless they move the window.
-- A download in the browser that gets no answer, or stops without an end, is made again after a minute in which no
-  download received a byte. The asset loaded for ever. A slow connection is left alone while bytes keep coming.
-- A download in the browser whose tries bring almost nothing new gives up and shows the reload message. One new byte
-  gave it all its tries back, so it could fetch the start of a file again and again.
-- `Assets::release_file` ends a download in the browser that is under way. It ran on unseen, so more than two secondary
-  downloads could compete at once.
-- `Assets::release_file` frees the bytes inside the path of a file from `defer_file` that has not started. They stayed
-  in memory until its pack opened.
-- In the browser, a pack or a `.glb` may have a query in its address, such as `level.zpak?v=7`. The pack was read as a
-  `.glb` and failed.
-- A window that gets no picture for two seconds while the graphics card has nothing to do is set up again once. It
-  stayed frozen until it was resized or minimized. A hidden window and a slow graphics card are left alone.
-- Terrain and `Tuning` files in the browser are no longer cut off after ten seconds on a slow connection. As with other
-  downloads, only a minute without any byte gives a try up.
+Real iPhone, iPad and Android devices, a physical Steam controller and an IPv6-only network remain unverified.
 
 ## [0.3.29] - 2026-12-26
 

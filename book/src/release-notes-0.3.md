@@ -197,6 +197,26 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.30
+
+To upgrade from `v0.3.29`, change all Amper tags to `v0.3.30`, including the `wgpu-hal` entry
+under `[patch.crates-io]`. Rebuild clients and servers to get the match ending fixes on both sides.
+
+- The default server handshake timeout is now four seconds. The pending connection limits stay the
+  same, so a slow connection can occupy a slot for up to two seconds longer. Native WebTransport
+  clients wait up to five seconds when the server answers and 2.5 seconds when it stays silent.
+- Check `DisplayStatus::error` even on the first frame. After a failed start the shell can choose a
+  [working quality](video-options.md) and saves a confirmed choice only after it draws a picture.
+  On Windows, use `cx.shell.quit` to leave during startup so the next launch knows the exit was intentional.
+- Put regenerable files under `settings::cache_dir()` to keep mobile backups small. Continue storing
+  saves in the settings directory.
+- Use `RenderStatus::upload_error` to choose a replacement for a model that failed to upload.
+  A custom shell can collect failures with `Renderer::take_failed_uploads`.
+- The client clears immediate UI after layout without drawing. Inspect quads during the frame.
+  A custom shell should call `Ui::discard_immediate()` when it omits drawing.
+- If `AccountService::guest` returns `Storage`, restore writable storage and retry. The service
+  keeps the new guest for that retry. See [Account service](account-service.md).
+
 ## 0.3.29
 
 Tagged `v0.3.29`. Move from `v0.3.28` by changing the tag, **including** the `wgpu-hal` line under
