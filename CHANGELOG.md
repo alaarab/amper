@@ -19,6 +19,8 @@ change a JSON key.
 
 - A custom widget that is held while its screen is loaded again gets `UiInput::PointerLeft`. Before, the widget that
   took its place in the new screen got it, and the held one went on dragging.
+- Return no longer submits the wrong text field. When the player pressed Return in one field and tapped another within
+  the same frame, the tapped field was submitted. Nothing is submitted now.
 
 ## [0.3.29] - 2026-12-26
 
