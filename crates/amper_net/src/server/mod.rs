@@ -717,7 +717,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerMatch<R,
                     None => self.replicator.idle_input(&self.world, seat),
                 }
             } else if connected {
-                entry.inputs.record_step(tick, true);
+                entry.inputs.skip_step(tick);
                 entry.counters.substituted += 1;
                 self.replicator.idle_input(&self.world, seat)
             } else {

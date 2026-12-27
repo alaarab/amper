@@ -667,6 +667,8 @@ fn a_delayed_spectator_is_sent_the_final_frame_on_the_tick_the_match_names() {
             disorder: false,
             crowd: false,
             unsupplied: (0, 0),
+            flags: no_flags,
+            relief: None,
         },
         GENERATION,
         1,
@@ -807,4 +809,28 @@ fn the_host_is_told_the_size_of_every_snapshot_each_connection_was_sent() {
     }
     // The catch-up advance listed both of the seat's snapshots, not only the last.
     assert_eq!(most_in_one_advance, 2);
+}
+
+#[test]
+fn a_seat_handed_back_by_a_bot_does_not_repeat_the_input_from_before_it() {
+    const HELD: u8 = 7;
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, mut client) = server.connect();
+    let mut game = authority(1, false, false);
+    game.replicator().flags = |tick| SnapshotFlags::new().with_bot((4..14).contains(&tick));
+    let (writer, mut steps) = rtrb::RingBuffer::new(64);
+    game.set_writer(writer);
+    game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    client.send_datagram(&input(0, 3, HELD)).unwrap();
+    for step in 0..20 {
+        let now = time(step);
+        server.advance_to(now);
+        game.poll(&mut server, now, |_, _, _| {});
+        game.advance(&mut server, now);
+    }
+    let held: Vec<_> = std::iter::from_fn(|| steps.pop().ok())
+        .filter(|step| step.inputs[0].0 != 0)
+        .map(|step| step.tick)
+        .collect();
+    assert_eq!(held, [3]);
 }

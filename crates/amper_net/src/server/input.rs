@@ -150,7 +150,14 @@ impl<I: Copy, P: Copy, Q: Copy> InputBuffer<I, P, Q> {
         (margin, self.substituted)
     }
 
-    pub(super) fn record_step(&mut self, tick: Tick, substituted: bool) -> i8 {
+    /// A step a bot played for the seat. The last input ages as in any other step without one, so
+    /// the seat doesn't take it up again when it is handed back.
+    pub(super) fn skip_step(&mut self, tick: Tick) {
+        self.missing = self.missing.saturating_add(1);
+        self.record_step(tick, true);
+    }
+
+    fn record_step(&mut self, tick: Tick, substituted: bool) -> i8 {
         let margin = self.newest.map_or(-32, |newest| {
             (i64::from(newest) - i64::from(tick)).clamp(-32, 31) as i8
         });

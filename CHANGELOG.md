@@ -15,6 +15,7 @@ change a JSON key.
   the next `guest` call.
 - Two running copies of a game share one guest, and a copy with an ended session no longer deletes the newer session of
   the other. A full or read-only disk no longer fails a resume.
+- A seat that a bot hands back no longer repeats the player's input from before the bot.
 
 ## [0.3.29] - 2026-12-26
 
