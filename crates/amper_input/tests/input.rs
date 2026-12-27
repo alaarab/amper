@@ -659,6 +659,21 @@ fn replayed_pad_events_drive_the_native_mapping_and_pad_handoffs() {
 }
 
 #[test]
+fn switching_gamepad_sources_does_not_block_a_new_pads_first_press() {
+    let mut input = pads();
+    let mut down = PadSnapshot::default();
+    down.buttons[0] = true;
+    input.intercept_gamepad_buttons(true);
+    input.replay_pad_snapshots(&[Some(down)]);
+    assert!(input.intercept_gamepad_buttons(false));
+
+    // External routing starts its own set of pad IDs at zero.
+    input.set_external_gamepads(true);
+    input.replay_pad_snapshots(&[Some(down)]);
+    assert_eq!(frame(&mut input, &[], ["jump"]), [(1, 0)]);
+}
+
+#[test]
 fn replayed_browser_snapshots_drive_the_web_mapping_and_pad_handoffs() {
     let mut input = pads();
     let actions = ["jump", "cast", "move", "throttle", "aim"];

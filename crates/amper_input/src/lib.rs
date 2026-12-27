@@ -1200,6 +1200,8 @@ impl Input {
             return;
         }
         self.external_gamepads = enabled;
+        // The new source can reuse pad IDs without ever observing the old releases.
+        self.blocked_buttons.clear();
         self.gamepads = None;
         self.gamepads_initialized = false;
         self.platform_gamepad = false;
