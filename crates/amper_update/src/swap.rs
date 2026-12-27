@@ -519,11 +519,17 @@ impl Placed {
         if fs::symlink_metadata(&old).is_ok() {
             let hash = patient(|| hash_file(&old))?;
             step()?;
-            if holds(&target, &hash)? {
+            if holds(&target, &hash).unwrap_or(false) {
                 // Its turn had not come. Both names can be of one file in use, which Windows may
                 // not delete; cleanup does it later.
                 let _ = remove(&old);
                 return Ok(());
+            }
+            // Only replace bytes from this update. A stop after moving an edit
+            // leaves the original and journal in place for the next recovery.
+            if exists(&target)? && !self.is_new(dir).unwrap_or(false) {
+                preserve(&target, &target)?;
+                step()?;
             }
             return put(&old, &target);
         }

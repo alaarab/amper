@@ -90,7 +90,8 @@ The other way round, a file can replace a directory. Files that a player put int
 For a file the new release drops, the updater compares its contents with the previous release
 before removing it. A changed or unreadable file stays. Recovery repeats this check after an interruption.
 An older journal without the original hash leaves the file in place. When rolling back a new file,
-recovery removes it only if it still matches the update. If the updater cannot move a directory with
+recovery removes it only if it still matches the update. When restoring a previous file, it moves
+any intervening edit to a free `.update-kept` name first. If the updater cannot move a directory with
 player files to a free backup name, it keeps the directory and retries on the next start.
 
 On Linux and macOS, programs and scripts in a release can be started after the update. The updater knows them by their first bytes (ELF, Mach-O or `#!`), because the manifest does not say which files are programs.

@@ -709,6 +709,44 @@ fn finishing_a_directory_conversion_keeps_unknown_or_edited_files() {
 }
 
 #[test]
+fn rollback_keeps_edits_before_restoring_an_existing_file() {
+    let (v1, _) = release(&[("game.exe", "old"), ("data", "before")], "v1");
+    let (v2, _) = release(&[("game.exe", "new"), ("data", "after")], "v2");
+    for blocked in [false, true] {
+        let (install, remote, plan) = ready_to_swap(&v1.0, &Release::new(&v2.0));
+        let dir = &install.0;
+        let swap =
+            Swap::begin(dir, &remote, &plan, Some("game.exe"), true, &mut || Ok(())).unwrap();
+        swap.place(dir, &mut || Ok(())).unwrap();
+        install.write("data", "mine");
+        if blocked {
+            install.write("data.update-kept", "taken");
+            for n in 1..1000 {
+                install.write(&format!("data.{n}.update-kept"), "taken");
+            }
+            assert!(undo_waiting(dir).is_err());
+            assert!(dir.join(JOURNAL).exists());
+            assert_eq!(install.read("data"), "mine");
+            fs::remove_file(dir.join("data.update-kept")).unwrap();
+        }
+        let interrupted = repair(dir, None, &mut || {
+            if dir.join("data.update-kept").exists() {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(interrupted.is_err());
+        assert!(!dir.join("data").exists());
+        assert_eq!(install.read("data.update-old"), "before");
+        assert_eq!(recover(dir).unwrap(), Recovered::Undone);
+        assert_eq!(recover(dir).unwrap(), Recovered::Nothing);
+        assert_eq!(install.read("data"), "before");
+        assert_eq!(install.read("data.update-kept"), "mine");
+    }
+}
+
+#[test]
 fn recovery_retries_when_all_preservation_names_are_taken() {
     let (v1, _) = release(&[("maps/one", "one")], "v1");
     let (v2, _) = release(&[("maps", "packed")], "v2");
