@@ -36,6 +36,7 @@ enum Case {
     HiddenFxc,
     Minimize,
     SuspendSave,
+    Fallback,
 }
 
 thread_local! {
@@ -320,6 +321,10 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         assert_eq!(saved, *live.confirm.confirmed());
         EXERCISED.set(true);
         events.exit();
+        return;
+    }
+    if case == Case::Fallback {
+        fall_back(app, events);
         return;
     }
     if case == Case::SuspendSave {
@@ -663,6 +668,7 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         | Case::PendingRecovery
         | Case::VfxDeadline
         | Case::SuspendSave
+        | Case::Fallback
         | Case::VfxClose => unreachable!(),
         Case::CloseA | Case::CloseB => {
             event(app, WindowEvent::CloseRequested);
@@ -785,6 +791,44 @@ fn suspend_and_save<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
     events.exit();
 }
 
+/// The start before this one crashed with the High quality in the file.
+fn fall_back<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static>(
+    app: &mut App<G, F>,
+    events: &ActiveEventLoop,
+) {
+    use crate::settings::QualityPreset::{High, Low};
+    let stored = || {
+        crate::settings::Settings::load("amper_menu_surface_test")
+            .unwrap()
+            .display
+    };
+    let live = app.live.as_mut().unwrap();
+    assert_eq!(live.confirm.applied().preset, Low);
+    assert_eq!(live.runtime.settings_mut().display.preset, Low);
+    let told = live.runtime.display().error.as_deref();
+    assert!(told.is_some_and(|text| text.contains("no picture")));
+    if !live.first_scene_marked {
+        // A save of the game before the picture keeps the player's quality.
+        live.runtime.settings_mut().audio.music = 0.25;
+        live.runtime
+            .settings_mut()
+            .save("amper_menu_surface_test")
+            .unwrap();
+        assert_eq!(stored().preset, High);
+        STARTED.set(true);
+        return;
+    }
+    assert!(STARTED.get());
+    if app.start_mark.borrow().waiting() {
+        return;
+    }
+    let saved = stored();
+    assert_eq!(saved.preset, Low);
+    assert_eq!(saved.frame_cap, Some(73));
+    EXERCISED.set(true);
+    events.exit();
+}
+
 /// Drops the held image more often than a swapchain has images, by hiding the window and by a resize
 /// to the same size. Every time the next frame must get one again from the real surface.
 fn hide_and_resize<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static>(
@@ -870,6 +914,17 @@ fn run_case(case: Case) {
         settings.display.resolution = Some(Default::default());
         settings.save("amper_menu_surface_test").unwrap();
     }
+    if case == Case::Fallback {
+        let mut settings = Settings::default();
+        settings
+            .display
+            .set_preset(crate::settings::QualityPreset::High);
+        settings.display.frame_cap = Some(73);
+        settings.save("amper_menu_surface_test").unwrap();
+        let mut crashed = Start::new("amper_menu_surface_test", &settings.display);
+        crashed.begin();
+        crashed.renderer(crashed.base());
+    }
     CASE.set(Some(case));
     // wall-clock: epoch for the injected startup clock.
     NOW.set(Some(NativeInstant::now()));
@@ -945,6 +1000,16 @@ fn run_case(case: Case) {
         assert_eq!(CACHE_EXPORTS.get(), 1);
     }
     assert!(EXERCISED.get());
+    // Only a lost device leaves a mark for the next start.
+    let marks = std::fs::read_dir(dir.join("local/amper_menu_surface_test/start"))
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            let path = entry.as_ref().unwrap().path();
+            path.extension().is_some_and(|kind| kind == "mark")
+        })
+        .count();
+    assert_eq!(marks, usize::from(case == Case::EncodeLoss));
     if case == Case::EncodeDeadline {
         assert!(!dir.join("amper_menu_surface_test/settings.json").exists());
     }
@@ -976,6 +1041,10 @@ fn stage_a_timeout_and_outdated_exclude_occlusion_and_suspend() {
 #[test]
 fn a_suspend_saves_before_it_returns() {
     run_case(Case::SuspendSave)
+}
+#[test]
+fn a_start_after_a_crash_draws_with_low_quality_and_then_saves_it() {
+    run_case(Case::Fallback)
 }
 #[test]
 fn stage_a_close_veto_then_allow() {

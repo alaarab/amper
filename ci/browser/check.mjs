@@ -1243,6 +1243,43 @@ check("page-close-save", async () => {
   return "saves asked for as a tab is hidden and as it is closed are both stored";
 });
 
+check("start-mark", async () => {
+  // The start before this one ended without a picture, and another tab is still loading.
+  const key = "amper-browser-check";
+  const marks = () => evaluate(`Object.keys(localStorage).filter((name) => name.startsWith("${key}.start.")).sort()`);
+  const saved = () => evaluate(`JSON.parse(localStorage.getItem("${key}"))`);
+  await until("the first page has taken its mark back", marks, (names) => names.length === 0);
+  await evaluate(`(async () => {
+    const mark = '[]\\n[{"preset":"high","quality":{},"render_scale":null}]\\n';
+    localStorage.removeItem("${key}.drawn");
+    localStorage.setItem("${key}", '{"display":{"preset":"high","later":1},"audio":{"music":0.25}}');
+    localStorage.setItem("${key}.start.dead", mark);
+    localStorage.setItem("${key}.start.live", mark);
+    await new Promise((held) => {
+      navigator.locks.request("${key}.start.live", () => {
+        held();
+        return new Promise((release) => (window.__releaseMark = release));
+      });
+    });
+  })()`);
+  const other = await send("Target.createTarget", { url: `${origin}/index.html` }, undefined);
+  try {
+    const { display, audio: sound } = await until("the fallback is saved", saved,
+      (settings) => settings.display.preset !== "high", 90000);
+    expect(display.preset === "low" && display.later === 1 && sound.music === 0.25,
+      `the settings became ${JSON.stringify({ display, sound })}`);
+    const left = await until("the second tab has taken its mark back", marks, (names) => names.length === 1);
+    expect(left[0] === `${key}.start.live`, `the mark of the running tab is gone, left: ${left}`);
+  } finally {
+    await send("Target.closeTarget", { targetId: other.targetId }, undefined);
+    await send("Target.activateTarget", { targetId }, undefined);
+    await evaluate(`window.__releaseMark?.();
+      for (const name of ["", ".drawn", ".bak", ".start.dead", ".start.live"]) localStorage.removeItem("${key}" + name);`);
+  }
+  await nextFrame("this page draws again");
+  return "a start after one without a picture falls back to low quality, and leaves the mark of a running tab alone";
+});
+
 /**
  * A match on the loopback server: the seat must survive a hidden tab, and a Leave must arrive before the close.
  * With `intervalMs` the page sets that keepalive interval, and the hidden tab must send at about that rate.

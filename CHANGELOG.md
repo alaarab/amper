@@ -7,8 +7,20 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Upgrading from 0.3.29
+
+- `DisplayStatus::error` can be set from the first frame on, without a display change before it. Show it as you show a
+  rejected change.
+- On Windows, end a game that still loads with `cx.shell.quit`. After `std::process::exit` the next start takes it for a
+  crash.
+
 ### Fixed
 
+- A quality that takes the graphics device down no longer ends every start the same way. The next start notices that the
+  one before showed no picture, uses the last quality that drew one on this computer, or Low if none ever did, and tells
+  the player in `DisplayStatus::error`. The settings file changes only after that quality has drawn a picture, and only
+  in its quality. Closing the game while it loads does not count. See "After a start without a picture" in the book's
+  Video options.
 - A quality that was kept but not drawn yet is no longer taken back after 15 seconds in which the window was minimized
   or hidden.
 - A change of lights, scale or VSync between applying a kept quality and its first picture no longer loses the choice.
