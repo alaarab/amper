@@ -5,6 +5,18 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [Unreleased]
+
+### Added
+
+- `settings::cache_dir()` names the folder for files that can be made again. On iOS and Android it is outside the
+  player's backup.
+
+### Fixed
+
+- On Android the pipeline cache is no longer part of the player's backup. A large cache could push an app past the
+  25 MB that Android backs up, and its saves were then left out as well.
+
 ## [0.3.29] - 2026-12-26
 
 One fix for the start of a game.

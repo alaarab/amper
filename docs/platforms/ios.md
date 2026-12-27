@@ -193,6 +193,9 @@ another event.
 
 `settings::config_dir()` and `settings::data_local_dir()` are both the app
 container's `Library/Application Support`, which iOS backs up. Settings go there.
+Files you can make again belong in `settings::cache_dir()`, the container's
+`Library/Caches`: iOS does not back it up and may empty it. None of the folders
+need exist on a first start, so create them before you write.
 Put saves there too: give `amper_save::Slots::open` a folder under `config_dir()`,
 since it writes wherever it is told. The engine writes no pipeline cache on iOS,
 because Metal keeps its own.
