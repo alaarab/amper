@@ -208,6 +208,13 @@ impl<const N: usize> Assignment<N> {
         self.sync(seq, entities, id)
     }
 
+    /// Whether a slot is kept from new entities until an acknowledgement.
+    pub fn waits(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| matches!(slot, Assigned::Quarantined { .. }))
+    }
+
     pub fn acknowledge(&mut self, seq: u16, view: &impl Vacancy<N>) {
         for (assigned, vacant) in self.slots.iter_mut().zip(view.vacant()) {
             if vacant

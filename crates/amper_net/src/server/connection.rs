@@ -21,7 +21,8 @@ use std::{io::Write, time::Duration};
 
 const ACK_TIMEOUT: Duration = Duration::from_secs(1);
 /// How often a client that has the final view is told that the match finished. Nothing it sends
-/// back shows that it knows, so this is a fixed number, against lost datagrams.
+/// back shows that it knows, so this is a fixed number, against lost datagrams. They are at least
+/// the interval apart; a spectator's come on its snapshot ticks.
 const FINISHED_NOTICES: u8 = 8;
 const FINISHED_NOTICE_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -464,7 +465,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             if self.baselines.newest_tick() == Some(world.tick()) {
                 // An explicit finish followed a send for this very tick.
                 // A second sequence for the same tick would be malformed.
-                if peer.keyframe.is_some() {
+                if peer.keyframe.is_some() && !self.units.waits() && !self.effects.waits() {
                     return;
                 }
                 peer.next = peer.next.wrapping_sub(1);
@@ -472,7 +473,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             }
             peer.keyframe = None;
         } else if terminal && peer.keyframe.is_none() {
-            self.finished_notice(transport, now, audience.flags(world), world.tick());
+            self.finished_notice(transport, now, audience.flags(world));
             return;
         }
         let stats = transport.stats(peer.conn);
@@ -683,7 +684,6 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         transport: &mut impl ServerTransport,
         now: Duration,
         flags: SnapshotFlags,
-        tick: Tick,
     ) {
         let Some(peer) = &mut self.peer else { return };
         if !flags.finished
@@ -699,20 +699,19 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             seq,
             base: seq.wrapping_sub(1),
             flags,
-            tick,
+            // Not read, and the match can end at tick zero, which no snapshot can name.
+            tick: 1,
             margin: 0,
             substituted: 0,
             echo: None,
         };
         let mut bytes = [0; 16];
         let mut w = BitWriter::new(&mut bytes);
-        if header
-            .write(&mut w, peer.config.protocol, tick.saturating_sub(1))
-            .is_ok()
-        {
-            peer.finished_notices += 1;
+        if header.write(&mut w, peer.config.protocol, 0).is_ok() {
             peer.last_finished_notice = Some(now);
-            if transport.send_datagram(peer.conn, w.finish()).is_err() {
+            if transport.send_datagram(peer.conn, w.finish()).is_ok() {
+                peer.finished_notices += 1;
+            } else {
                 self.counters.send_dropped += 1;
             }
         }

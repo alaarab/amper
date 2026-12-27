@@ -33,6 +33,8 @@ fn a_player_learns_that_the_match_finished_without_the_final_datagram() {
         }
         assert_eq!(player.snapshots().newest().unwrap().tick, END);
         assert!(player.flags().finished, "{last:?}");
+        // The prediction ran ahead of the server and is back at the end.
+        assert_eq!(player.predictor().unwrap().world().tick(), END, "{last:?}");
         assert_eq!(player.counters().malformed, 0);
 
         // A player who comes back afterwards is told as well.
@@ -114,6 +116,96 @@ fn the_final_view_holds_a_unit_that_came_on_the_last_step_into_a_full_table() {
     let expected: Vec<_> = (2..=33).map(|id| (id, END as i32)).collect();
     assert_eq!((last.tick, units), (END, expected));
     assert_eq!(player.counters().malformed, 0);
+}
+
+#[test]
+fn an_explicit_finish_completes_the_view_sent_just_before_it() {
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, mut link) = server.connect();
+    let mut game = authority(1, false, true);
+    game.replicator().relief = Some(END);
+    game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    let mut player = session();
+    for step in 0..u64::from(END) + 60 {
+        if step == u64::from(END) {
+            game.finish();
+        }
+        pump(&mut game, &mut server, &mut link, &mut player, step);
+    }
+    let last = player.snapshots().newest().unwrap();
+    let ids = last.view.units.entities.iter().flatten().map(|unit| unit.0);
+    assert_eq!(last.tick, END);
+    assert!(
+        ids.clone().any(|id| id == 33),
+        "{:?}",
+        ids.collect::<Vec<_>>()
+    );
+    assert_eq!(player.counters().malformed, 0);
+}
+
+#[test]
+fn a_late_datagram_does_not_undo_the_finish() {
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, mut link) = server.connect_with(MAX_DATAGRAM, |packet| {
+        let last = packet.direction == Direction::ToClient
+            && packet.channel.is_none()
+            && packet.now == time(u64::from(END) - 1);
+        MemAction::DeliverAfter(if last { time(120) } else { Duration::ZERO })
+    });
+    let mut game = authority(1, false, false);
+    game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    let mut player = session();
+    for step in 0..u64::from(END) + 240 {
+        if step == u64::from(END) {
+            game.finish();
+            game.replicator().flags = |_| SnapshotFlags::new().with_finished(true);
+        }
+        pump(&mut game, &mut server, &mut link, &mut player, step);
+        if step > u64::from(END) + 60 {
+            assert!(player.flags().finished, "step {step}");
+        }
+    }
+    assert_eq!(player.predictor().unwrap().world().tick(), END);
+}
+
+#[test]
+fn a_match_finished_before_its_first_step_says_so() {
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, mut link) = server.connect();
+    let mut game = authority(1, false, false);
+    game.replicator().flags = |_| SnapshotFlags::new().with_finished(true);
+    game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    game.finish();
+    let mut player = session();
+    for step in 0..60 {
+        pump(&mut game, &mut server, &mut link, &mut player, step);
+    }
+    assert!(player.flags().finished);
+    assert_eq!(player.counters().malformed, 0);
+}
+
+#[test]
+fn a_finish_the_transport_refused_is_sent_later() {
+    let mut server = RefusingFrames {
+        inner: MemServer::for_attached_sessions(),
+        refuse: false,
+        refuse_datagrams: false,
+    };
+    let (conn, mut link) = server.inner.connect();
+    let mut game = authority(1, false, false);
+    game.replicator().end = Some(END);
+    game.replicator().flags = finished;
+    game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    let mut player = session();
+    for step in 0..u64::from(END) + 240 {
+        let now = time(step);
+        server.refuse_datagrams = (u64::from(END) - 1..u64::from(END) + 120).contains(&step);
+        server.inner.advance_to(now);
+        game.poll(&mut server, now, |_, _, _| {});
+        game.advance(&mut server, now);
+        player.frame(&mut link, now, neutral_sample, |_| {});
+    }
+    assert!(player.flags().finished);
 }
 
 #[test]

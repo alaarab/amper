@@ -567,13 +567,17 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
         let prefix = SnapshotPrefix::read(&mut BitReader::new(bytes), self.config.protocol)?;
         if self.baselines.get(prefix.seq).is_some() {
             self.counters.duplicates += 1;
-            // The view can have come on the keyframe stream, which carries no flags.
-            if self
-                .baselines
-                .newest()
-                .is_some_and(|entry| entry.seq == prefix.seq)
+            // The final view can have come on the keyframe stream, which carries no flags.
+            if prefix.flags.finished
+                && !self.flags.finished
+                && self
+                    .baselines
+                    .newest()
+                    .is_some_and(|entry| entry.seq == prefix.seq)
             {
-                self.flags = prefix.flags;
+                self.flags.finished = true;
+                self.forget_prediction();
+                self.apply_checkpoint(false);
             }
             return Ok(());
         }
@@ -645,7 +649,13 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
             self.last_feedback_issue = Some(arrived);
         }
         if is_new {
+            let finished = self.flags.finished;
             self.flags = header.flags;
+            if finished {
+                self.flags.finished = true;
+            } else if self.flags.finished {
+                self.forget_prediction();
+            }
             self.last_snapshot = self.last_snapshot.max(Some(arrived));
             self.clock.observe(arrived, header.tick);
             let latest_tick = latest.map_or(0, |(_, tick)| tick);
@@ -692,20 +702,18 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
             &self.config.wire,
             &mut self.decode,
         )?;
-        if self
-            .baselines
-            .newest()
-            .is_some_and(|latest| !newer(seq, latest.seq))
-        {
-            self.counters.duplicates += 1;
-            return Ok(false);
-        }
-        if self
-            .baselines
-            .newest()
-            .is_some_and(|latest| tick <= latest.tick)
-        {
-            return Err(Bad);
+        if let Some(latest) = self.baselines.newest() {
+            // A match that ends right after a snapshot sends its view again under the same
+            // sequence, with what the snapshot had to leave out.
+            let completes =
+                (seq, tick) == (latest.seq, latest.tick) && !self.decode.view.same(&latest.view);
+            if !completes && !newer(seq, latest.seq) {
+                self.counters.duplicates += 1;
+                return Ok(false);
+            }
+            if !completes && tick <= latest.tick {
+                return Err(Bad);
+            }
         }
         self.baselines.clear();
         self.store(seq, tick);
@@ -740,11 +748,19 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
             self.reconciled = predictor.reconcile(entry.tick, checkpoint, &context, hints);
             self.context = Some(context);
         } else {
-            predictor.reset();
-            self.context = None;
-            self.first_input = None;
-            self.recent.fill(None);
+            self.forget_prediction();
         }
+    }
+
+    /// Drops the inputs the server has not applied, so that the next checkpoint is taken as it is.
+    /// A finished match applies no more of them.
+    fn forget_prediction(&mut self) {
+        if let Some(predictor) = &mut self.predictor {
+            predictor.reset();
+        }
+        self.context = None;
+        self.first_input = None;
+        self.recent.fill(None);
     }
 
     fn store(&mut self, seq: u16, tick: Tick) -> bool {

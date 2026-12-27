@@ -893,10 +893,12 @@ fn explicit_finish_delivers_the_last_step_once_without_advancing_the_world() {
     }
 }
 
-/// Refuses reliable frames while `refuse` is set, without closing the link.
+/// Refuses reliable frames while `refuse` is set and datagrams while `refuse_datagrams` is,
+/// without closing the link.
 struct RefusingFrames {
     inner: MemServer,
     refuse: bool,
+    refuse_datagrams: bool,
 }
 
 impl ServerTransport for RefusingFrames {
@@ -904,6 +906,9 @@ impl ServerTransport for RefusingFrames {
         self.inner.poll(sink);
     }
     fn send_datagram(&mut self, conn: ConnId, payload: &[u8]) -> Result<(), SendError> {
+        if self.refuse_datagrams {
+            return Err(SendError::Full);
+        }
         self.inner.send_datagram(conn, payload)
     }
     fn send_frame(
@@ -934,6 +939,7 @@ fn a_failed_final_send_keeps_the_player_and_is_tried_again() {
         let mut server = RefusingFrames {
             inner: MemServer::for_attached_sessions(),
             refuse: false,
+            refuse_datagrams: false,
         };
         let (conn, mut link) = server.inner.connect();
         let mut game = authority(4, false, false);
