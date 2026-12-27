@@ -814,18 +814,23 @@ impl SurfaceGpu {
         let Some(frame) = self.acquire(window)? else {
             return Ok(None);
         };
+        // Until `intro_frame` has presented it: an error or a panic on the way drops the image.
+        self.image_dropped = true;
         self.intro = Some(crate::intro::Player::new(&self.gpu, self.format(), area)?);
         Ok(Some(frame))
     }
 
     pub(super) fn intro_frame(&mut self, window: &Window, frame: Acquired) -> Result<(), Error> {
+        // Until it is presented below: every error or panic before drops the image.
+        self.image_dropped = true;
         let player = self.intro.as_mut().ok_or("intro unavailable")?;
         window.pre_present_notify();
         #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
         {
             player.recording = self.recording.clone();
         }
-        crate::intro::guard(|| player.present(&self.gpu, frame.texture, || false))?;
+        let presented = crate::intro::guard(|| player.present(&self.gpu, frame.texture, || false))?;
+        self.image_dropped = !presented;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.intro_started = Some(std::time::Instant::now());
@@ -1871,6 +1876,71 @@ fn a_dragged_window_keeps_its_size(window: &Window) {
     assert_eq!(fitted.display.resolution, applied.resolution);
 }
 
+/// Leaves the surface one image: the others are acquired and never presented.
+#[cfg(all(test, target_os = "linux", feature = "intro"))]
+fn leave_one_image(surface: &mut SurfaceGpu, window: &Window) {
+    let taken = |surface: &SurfaceGpu| {
+        let images = surface.surface.as_ref().unwrap();
+        !matches!(images.get_current_texture(), CurrentSurfaceTexture::Timeout)
+    };
+    surface.configure(window);
+    let images = (0..16).take_while(|_| taken(surface)).count();
+    assert!((1..16).contains(&images), "{images} images");
+    surface.configure(window);
+    for _ in 1..images {
+        assert!(taken(surface));
+    }
+}
+
+/// Vulkan never gives a dropped image back. Needs a window too, see above.
+#[cfg(all(test, target_os = "linux", feature = "intro"))]
+fn a_lost_image_does_not_freeze_the_window(surface: &mut SurfaceGpu, window: &Arc<Window>) {
+    use crate::{
+        intro::{BETWEEN, Player},
+        ui::SafeArea,
+    };
+    use std::{sync::mpsc, time::Duration};
+
+    // The game takes over between the thread's acquire and its look at the stop signal.
+    leave_one_image(surface, window);
+    let (acquired, has_image) = mpsc::sync_channel(1);
+    let (go, wait) = mpsc::sync_channel(1);
+    *BETWEEN.lock().unwrap() = Some((acquired, wait));
+    surface.animate().unwrap();
+    has_image.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(!surface.handoff(window).unwrap(), "the thread still has it");
+    go.send(()).unwrap();
+    // wall-clock: the thread ends on its own time
+    let released = std::time::Instant::now();
+    while !surface.handoff(window).unwrap() {
+        assert!(released.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(surface.intro.is_some());
+    let image = surface.acquire(window).unwrap();
+    assert!(image.is_some(), "frozen after the handover");
+    surface.discard(image);
+
+    // The picture's setup or its sound fails, so nothing presents the image.
+    leave_one_image(surface, window);
+    let image = surface.prepare_intro(window, SafeArea::ZERO).unwrap();
+    assert!(image.is_some());
+    drop(image);
+    let image = surface.acquire(window).unwrap();
+    assert!(image.is_some(), "frozen after a failed setup");
+    surface.discard(image);
+
+    // Drawing the picture fails.
+    leave_one_image(surface, window);
+    let image = surface.acquire(window).unwrap().unwrap();
+    surface.intro = None;
+    assert!(surface.intro_frame(window, image).is_err());
+    let image = surface.acquire(window).unwrap();
+    assert!(image.is_some(), "frozen after a failed picture");
+    surface.discard(image);
+    surface.intro = Some(Player::new(&surface.gpu, surface.format(), SafeArea::ZERO).unwrap());
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 #[cfg(feature = "intro")]
@@ -1988,6 +2058,7 @@ fn intro_surface_retry_reconfigure_and_suspend() {
             assert!(surface.handoff(&window).unwrap());
             assert!(surface.surface.is_some() && surface.intro.is_some());
             assert_eq!(surface.recreated, 1);
+            a_lost_image_does_not_freeze_the_window(&mut surface, &window);
             surface.animate().unwrap();
             surface.stop_presenting(false);
             assert!(surface.surface.is_some() && surface.worker.is_none());

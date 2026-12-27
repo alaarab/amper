@@ -197,6 +197,13 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.29
+
+Tagged `v0.3.29`. Move from `v0.3.28` by changing the tag, **including** the `wgpu-hal` line under
+`[patch.crates-io]`. Nothing else has to change.
+
+- A game with the opening picture no longer rarely stays on that picture for ever at the start.
+
 ## 0.3.28
 
 Tagged `v0.3.28`. Move from `v0.3.27` by changing the tag, **including** the `wgpu-hal` line under

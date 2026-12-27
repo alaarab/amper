@@ -5,6 +5,16 @@ All notable changes to Amper are recorded here. The format follows
 follow semantic versioning yet: one release may rename a method, add a field or
 change a JSON key.
 
+## [0.3.29] - 2026-12-26
+
+One fix for the start of a game.
+
+### Fixed
+
+- A game with the opening picture no longer rarely stays on that picture for ever, until its window is minimized and
+  restored. It happened when the game took over just as the picture's thread had acquired its next image, or when the
+  picture or its sound failed at that point. The image was lost, and on Vulkan no other one came.
+
 ## [0.3.28] - 2026-12-26
 
 Games stall far less while they load. In our test, loading a 101 MB pack, the longest frame fell from 118 to 21 ms. That

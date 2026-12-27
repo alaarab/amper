@@ -430,20 +430,21 @@ impl Player {
         let t = self.elapsed();
         self.timeline.skip.get_or_insert(t);
     }
-    /// Paint a standalone frame and present the surface texture.
+    /// Paint a standalone frame and present the surface texture. Returns false if it was cancelled:
+    /// the image is dropped then, and the surface needs configuring before the next acquire.
     pub(crate) fn present(
         &mut self,
         gpu: &GpuDevice,
         frame: SurfaceTexture,
         cancelled: impl Fn() -> bool,
-    ) -> Result<(), crate::Error> {
+    ) -> Result<bool, crate::Error> {
         let view = frame.texture.create_view(&TextureViewDescriptor {
             format: Some(self.format),
             ..Default::default()
         });
         let size = [frame.texture.width(), frame.texture.height()];
         if cancelled() {
-            return Ok(());
+            return Ok(false);
         }
         self.paint(&gpu.device, &gpu.queue, &view, size, false);
         #[cfg(all(feature = "capture", not(target_arch = "wasm32")))]
@@ -453,11 +454,11 @@ impl Player {
             recording.write(gpu, &frame.texture)?;
         }
         if cancelled() {
-            return Ok(());
+            return Ok(false);
         }
         gpu.queue.present(frame);
         self.start.get_or_insert_with(Instant::now);
-        Ok(())
+        Ok(true)
     }
     /// Composite the lockup and return whether the game is now unobscured.
     pub(crate) fn paint(
@@ -514,9 +515,16 @@ mod native {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum Exit {
         Stopped,
+        /// Stopped with an acquired image that was not presented. Vulkan never gets it back, so
+        /// the surface needs configuring before the next acquire.
+        Dropped,
         Outdated,
         Lost,
     }
+    /// Stops the next worker right after an acquire: it reports, then waits for the go.
+    #[cfg(all(test, target_os = "linux", feature = "intro"))]
+    pub(crate) static BETWEEN: std::sync::Mutex<Option<(SyncSender<()>, Receiver<()>)>> =
+        std::sync::Mutex::new(None);
     type Returned = (Surface<'static>, Result<(Player, Exit), String>);
     pub(crate) struct Worker {
         stop: SyncSender<()>,
@@ -536,6 +544,7 @@ mod native {
         let result = guard(|| play(&surface, &mut player));
         let reason = match &result {
             Ok(Exit::Stopped) => "stopped",
+            Ok(Exit::Dropped) => "dropped",
             Ok(Exit::Outdated) => "outdated",
             Ok(Exit::Lost) => "lost",
             Err(_) => "error",
@@ -549,12 +558,17 @@ mod native {
         )
     }
 
+    /// `present` tells whether it presented the image.
     fn acquired(
         current: CurrentSurfaceTexture,
-        present: impl FnOnce(SurfaceTexture) -> Result<(), crate::Error>,
+        present: impl FnOnce(SurfaceTexture) -> Result<bool, crate::Error>,
     ) -> Result<Option<Exit>, crate::Error> {
         match current {
-            CurrentSurfaceTexture::Success(image) => present(image)?,
+            CurrentSurfaceTexture::Success(image) => {
+                if !present(image)? {
+                    return Ok(Some(Exit::Dropped));
+                }
+            }
             CurrentSurfaceTexture::Suboptimal(image) => {
                 present(image)?;
                 return Ok(Some(Exit::Outdated));
@@ -567,6 +581,16 @@ mod native {
             }
         }
         Ok(None)
+    }
+
+    /// The stop came while the worker waited for `current`, which is dropped now.
+    fn stopped_with(current: &CurrentSurfaceTexture) -> Exit {
+        match current {
+            CurrentSurfaceTexture::Success(_) | CurrentSurfaceTexture::Suboptimal(_) => {
+                Exit::Dropped
+            }
+            _ => Exit::Stopped,
+        }
     }
 
     impl Worker {
@@ -611,8 +635,13 @@ mod native {
                                 break;
                             }
                             let current = surface.get_current_texture();
+                            #[cfg(all(test, target_os = "linux", feature = "intro"))]
+                            if let Some((acquired, go)) = BETWEEN.lock().unwrap().take() {
+                                acquired.send(()).unwrap();
+                                go.recv_timeout(Duration::from_secs(10)).unwrap();
+                            }
                             if revoked() || signal.try_recv() != Err(mpsc::TryRecvError::Empty) {
-                                break;
+                                return Ok(stopped_with(&current));
                             }
                             if let Some(exit) =
                                 acquired(current, |image| player.present(&gpu, image, revoked))?
@@ -739,6 +768,8 @@ mod native {
     }
 }
 use crate::audio::{Audio, Bus, Emit, VoiceHandle};
+#[cfg(all(test, target_os = "linux", feature = "intro"))]
+pub(crate) use native::BETWEEN;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::{Exit, Worker};
 pub(crate) fn audible(master: f32, ui: f32, muted: bool) -> bool {
