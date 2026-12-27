@@ -8,10 +8,7 @@ use web_sys::{
     AbortSignal, ReadableStreamDefaultReader, RequestCache, RequestInit, Response, Window,
 };
 
-use crate::io::{DownloadVersion as Version, optional_sidecar_missing, retriable};
-
-/// Waits before each further try, in milliseconds. `web/load.js` has the same ones.
-const RETRY_AFTER: [i32; 3] = [500, 1500, 4000];
+use crate::io::{DownloadVersion as Version, Retries, optional_sidecar_missing, retriable};
 
 const FAILED: &str = "Part of the game did not load. Check your connection, then reload.";
 
@@ -61,7 +58,7 @@ pub(super) struct Download {
     url: String,
     signal: Option<AbortSignal>,
     timeout: Option<u32>,
-    tries: usize,
+    retries: Retries,
     /// Set after a failure. The browser may have kept an error page, so ask the server.
     skip_cache: bool,
 }
@@ -79,7 +76,7 @@ impl Download {
             url: url.to_owned(),
             signal: None,
             timeout: None,
-            tries: 0,
+            retries: Retries::default(),
             skip_cache: false,
         }
     }
@@ -152,11 +149,10 @@ impl Download {
         if cancelled(&self.signal) {
             return Err(crate::io::SUPERSEDED.into());
         }
-        let Some(&ms) = RETRY_AFTER.get(self.tries) else {
+        let Some(ms) = self.retries.take() else {
             load_failed(FAILED);
             return Err(error);
         };
-        self.tries += 1;
         self.skip_cache = true;
         log::warn!("{}: {error}, trying again in {ms} ms", self.url);
         let window = &self.window;
@@ -225,7 +221,7 @@ impl Body {
                 return Err("download exceeds the size limit".into());
             }
             if let Some(download) = &mut self.download {
-                download.tries = 0;
+                download.retries.received(self.received);
             }
             return Ok(Some(chunk));
         }

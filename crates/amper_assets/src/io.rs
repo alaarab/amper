@@ -171,6 +171,44 @@ impl DownloadVersion {
     }
 }
 
+/// Waits before each further try, in milliseconds. `web/load.js` has the same ones.
+#[cfg(any(target_arch = "wasm32", test))]
+const RETRY_AFTER: [i32; 3] = [500, 1500, 4000];
+
+/// The further tries a download has used. Every try fetches the file from its start, so only one that
+/// got a good deal further gives the used ones back.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+pub(crate) struct Retries {
+    used: usize,
+    /// The bytes there were when the used tries were last given back.
+    renewed_at: u64,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl Retries {
+    /// The least new bytes that give the used tries back.
+    const RENEW_BYTES: u64 = 1 << 20;
+    /// A file that is further along needs this part of what it has.
+    const RENEW_PART: u64 = 8;
+
+    /// Takes the next try and returns the wait before it. None when all are used.
+    pub fn take(&mut self) -> Option<i32> {
+        let wait = RETRY_AFTER.get(self.used).copied()?;
+        self.used += 1;
+        Some(wait)
+    }
+
+    /// Call with the file's bytes so far, without those that were fetched again.
+    pub fn received(&mut self, bytes: u64) {
+        let needed = Self::RENEW_BYTES.max(self.renewed_at / Self::RENEW_PART);
+        if bytes.saturating_sub(self.renewed_at) >= needed {
+            self.used = 0;
+            self.renewed_at = bytes;
+        }
+    }
+}
+
 /// Whether the same request can succeed a moment later: timeouts, rate limits and server trouble.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn retriable(status: u16) -> bool {
@@ -218,6 +256,35 @@ mod tests {
         assert_eq!(name("set#1/level.zpak", true), "set#1/level.zpak");
         // On disk they are ordinary characters.
         assert_eq!(name("a.set#1/level.zpak", false), "a.set#1/level.zpak");
+    }
+
+    /// Fetches of a file of `total` bytes when each one ends `step` bytes after the one before.
+    fn fetches(total: u64, step: u64) -> Option<u64> {
+        let mut retries = Retries::default();
+        for fetch in 1..10_000 {
+            let received = fetch * step;
+            retries.received(received.min(total));
+            if received >= total {
+                return Some(fetch);
+            }
+            retries.take()?;
+        }
+        panic!("never gives up");
+    }
+
+    #[test]
+    fn a_download_gives_up_when_its_tries_bring_little() {
+        const MIB: u64 = 1 << 20;
+        // A few more bytes each time would fetch the start of the file again for hours.
+        assert_eq!(fetches(100 * MIB, 1), None);
+        assert_eq!(fetches(500 * MIB, 64 << 10), None);
+        // A poor connection that gets on is not cut off.
+        assert_eq!(fetches(8 * MIB, MIB / 2), Some(16));
+        assert_eq!(fetches(100 * MIB, 5 * MIB), Some(20));
+
+        let mut retries = Retries::default();
+        let waits: Vec<_> = std::iter::from_fn(|| retries.take()).collect();
+        assert_eq!(waits, RETRY_AFTER);
     }
 
     #[test]
