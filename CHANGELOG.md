@@ -37,6 +37,7 @@ change a JSON key.
 - With Steam Input, a button held while the game has no active context for a frame is not pressed again in the next
   context. It could confirm a dialog at once.
 - In a browser with two controllers, one that leaves no longer presses again what the other one holds.
+- A held drag pad no longer jumps when the display's scale changes.
 
 ## [0.3.29] - 2026-12-26
 
