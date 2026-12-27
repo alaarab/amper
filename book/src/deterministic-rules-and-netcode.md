@@ -218,6 +218,11 @@ native client speaks both; a browser uses `web-transport-wasm` or the page's `We
 never awaited, from the thread that owns the game. IO runs on a separate task or thread and meets the poller
 through bounded queues. `amper_net::transport::MemServer` provides an in-process transport for practice and tests.
 Keep advancing its clock after a server close so clients can receive any delayed frames and the close reason.
+
+For a longer headless check, run
+`AMPER_NET_SOAK=1 cargo test -p amper_net --lib soak_ -- --test-threads=1 --nocapture`.
+It simulates an hour at 60 Hz and then 3,000 joins and departures on one seat.
+After warming up, each test checks that allocations and frees balance in count and bytes on its thread.
 When a sender reaches a control budget, later control frames wait behind that frame, even across a
 long gap between polls. A normal close follows the queued frames.
 
