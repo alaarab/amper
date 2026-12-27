@@ -38,7 +38,7 @@ pub(crate) fn read_model_sources(
     superseded: &dyn Fn() -> bool,
 ) -> Result<(Model, Vec<usize>), Error> {
     amper_client_core::heap_scope!(Assets);
-    if is_pack(source.as_path()) {
+    if is_pack(source) {
         if sidecar.is_some() {
             return Err(source.error("APAK already contains its sidecar"));
         }
@@ -131,10 +131,18 @@ pub(crate) async fn requested_sidecar<S>(
     bytes.map(|bytes| parse_sidecar(path, &bytes)).transpose()
 }
 
-pub(crate) fn is_pack(path: &Path) -> bool {
-    let path = without_query(path, cfg!(target_arch = "wasm32"));
-    path.extension()
+pub(crate) fn is_pack(source: &DataPath) -> bool {
+    file_name(source, cfg!(target_arch = "wasm32"))
+        .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("zpak") || e.eq_ignore_ascii_case("apak"))
+}
+
+/// The path that names the file of `source`. In a browser it is a URL, unless the bytes are embedded.
+pub(crate) fn file_name(source: &DataPath, browser: bool) -> &Path {
+    without_query(
+        source.as_path(),
+        browser && source.embedded_bytes().is_none(),
+    )
 }
 
 /// The part of a source that names the file: a `url` may go on with a query or a fragment.
@@ -143,7 +151,6 @@ pub(crate) fn without_query(path: &Path, url: bool) -> &Path {
         .filter(|_| url)
         .and_then(|text| text.split_once(['?', '#']))
         .map(|(name, _)| Path::new(name))
-        // Embedded bytes may have any name, such as "set#1/level.zpak".
         .filter(|name| name.extension().is_some())
         .unwrap_or(path)
 }
@@ -290,8 +297,12 @@ mod tests {
             "a/level.ZPAK"
         );
         assert_eq!(name("hero.glb#level.zpak", true), "hero.glb");
-        // Names of embedded bytes may hold the same characters.
         assert_eq!(name("set#1/level.zpak", true), "set#1/level.zpak");
+        // Names of embedded bytes may hold the same characters.
+        let embedded = DataPath::from_bytes("a.set#1/level.zpak", &b"pack"[..], 0);
+        assert_eq!(file_name(&embedded, true), embedded.as_path());
+        let fetched = DataPath::new("level.zpak?v=7");
+        assert_eq!(file_name(&fetched, true), Path::new("level.zpak"));
         // On disk they are ordinary characters.
         assert_eq!(name("a.set#1/level.zpak", false), "a.set#1/level.zpak");
     }

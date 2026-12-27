@@ -43,9 +43,8 @@ pub enum FileState<'a> {
 }
 
 fn is_model_source(path: &DataPath) -> bool {
-    let path = crate::io::without_query(path.as_path(), cfg!(target_arch = "wasm32"));
     crate::io::is_pack(path)
-        || path
+        || crate::io::file_name(path, cfg!(target_arch = "wasm32"))
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"))
 }
