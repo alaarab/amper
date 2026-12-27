@@ -1540,6 +1540,9 @@ struct Screen {
     dom: Dom,
     focus: Option<NodeRef>,
     pending_focus: Option<NodeRef>,
+    // Nodes survive closing and reopening a screen. Native edits do not.
+    #[cfg(any(test, target_os = "ios"))]
+    opening: u64,
 }
 
 impl Screen {
@@ -2151,6 +2154,8 @@ impl Ui {
             dom,
             focus: None,
             pending_focus: None,
+            #[cfg(any(test, target_os = "ios"))]
+            opening: 0,
         };
         // Default focus goes to the copy the class the window gives shows.
         let class = screen.doc.pick(self.viewport, self.scale_factor);
@@ -2468,6 +2473,11 @@ impl Ui {
             .rposition(|&id| !self.exiting(id) && self.screen(id).unwrap().doc.layer == layer)
         {
             let id = self.stack[i];
+            #[cfg(any(test, target_os = "ios"))]
+            {
+                let screen = self.screen_mut(id);
+                screen.opening = screen.opening.wrapping_add(1);
+            }
             self.cue(id, self.screen(id).unwrap().doc.root, SoundEvent::Close);
             if self.play(id, true) {
                 return;
@@ -4329,12 +4339,13 @@ impl Ui {
             })
     }
 
-    /// Whether `node` belongs to a screen that is open, shown or not.
+    /// Identifies this opening even while a field is hidden.
     #[cfg(any(test, target_os = "ios"))]
-    pub(crate) fn on_stack(&self, node: NodeRef) -> bool {
-        self.stack.iter().any(|&id| {
-            let screen = self.screen(id).unwrap();
-            !self.exiting(id) && screen.dom.instances.iter().any(|i| i.id == node)
+    pub(crate) fn form_opening(&self, node: NodeRef) -> Option<u64> {
+        self.stack.iter().find_map(|&id| {
+            let screen = self.screen(id)?;
+            (!self.exiting(id) && screen.dom.instances.iter().any(|i| i.id == node))
+                .then_some(screen.opening)
         })
     }
 

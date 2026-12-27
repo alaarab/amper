@@ -130,7 +130,8 @@ mod mirror {
         selection: (u32, u32),
         partner_mirror: String,
         /// What the platform filled into a field of the form while the game did not show it.
-        late: Vec<(NodeRef, String)>,
+        late: Vec<(NodeRef, u64, String)>,
+        opening: Option<u64>,
         batch: BrowserBatch,
     }
 
@@ -179,6 +180,7 @@ mod mirror {
                     host.blur();
                     return;
                 };
+                self.opening = ui.form_opening(node);
                 let field = HostField {
                     autofill: ui.editing_autofill(),
                     password: ui.editing_password(),
@@ -243,20 +245,36 @@ mod mirror {
 
         /// Fills a field of the form, or keeps the text until the game shows the field.
         fn fill(&mut self, ui: &mut Ui, node: NodeRef, text: &str) {
-            self.late.retain(|(waiting, _)| *waiting != node);
-            if !ui.fill_text(node, text) {
+            self.late.retain(|(waiting, ..)| *waiting != node);
+            if !ui.fill_text(node, text)
+                && let Some(opening) = self.opening
+            {
                 // A form has at most two fields. Keep the most recent fill for each.
                 if self.late.len() == 2 {
                     self.late.remove(0);
                 }
-                self.late.push((node, text.to_owned()));
+                self.late.push((node, opening, text.to_owned()));
             }
         }
 
         fn pull(&mut self, ui: &mut Ui, input: &mut Input, host: &mut dyn TextHost) {
-            self.late
-                .retain(|(node, text)| ui.on_stack(*node) && !ui.fill_text(*node, text));
+            self.late.retain(|(node, opening, text)| {
+                ui.form_opening(*node) == Some(*opening) && !ui.fill_text(*node, text)
+            });
             let returned = host.take_return();
+            // The native fields may still hold edits that have not reached our queue.
+            if let Some(node) = self.focused.or(self.left[0])
+                && ui.form_opening(node) != self.opening
+            {
+                if self.focused.take().is_some() {
+                    host.blur();
+                }
+                self.left = [None; 2];
+                self.partner = None;
+                self.mirror.clear();
+                self.partner_mirror.clear();
+                return;
+            }
             let editing = ui.editing_node();
             if self.focused.is_none() || editing != self.focused {
                 // Editing ended, or moved to another field. A login that the platform wrote
@@ -644,6 +662,35 @@ mod tests {
         assert_eq!(host.focuses, 2);
         assert_eq!((host.text[0].as_str(), host.selection), ("adam", (1, 3)));
         assert_eq!(ui.edit_value(), Some(("adam", 1..3)));
+    }
+
+    #[test]
+    fn delayed_fills_expire_when_a_form_reopens_between_frames() {
+        let doc = SIGN_IN.replace(r#""style""#, r#""visible":"known","style""#);
+        for queued in [true, false] {
+            let (mut ui, screen, mut input) = form(&doc);
+            let known = ui.model().find("known").unwrap();
+            let mut ime = HostIme::default();
+            let mut host = Fake::default();
+            ui.model().set_bool(known, true);
+            ui.layout([1280, 720]);
+            ui.focus(ui.node(screen, "user").unwrap());
+            ime.sync(&mut ui, &mut input, &mut host);
+            ui.end_editing();
+            ui.model().set_bool(known, false);
+            ui.layout([1280, 720]);
+            ime.sync(&mut ui, &mut input, &mut host);
+            fill(&mut host, true, "old", "late");
+            if queued {
+                ime.sync(&mut ui, &mut input, &mut host);
+            }
+            ui.pop(crate::LayerName::Menu);
+            ui.push(screen);
+            ui.model().set_bool(known, true);
+            ui.layout([1280, 720]);
+            ime.sync(&mut ui, &mut input, &mut host);
+            assert_eq!(values(&mut ui), ["", ""], "queued = {queued}");
+        }
     }
 
     #[test]
