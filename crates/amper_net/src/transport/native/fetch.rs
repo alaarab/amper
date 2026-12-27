@@ -4,7 +4,9 @@
 
 use super::{
     OFFSET_QUERY, TransportKind,
-    client::{dev_pin_tls, parse_url, preferred, remember, wt_client, wt_connect, wt_failure},
+    client::{
+        dev_pin_tls, dial_tcp, parse_url, preferred, remember, wt_client, wt_connect, wt_failure,
+    },
     fallback, header, nat64,
 };
 use crate::{
@@ -15,7 +17,6 @@ use rustls::{CertificateError, pki_types::ServerName};
 use std::{fmt, io, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
     time::{Duration, timeout},
 };
 use tokio_rustls::TlsConnector;
@@ -376,7 +377,7 @@ async fn get(
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let name = ServerName::try_from(host.to_owned()).map_err(|_| bad_address())?;
     let connect = async {
-        let tcp = TcpStream::connect(nat64::lookup(host, port).await?.as_slice()).await?;
+        let tcp = dial_tcp(&nat64::lookup(host, port).await?).await?;
         tcp.set_nodelay(true)?;
         TlsConnector::from(Arc::new(tls)).connect(name, tcp).await
     };

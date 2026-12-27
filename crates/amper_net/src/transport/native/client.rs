@@ -15,6 +15,7 @@ use rustls::{
 };
 use std::{
     collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     str::FromStr,
     sync::{Arc, LazyLock, Mutex, OnceLock},
     thread,
@@ -292,10 +293,10 @@ pub(super) fn wt_config(cert_hash: Option<[u8; 32]>) -> Result<quinn::ClientConf
     Ok(quic)
 }
 
-/// Opens a session with `client`, made by [wt_client] for the same `cert_hash`. A server given
-/// as an IPv4 literal is dialled through the gateway of an IPv6-only network, while its
-/// certificate is still checked against the literal. Keep the returned client while the
-/// session is in use.
+/// Opens a session with `client`, made by [wt_client] for the same `cert_hash`. Every address of
+/// a name is tried, see [dial_first]. A server given as an IPv4 literal is dialled through the
+/// gateway of an IPv6-only network. The certificate is still checked against the name or
+/// literal. Keep the returned client while the session is in use.
 pub(super) async fn wt_connect(
     client: Client,
     cert_hash: Option<[u8; 32]>,
@@ -304,19 +305,45 @@ pub(super) async fn wt_connect(
     let request = request.into();
     let host = request.url.host_str().unwrap_or_default().to_owned();
     let port = request.url.port().unwrap_or(443);
-    let gateway = nat64::through_gateway(&host, port).await;
-    if gateway.is_empty() {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let addresses = nat64::lookup(bare, port).await.unwrap_or_default();
+    if addresses.is_empty() {
+        return Err(ClientError::InvalidDnsName(host));
+    }
+    let literal = bare.parse().ok().map(|ip: IpAddr| (ip, port).into());
+    if literal.is_some_and(|address: SocketAddr| addresses == [address]) {
         let session = client.connect(request).await?;
         return Ok((client, session));
     }
-    // The client would dial the literal in the URL, so this connection is made for it.
+    // The client would dial the literal in the URL, or a name's first address alone, so this
+    // connection is made for it.
     let failed = |error| ClientError::IoError(Arc::new(error));
     let config = wt_config(cert_hash).map_err(|error| failed(io::Error::other(error)))?;
-    let endpoint =
-        quinn::Endpoint::client((std::net::Ipv6Addr::UNSPECIFIED, 0).into()).map_err(failed)?;
-    let connection = dial_first(&endpoint, &config, &gateway, &host).await?;
+    // One socket for each family, made when an address needs it: a device can lack either.
+    let mut endpoints: [Option<quinn::Endpoint>; 2] = [None, None];
+    let dial = |address| {
+        let (slot, any) = match address {
+            SocketAddr::V4(_) => (0, IpAddr::from(Ipv4Addr::UNSPECIFIED)),
+            SocketAddr::V6(_) => (1, IpAddr::from(Ipv6Addr::UNSPECIFIED)),
+        };
+        let endpoint = match &mut endpoints[slot] {
+            Some(endpoint) => endpoint,
+            empty => empty.insert(quinn::Endpoint::client((any, 0).into()).map_err(failed)?),
+        };
+        let connecting = endpoint.connect_with(config.clone(), address, bare)?;
+        Ok(async move { connecting.await.map_err(ClientError::from) })
+    };
+    let connection = dial_first(&addresses, dial, failed).await?;
+    let slot = usize::from(connection.remote_address().is_ipv6());
     let session = Session::connect(connection, request).await?;
+    let endpoint = endpoints[slot].take().expect("it made the connection");
     Ok((Client::new(endpoint, config), session))
+}
+
+/// A TCP connection to the first of `addresses` that answers, see [dial_first].
+pub(super) async fn dial_tcp(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
+    let dial = |address| Ok(TcpStream::connect(address));
+    dial_first(addresses, dial, std::convert::identity).await
 }
 
 /// How long one address may take before the next is dialled beside it.
@@ -324,24 +351,29 @@ const NEXT_ADDRESS: Duration = Duration::from_millis(250);
 
 /// The first connection that opens to one of `addresses`, which are all the same server. Each
 /// is dialled when the one before failed or did not answer for [NEXT_ADDRESS], so an address
-/// out of reach does not use up the caller's deadline. Fails as the first that failed.
-pub(super) async fn dial_first(
-    endpoint: &quinn::Endpoint,
-    config: &quinn::ClientConfig,
+/// out of reach does not use up the caller's deadline. Fails as the first that failed, or with
+/// what `failed` makes of an error in here.
+pub(super) async fn dial_first<T, E, F>(
     addresses: &[SocketAddr],
-    host: &str,
-) -> Result<quinn::Connection, ClientError> {
+    mut dial: impl FnMut(SocketAddr) -> Result<F, E>,
+    failed: impl Fn(io::Error) -> E,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    F: Future<Output = Result<T, E>> + Send + 'static,
+{
     let mut addresses = addresses.iter();
     let mut dialling = tokio::task::JoinSet::new();
     let mut failure = None;
     loop {
         if let Some(&address) = addresses.next() {
-            match endpoint.connect_with(config.clone(), address, host) {
+            match dial(address) {
                 Ok(connecting) => {
                     dialling.spawn(connecting);
                 }
                 Err(error) => {
-                    failure.get_or_insert(ClientError::from(error));
+                    failure.get_or_insert(error);
                     continue;
                 }
             }
@@ -357,15 +389,13 @@ pub(super) async fn dial_first(
             opened = dialling.join_next() => match opened {
                 Some(Ok(Ok(connection))) => return Ok(connection),
                 Some(Ok(Err(error))) => {
-                    failure.get_or_insert(ClientError::from(error));
+                    failure.get_or_insert(error);
                 }
                 Some(Err(error)) => {
-                    let error = Arc::new(io::Error::other(error));
-                    failure.get_or_insert(ClientError::IoError(error));
+                    failure.get_or_insert(failed(io::Error::other(error)));
                 }
                 None => {
-                    let none = || ClientError::IoError(Arc::new(io::ErrorKind::NotFound.into()));
-                    return Err(failure.unwrap_or_else(none));
+                    return Err(failure.unwrap_or_else(|| failed(io::ErrorKind::NotFound.into())));
                 }
             },
             () = next => {}
@@ -430,7 +460,7 @@ async fn dial_ws(config: &ConnectConfig) -> Result<WebSocket, DialFailure> {
     if addresses.is_empty() {
         return Err(DialFailure::Dns);
     }
-    let socket = TcpStream::connect(addresses.as_slice())
+    let socket = dial_tcp(&addresses)
         .await
         .map_err(|error| ws_failure(WsError::Io(error), pinned))?;
     socket.set_nodelay(true).map_err(|_| DialFailure::Other)?;

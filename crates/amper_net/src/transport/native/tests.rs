@@ -15,12 +15,13 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpSocket, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     time::{self, sleep, timeout},
 };
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config, tungstenite::Message,
 };
+use web_transport_quinn::ClientError;
 
 #[cfg(target_os = "linux")]
 use {super::limits::PENDING_LIMIT, std::collections::BTreeMap};
@@ -396,15 +397,27 @@ async fn webtransport_datagrams_streams_dev_hash_and_close() {
     assert!(!client.is_open());
 }
 
+/// Where a test binds on IPv6. A host without it skips the test and says so past the harness's
+/// capture, so that a passing run tells whether IPv6 was tried.
+fn ipv6_loopback() -> Option<SocketAddr> {
+    let address = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+    let bound = UdpSocket::bind(address);
+    let verdict = match &bound {
+        Ok(_) => "uses the IPv6 loopback".into(),
+        Err(error) => format!("skipped (no IPv6 loopback: {error})"),
+    };
+    let test = thread::current().name().unwrap_or("test").to_owned();
+    let _ = io::Write::write_all(&mut io::stderr(), format!("{test} {verdict}\n").as_bytes());
+    bound.ok().map(|_| address)
+}
+
 /// An IPv6-only network, as some phone carriers have, needs every socket to be IPv6. There is no
 /// IPv4 address here for either side to fall back to.
 #[tokio::test]
 async fn clients_join_over_ipv6_alone_on_both_transports() {
-    let address = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
-    if let Err(error) = UdpSocket::bind(address) {
-        eprintln!("skipped: this host has no IPv6 loopback: {error}");
+    let Some(address) = ipv6_loopback() else {
         return;
-    }
+    };
     for kind in [TransportKind::WebTransport, TransportKind::WebSocket] {
         let mut settings = config(CertificateConfig::dev());
         settings.bind = address;
@@ -428,11 +441,9 @@ async fn clients_join_over_ipv6_alone_on_both_transports() {
 /// the value 1. The certificate names only that IPv4 address, and WSS checks it.
 #[tokio::test]
 async fn an_ipv4_address_is_reached_through_the_gateway_of_an_ipv6_network() {
-    let address = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
-    if let Err(error) = UdpSocket::bind(address) {
-        eprintln!("skipped: this host has no IPv6 loopback: {error}");
+    let Some(address) = ipv6_loopback() else {
         return;
-    }
+    };
     let literal = Ipv4Addr::new(0, 0, 0, 1);
     let answer = Ipv4Addr::new(192, 0, 0, 170).to_ipv6_compatible();
     nat64::tests::behind_gateway(literal, vec![answer]);
@@ -493,7 +504,12 @@ async fn a_silent_address_does_not_keep_the_next_from_being_dialled() {
         let (endpoint, settings) = (&endpoint, &settings);
         async move {
             let host = Ipv4Addr::LOCALHOST.to_string();
-            super::client::dial_first(endpoint, settings, &addresses, &host).await
+            let connect = |address| {
+                let connecting = endpoint.connect_with(settings.clone(), address, &host)?;
+                Ok(async move { connecting.await.map_err(ClientError::from) })
+            };
+            let failed = |error| ClientError::IoError(Arc::new(error));
+            super::client::dial_first(&addresses, connect, failed).await
         }
     };
     // Poll the dialler before the deadline, without waiting for either handshake.
@@ -512,10 +528,67 @@ async fn a_silent_address_does_not_keep_the_next_from_being_dialled() {
         .expect("the server's address is dialled while the first is silent");
     assert_eq!(opened.unwrap().remote_address(), address);
     let failed = timeout(WAIT, dial(vec![invalid])).await.unwrap();
-    assert!(matches!(
-        failed,
-        Err(web_transport_quinn::ClientError::QuinnError(_))
-    ));
+    assert!(matches!(failed, Err(ClientError::QuinnError(_))));
+}
+
+/// Most hosts name `localhost` with an IPv6 and an IPv4 address. The server has only the second,
+/// and something that never answers has the first, as on a network whose IPv6 leads nowhere.
+#[tokio::test]
+async fn a_name_is_dialled_at_every_address_it_has() {
+    let mut settings = config(CertificateConfig::dev());
+    settings.files = Some(FileRoutes::new(|_| {
+        Some(FileReply::Bytes {
+            body: b"hi".to_vec(),
+            content_type: "text/plain",
+        })
+    }));
+    if ipv6_loopback().is_none() {
+        return;
+    }
+    let mut server = QuicServer::bind(settings).unwrap();
+    let port = server.local_addr().port();
+    let _silent = UdpSocket::bind((Ipv6Addr::LOCALHOST, port));
+    let authority = format!("localhost:{port}");
+    let pin = server.cert_hash().unwrap();
+    let mut dial = ConnectConfig::new(&authority);
+    dial.cert_hash = Some(pin);
+    let mut client = connect_webtransport(&dial);
+    open(&mut client, TransportKind::WebTransport).await;
+    let conn = join(&mut server, &mut client).await;
+    round_trip(&mut server, &mut client, conn).await;
+    let body = tokio::task::spawn_blocking(move || {
+        let mut body = Vec::new();
+        webtransport_get(&authority, pin, "/hello", 16, &mut body).map(|_| body)
+    });
+    assert_eq!(body.await.unwrap().unwrap(), b"hi");
+}
+
+/// The same for the TCP roads. Linux drops the handshake of a listener with a full queue, as a
+/// network without a way to the address does.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_silent_tcp_address_does_not_keep_the_next_from_being_dialled() {
+    let full = TcpSocket::new_v4().unwrap();
+    full.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let full = full.listen(1).unwrap();
+    let silent = full.local_addr().unwrap();
+    let mut waiting = Vec::new();
+    while let Ok(socket) = timeout(Duration::from_millis(200), TcpStream::connect(silent)).await {
+        waiting.push(socket.unwrap());
+    }
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = server.local_addr().unwrap();
+    let opened = timeout(
+        super::HANDSHAKE_TIMEOUT / 2,
+        super::client::dial_tcp(&[silent, address]),
+    )
+    .await
+    .expect("the server's address is dialled while the first is silent");
+    assert_eq!(opened.unwrap().peer_addr().unwrap(), address);
+
+    drop(server);
+    let refused = super::client::dial_tcp(&[address]).await.unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
 }
 
 /// The IO thread sends the game's keepalive on both transports while the game
