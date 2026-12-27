@@ -9,7 +9,9 @@ use super::{
     display::{self, Acquired, SurfaceGpu},
     gpu::Renderer,
     lifecycle::{Lifecycle, LifecycleTarget},
-    outputs, warn,
+    outputs,
+    start_mark::{Profile, Start},
+    warn,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::ui::SafeArea;
@@ -112,7 +114,10 @@ where
     let visibility = VisibilityWake::new(event_loop.create_proxy())?;
     #[cfg(target_arch = "wasm32")]
     let present_proxy = event_loop.create_proxy();
-    let (settings, saved_display) =
+    // Before the settings: a change by another copy in between then counts as newer.
+    let stored_quality = Settings::stored_quality(config.settings_key);
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let (mut settings, mut saved_display) =
         match Settings::load_for_window(config.settings_key, G::migrate_settings) {
             Ok(settings) => settings,
             Err(error) => {
@@ -120,6 +125,17 @@ where
                 (Settings::default(), false)
             }
         };
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut start_mark = Start::new(config.settings_key, &settings.display);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        start_mark.begin();
+        if let Some(fallback) = start_mark.fallback() {
+            fallback.apply(&mut settings.display);
+            // The adapter must not choose another one.
+            saved_display = true;
+        }
+    }
     #[cfg(target_arch = "wasm32")]
     let settings = {
         let mut settings = settings;
@@ -176,6 +192,8 @@ where
         present_proxy,
         settings: Some(settings),
         window_session: None,
+        start_mark: Rc::new(RefCell::new(start_mark)),
+        stored_quality,
         saved_display,
         #[cfg(not(target_arch = "wasm32"))]
         opening_audio,
@@ -227,7 +245,10 @@ where
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
-        event_loop.run_app(&mut app)?;
+        let ended = event_loop.run_app(&mut app);
+        // Also when the window system went away.
+        app.start_mark.borrow_mut().end();
+        ended?;
         if let Some(error) = app.error {
             return Err(error);
         }
@@ -304,6 +325,10 @@ struct Live<G> {
     confirm: DisplayConfirm,
     #[cfg(not(target_arch = "wasm32"))]
     rollback: Option<display::WindowSnapshot>,
+    /// The window shows nothing, because it is minimized, covered or has no size.
+    hidden: bool,
+    /// The renderer in use presented a picture of the scene, not only of a menu.
+    scene_drawn: bool,
     /// Sends `ShellEvent::SettingsApplied` once the applied settings present a frame.
     notify_applied: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -688,6 +713,7 @@ impl<G: Game> Live<G> {
         window: &'a Window,
         traces: &'a mut Traces,
     ) -> (&'a mut DisplayConfirm, DisplayApplier<'a, G>) {
+        let hidden = self.hidden || self.startup.scene_suppressed();
         let host = DisplayApplier {
             runtime: &mut self.runtime,
             surface: &mut self.surface,
@@ -701,6 +727,8 @@ impl<G: Game> Live<G> {
             placement: &self.placement,
             #[cfg(not(target_arch = "wasm32"))]
             snapshot: self.rollback.as_ref(),
+            hidden,
+            scene_drawn: &mut self.scene_drawn,
             reverting: false,
             #[cfg(target_arch = "wasm32")]
             fullscreen: &self.gestures.fullscreen,
@@ -879,6 +907,9 @@ struct DisplayApplier<'a, G> {
     placement: &'a RefCell<super::placement::Placement>,
     #[cfg(not(target_arch = "wasm32"))]
     snapshot: Option<&'a display::WindowSnapshot>,
+    /// No picture of the scene can come now.
+    hidden: bool,
+    scene_drawn: &'a mut bool,
     reverting: bool,
     #[cfg(target_arch = "wasm32")]
     fullscreen: &'a Rc<super::fullscreen::Fullscreen>,
@@ -933,7 +964,13 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
 
     fn drew(&self) -> bool {
         let applied = self.runtime.display().applied.as_ref();
-        applied.is_none_or(|applied| applied.presented) && self.surface.gpu.health.check().is_ok()
+        *self.scene_drawn
+            && applied.is_none_or(|applied| applied.presented)
+            && self.surface.gpu.health.check().is_ok()
+    }
+
+    fn hidden(&self) -> bool {
+        self.hidden
     }
 
     fn begin_revert(&mut self) -> bool {
@@ -995,6 +1032,7 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
                 .set_point_lights(display.quality.point_lights as usize);
         } else {
             self.quality_renderer(display)?;
+            *self.scene_drawn = false;
             #[cfg(not(target_arch = "wasm32"))]
             self.runtime.report_materials(self.renderer);
         }
@@ -1265,7 +1303,7 @@ impl Compiling {
         use std::sync::mpsc::TryRecvError;
         match self.ready.try_recv() {
             Ok(result) => Ok(Some(result?)),
-            Err(TryRecvError::Disconnected) => Err("renderer worker stopped".into()),
+            Err(TryRecvError::Disconnected) => Err(super::startup::WorkerStopped.into()),
             Err(TryRecvError::Empty) => {
                 if let Some(deadline) = &mut self.deadline
                     && deadline.expired(now(), self.collector.counts().total())
@@ -1342,6 +1380,10 @@ struct App<G, F> {
     /// Owns the session that saves look up. In the browser nothing else reads it.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     window_session: Option<Rc<RefCell<WindowSession>>>,
+    /// Shared with the browser's detached startup.
+    start_mark: Rc<RefCell<Start>>,
+    /// The quality in the settings file when this start read it.
+    stored_quality: Profile,
     saved_display: bool,
     /// The audio device, opening since before the window. The game's runtime takes it.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1416,6 +1458,21 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         if !self.lifecycle.stop() {
             return;
         }
+        {
+            let lost = self
+                .health
+                .as_ref()
+                .is_some_and(|health| health.check().is_err());
+            #[cfg(not(target_arch = "wasm32"))]
+            let lost = lost || error.is::<super::startup::WorkerStopped>();
+            let mut start = self.start_mark.borrow_mut();
+            // Missing data or a missing adapter has nothing to do with the quality.
+            if lost {
+                start.fail();
+            } else {
+                start.end();
+            }
+        }
         let error = match &self.health {
             Some(health) => health.explain(error),
             None => error,
@@ -1447,6 +1504,52 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         }
         self.error = Some(error);
         event_loop.exit();
+    }
+
+    /// Keeps the quality in the settings file until the one this start uses instead drew. Each
+    /// new window session needs this.
+    fn hold_stored_quality(&mut self) {
+        if let Some(session) = &self.window_session {
+            session.borrow_mut().unproven = self.start_mark.borrow().unproven();
+        }
+    }
+
+    /// Follows a picture of the scene until the GPU has finished it. The first one ends the
+    /// start: from then on the quality in use is one that works.
+    fn prove_quality(&mut self) {
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        let mut start = self.start_mark.borrow_mut();
+        if !start.waiting() {
+            return;
+        }
+        // Nothing else asks the device while no frame is drawn.
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = live
+            .surface
+            .gpu
+            .device
+            .poll(crate::render::wgpu::PollType::Poll);
+        if live.surface.gpu.health.check().is_err() {
+            return;
+        }
+        let key = self.config.settings_key;
+        let (stored, runtime) = (self.stored_quality, &mut live.runtime);
+        let ended = start.finished(|shown| {
+            // The player or another copy may have saved another choice meanwhile.
+            match Settings::save_quality(key, &stored, &shown) {
+                Ok(saved) => runtime.video_kept |= saved && shown.needs_video(),
+                Err(error) => {
+                    warn(&format!("could not save settings: {error}"));
+                    return false;
+                }
+            }
+            true
+        });
+        if ended && let Some(session) = &self.window_session {
+            session.borrow_mut().unproven = None;
+        }
     }
 
     /// Sizes the surface and creates the game runtime: the first half of `activate`.
@@ -1534,6 +1637,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 Ok(game)
             },
         )?;
+        // A game that loads its settings again brings back the quality that failed.
+        self.start_mark
+            .borrow()
+            .insist(&mut runtime.settings_mut().display);
         // Loading must not freeze the window, so models drawn at once appear over a few frames.
         runtime.set_draw_uploads(crate::render_status::DrawUploads::Spread);
         #[cfg(target_arch = "wasm32")]
@@ -1559,6 +1666,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             startup.enable_staging();
         }
         let stage_a = startup.scene_suppressed();
+        self.start_mark
+            .borrow_mut()
+            .renderer(Profile::of(&confirmed));
         Ok(Started {
             surface,
             runtime,
@@ -1583,6 +1693,14 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                     return Ok(());
                 };
                 let mut surface = ready?;
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let fallback = self.start_mark.borrow().fallback();
+                    if let (Some(fallback), Some(settings)) = (fallback, &mut self.settings) {
+                        fallback.apply(&mut settings.display);
+                    }
+                    self.hold_stored_quality();
+                }
                 self.health = Some(surface.gpu.health.clone());
                 #[cfg(target_arch = "wasm32")]
                 {
@@ -1814,6 +1932,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             applied.present_mode = display::present_setting(surface.present_mode());
             applied.framebuffer = surface.size;
         }
+        if let Some(message) = self.start_mark.borrow().message(&Profile::of(&confirmed)) {
+            warn(message);
+            status.error = Some(message.into());
+        }
         *runtime.display_mut() = status;
         runtime.video_caps = surface.video_caps();
         #[cfg(not(target_arch = "wasm32"))]
@@ -1902,6 +2024,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             confirm: DisplayConfirm::new(confirmed),
             #[cfg(not(target_arch = "wasm32"))]
             rollback: None,
+            hidden: false,
+            scene_drawn: false,
             notify_applied: false,
             acquired: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2112,6 +2236,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         }
         // A lost device draws nothing and cannot be revived. Stop with its message.
         live.surface.gpu.health.check()?;
+        self.prove_quality();
+        let Some(live) = &mut self.live else {
+            return Ok(());
+        };
         #[cfg(target_arch = "wasm32")]
         while let Some(shader) = crate::render::rejected() {
             log::error!("the browser refused a shader: {shader}");
@@ -2209,6 +2337,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                     .record_warmup_wait(elapsed);
                 live.warm_gate = None;
                 if let Some(display) = live.startup.take_display() {
+                    self.start_mark.borrow_mut().replaced(Profile::of(&display));
                     // A deferred profile change rebuilds the renderer that will draw the
                     // first normal frame. Keep the gate shut until that renderer warms.
                     if live.apply_deferred(
@@ -2242,6 +2371,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let minimized = self.occluded || live.surface.size.contains(&0);
         #[cfg(not(target_arch = "wasm32"))]
         let minimized = minimized || self.window_status.minimized;
+        live.hidden = minimized;
         if minimized {
             live.discard_image();
         }
@@ -2540,7 +2670,16 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             }
         }
         if presented {
+            live.scene_drawn |= !scene_suppressed;
             live.presented();
+        }
+        let applied = Profile::of(live.confirm.applied());
+        if presented
+            && !scene_suppressed
+            && applied == Profile::of(live.confirm.confirmed())
+            && let Some(done) = self.start_mark.borrow_mut().presented(applied)
+        {
+            live.surface.gpu.queue.on_submitted_work_done(done);
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -2610,11 +2749,19 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             self.config.keep_model_pixels,
         );
 
+        let changing = Profile::of(live.runtime.requested_display()) != applied;
+        if changing {
+            self.start_mark.borrow_mut().changing();
+        }
         let quit = live.apply_requests(
             window,
             &mut self.traces.borrow_mut(),
             self.config.settings_key,
         );
+        if changing {
+            let changed = Profile::of(live.confirm.applied()) != applied;
+            self.start_mark.borrow_mut().changed(changed);
+        }
         if quit {
             event_loop.exit();
             return Ok(());
@@ -2701,6 +2848,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         );
         #[cfg(target_arch = "wasm32")]
         super::status::set_window_status(&window, "starting");
+        #[cfg(target_os = "windows")]
+        super::start_mark::watch_window(&window);
         self.accessibility = Some(crate::ui::accessibility::Bridge::new(event_loop, &window));
         #[cfg(not(any(target_os = "windows", target_arch = "wasm32")))]
         window.set_visible(true);
@@ -2743,7 +2892,13 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         #[cfg(target_arch = "wasm32")]
         let proxy = self.present_proxy.clone();
         let pending = Rc::clone(&self.pending);
+        #[cfg(target_arch = "wasm32")]
+        let start_mark = Rc::clone(&self.start_mark);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.start_mark.borrow_mut().renderer(Profile::of(settings));
         let init = async move {
+            #[cfg(target_arch = "wasm32")]
+            Start::begin(&start_mark).await;
             #[cfg(target_arch = "wasm32")]
             let settings = &mut settings;
             let surface =
@@ -2771,6 +2926,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 let previous = std::panic::take_hook();
                 std::panic::set_hook(Box::new(move |info| {
                     super::gpu::amper_graphics("startup-panic");
+                    super::start_mark::panicked();
                     previous(info);
                 }));
             });
@@ -2841,6 +2997,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 // Before the sound comes back, not with the next frame.
                 live.runtime.apply_audio_focus(focused);
             }
+            live.confirm.shown_again(Instant::now());
             self.lifecycle.resume(live)
         };
         #[cfg(target_os = "ios")]
@@ -2909,6 +3066,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         if self.lifecycle.is_stopped() {
             return;
         }
+        self.start_mark.borrow_mut().set_foreground(page_shows());
         // A resume after a suspend rebuilds the surface and never re-runs game init.
         if self.lifecycle.is_suspended() {
             self.resume_live(event_loop);
@@ -3008,6 +3166,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         // The file gets the name and index of the chosen output, but never a substitute for it.
         let save_output = session.borrow().confirmed.chosen_display(&fitted.display) != requested;
         self.window_session = Some(session);
+        self.hold_stored_quality();
         let settings = fitted.display.clone();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -3063,6 +3222,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.start_mark.borrow_mut().set_foreground(false);
         self.intro_input.interrupt();
         if let Some(live) = &mut self.live {
             #[cfg(not(target_arch = "wasm32"))]
@@ -3238,6 +3398,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 | WindowEvent::Occluded(_)
         ) {
             self.window_status.update(&window);
+            if let WindowEvent::Occluded(occluded) = event {
+                self.occluded = occluded;
+            }
+            // Players end a window they do not see for reasons of their own.
+            let shows = !self.occluded && !self.window_status.minimized;
+            self.start_mark.borrow_mut().set_foreground(shows);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
@@ -3405,7 +3571,14 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         match event {
             Wake::Visibility => {
                 self.sync_page_focus();
+                let shows = page_shows();
+                self.start_mark.borrow_mut().set_foreground(shows);
                 if let Some(live) = &mut self.live {
+                    // This comes with each change of focus too. Only a return counts.
+                    if shows && std::mem::take(&mut live.hidden) {
+                        live.confirm.shown_again(Instant::now());
+                    }
+                    live.hidden = !shows;
                     live.runtime.poll_platform(&mut live.clock);
                     // A hidden page draws no frame, and the browser may drop it.
                     live.save_if_asked(self.config.settings_key);
@@ -3443,10 +3616,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
     #[cfg(target_arch = "wasm32")]
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
         self.suspended(event_loop);
+        self.start_mark.borrow_mut().end();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        self.start_mark.borrow_mut().end();
         // The system ended the app without closing the window: Quit in the macOS menu or Dock.
         // The game cannot refuse it, but it hears of it and what it asks to save is saved.
         if !event_loop.exiting()
@@ -3544,6 +3719,16 @@ fn frame_cap(cap: Option<u32>, background: bool, fifo: bool, refresh: Option<f64
     } else {
         cap.filter(|&cap| !fifo || refresh.is_none_or(|hz| f64::from(cap) + 0.5 < hz))
     }
+}
+
+/// Whether the app is in front. A browser may start a page in a tab that is hidden.
+fn page_shows() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    return web_sys::window()
+        .and_then(|window| window.document())
+        .is_none_or(|document| !document.hidden());
+    #[cfg(not(target_arch = "wasm32"))]
+    true
 }
 
 pub(crate) enum Wake {

@@ -79,6 +79,30 @@ change a JSON key.
 - A saved dead zone out of range, as after an edit of the settings file by the player, no longer resets all bindings.
   Only the dead zones go back to the defaults.
 
+### Upgrading from 0.3.29
+
+- `DisplayStatus::error` can be set from the first frame on, without a display change before it. Show it as you show a
+  rejected change.
+- On Windows, end a game that still loads with `cx.shell.quit`. After `std::process::exit` the next start takes it for a
+  crash.
+
+### Fixed
+
+- A quality that takes the graphics device down no longer ends every start the same way. The next start notices that the
+  one before showed no picture, uses the last quality that drew one on this computer, or Low if none ever did, and tells
+  the player in `DisplayStatus::error`. The settings file changes only after that quality has drawn a picture, and only
+  in its quality. Closing the game while it loads does not count. See "After a start without a picture" in the book's
+  Video options.
+- A quality that was kept but not drawn yet is no longer taken back after 15 seconds in which the window was minimized
+  or hidden.
+- A change of lights, scale or VSync between applying a kept quality and its first picture no longer loses the choice.
+- A quality confirmed twice before its first picture, with a change of lights, scale or VSync in between, is saved with
+  that change.
+- A quality that a game confirms after it was applied but before it was drawn, or in a browser while the renderer still
+  loads, is saved once a picture was drawn with it. A player who leaves before that keeps the old one.
+- A quality that a game changes and confirms in its very first frame is saved once a picture was drawn with it, as at any
+  other time, and no longer at once.
+
 ## [0.3.29] - 2026-12-26
 
 One fix for the start of a game.

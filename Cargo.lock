@@ -341,6 +341,7 @@ dependencies = [
  "getrandom 0.4.3",
  "glam 0.34.3",
  "js-sys",
+ "libc",
  "log",
  "objc2-app-kit 0.3.2",
  "png",

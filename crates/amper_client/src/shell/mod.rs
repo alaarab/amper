@@ -115,6 +115,7 @@ mod phone_rate;
 mod placement;
 #[cfg(any(target_arch = "wasm32", test))]
 mod present_check;
+mod start_mark;
 pub(crate) mod startup;
 #[cfg(target_arch = "wasm32")]
 mod status;
@@ -123,6 +124,7 @@ mod timing;
 mod window;
 
 pub use outputs::{DisplayApplied, DisplayFallback, DisplayOutput, DisplayStatus};
+pub(crate) use start_mark::Profile;
 #[cfg(not(target_os = "android"))]
 pub(crate) use window::run;
 #[cfg(target_os = "android")]

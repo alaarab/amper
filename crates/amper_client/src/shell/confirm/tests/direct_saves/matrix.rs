@@ -895,10 +895,13 @@ fn game_can_keep_a_preset_but_cannot_submit_a_new_extended_scale() -> Result<(),
             },
             None,
         )?;
+        // Nothing is kept before a picture was drawn with it.
+        assert_eq!(c.state.confirmed(), &expected);
         expected.preset = QualityPreset::Low;
         expected.quality = QualityPreset::Low.quality();
         expected.render_scale = None;
         assert_eq!(c.state.applied(), &expected);
+        c.public(|_| {}, None)?;
         c.verify(&expected)?;
     }
     TEST_CONFIG.set(previous);

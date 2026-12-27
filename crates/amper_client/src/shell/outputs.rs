@@ -68,6 +68,8 @@ pub struct DisplayStatus {
     /// Most recent applied display configuration and its presentation result, if available.
     pub applied: Option<DisplayApplied>,
     /// Why the latest display change was rejected. The settings went back to `applied`.
+    /// Also says when the game started with another graphics quality than the stored one, because
+    /// the start before showed no picture. It stays until the next display change.
     pub error: Option<String>,
     /// Time left to keep a display change with `ShellRequests::confirm_display` before the shell
     /// reverts it. `None` when no change is waiting. The shell updates it once a frame on its own
