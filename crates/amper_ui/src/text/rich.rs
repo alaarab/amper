@@ -325,6 +325,10 @@ impl Text {
         });
         paragraph.layout.size
     }
+    pub(crate) fn discard_rich(&mut self) {
+        self.rich.clear();
+    }
+
     pub(crate) fn flush_rich(&mut self, images: &Images, paint: &mut Paint) {
         let mut commands = std::mem::take(&mut self.rich);
         for Command {

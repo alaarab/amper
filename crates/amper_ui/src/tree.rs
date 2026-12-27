@@ -2680,6 +2680,20 @@ impl Ui {
         }
     }
 
+    /// Drops the quads, rich text and world UI queued for this frame. The client calls it in a
+    /// frame that draws no UI, so that nothing piles up until the next one that does.
+    pub fn discard_immediate(&mut self) {
+        self.world.discard_immediate();
+        self.discard_queued();
+    }
+
+    fn discard_queued(&mut self) {
+        self.immediate.clear();
+        self.text.discard_rich();
+        #[cfg(feature = "dev")]
+        self.previews.clear();
+    }
+
     /// The player's saved UI scale. The client applies it every frame.
     pub fn set_scale(&mut self, scale: f32) {
         if scale.is_finite() {
@@ -3166,6 +3180,7 @@ impl Ui {
             self.world_range = 0..0;
             self.ui_range = 0..0;
             self.paint.clear();
+            self.discard_queued();
             self.stats = UiStats::default();
             return;
         }
@@ -6311,6 +6326,23 @@ mod skin_tests {
         assert_eq!(rect(&ui, id, "end").max().y, 100.);
         frame(&mut ui, 1.1);
         assert_eq!(ui.hit(Vec2::new(50., 75.)), Some(end));
+    }
+
+    #[test]
+    fn a_window_without_a_size_keeps_nothing_for_later() {
+        let (mut ui, _) = fixture(r#"{"box":{}}"#);
+        let mut text = crate::RichText::new("news", "body", 20);
+        for _ in 0..3 {
+            ui.immediate().quads.push(Quad {
+                at: Vec2::ZERO,
+                size: Vec2::ONE,
+                color: [1.; 3],
+            });
+            ui.rich_text(&mut text, Rect::new(Vec2::ZERO, Vec2::splat(200.)), 0.);
+            ui.compose([0, 0], Mat4::IDENTITY);
+        }
+        frame(&mut ui, 0.);
+        assert_eq!(ui.stats().quads, 0);
     }
 
     #[test]

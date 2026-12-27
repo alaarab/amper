@@ -14,6 +14,7 @@ change a JSON key.
   older copy is refused. The answer tells a new file, an unchanged one, a missing one, an unreachable host and a refused
   file apart. See "Publish a small file beside the release" on the self-update page. Nothing changes for a game that
   does not use it.
+- `Ui::discard_immediate` drops what was queued for a frame that draws no UI. The client calls it in such a frame.
 
 ### Fixed
 
@@ -27,6 +28,9 @@ change a JSON key.
   screen transition blocks input. The focus still moves.
 - On iPhone and iPad, a username or password field that appears while the other one is edited joins the form, so
   AutoFill fills both.
+- A frame that lays out the UI but draws none, as with `Gpu::None`, no longer keeps the quads and rich text of
+  `Ui::immediate` and `Ui::rich_text`. They piled up for as long as the run lasted. A test that reads
+  `ui.immediate().quads` after such a frame now finds it empty.
 
 ## [0.3.29] - 2026-12-26
 
