@@ -1,6 +1,6 @@
 use crate::{
     LOCAL_MANIFEST, MAX_FILE, MAX_FILES, MAX_MANIFEST, NEW_SUFFIX, OLD_SUFFIX, STAGING_DIR,
-    swap::{AWAY_SUFFIX, JOURNAL, JOURNAL_TEMP, LOCAL_TEMP, LOCK, REFUSED, TRIED},
+    swap::{AWAY_SUFFIX, JOURNAL, JOURNAL_TEMP, LOCAL_TEMP, LOCK, REFUSED, STUCK, TRIED},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -199,6 +199,7 @@ pub(crate) fn reserved(path: &str) -> bool {
         JOURNAL_TEMP,
         TRIED,
         REFUSED,
+        STUCK,
         LOCK,
         STAGING_DIR,
     ]

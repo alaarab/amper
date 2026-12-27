@@ -1335,6 +1335,66 @@ fn a_program_that_is_new_in_a_release_can_be_started() {
     assert_eq!(mode & 0o777, 0o700, "only for those who may read it");
 }
 
+/// An install of v1 updated to v2, whose dropped file could not be deleted. `None` for root, who
+/// can delete it.
+#[cfg(unix)]
+fn stuck_file() -> Option<(Dir, Manifest)> {
+    use std::os::unix::fs::PermissionsExt;
+    let (v1, _) = release(&[("game.exe", "exe v1"), ("gone/old.dll", "old")], "v1");
+    let (v2, manifest) = release(&[("game.exe", "exe v2")], "v2");
+    let install = Dir::new();
+    let dir = &install.0;
+    update(dir, &v1.0).unwrap();
+    let mode = |mode| fs::set_permissions(dir.join("gone"), fs::Permissions::from_mode(mode));
+    mode(0o555).unwrap();
+    let updated = update(dir, &v2.0);
+    let left = dir.join("gone/old.dll").exists();
+    if left {
+        mode(0o755).unwrap();
+    }
+    updated.unwrap();
+    assert_eq!(install.read("game.exe"), "exe v2");
+    left.then_some((install, manifest))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dropped_file_that_could_not_be_deleted_goes_with_the_next_release() {
+    let Some((install, v2)) = stuck_file() else {
+        return;
+    };
+    let dir = &install.0;
+    // Not an update of its own: a game that restarts after each one would never stop.
+    assert!(plan(dir, &v2).unwrap().is_empty());
+    let (v3, _) = release(&[("game.exe", "exe v3")], "v3");
+    let applied = update(dir, &v3.0).unwrap();
+    assert_eq!(applied.removed, ["gone/old.dll"]);
+    assert!(!dir.join("gone").exists());
+    let (_, v4) = release(&[("game.exe", "exe v4")], "v4");
+    assert!(plan(dir, &v4).unwrap().removed.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dropped_file_that_could_not_be_deleted_goes_at_the_next_start() {
+    let Some((install, _)) = stuck_file() else {
+        return;
+    };
+    cleanup(&install.0);
+    assert!(!install.0.join("gone").exists());
+
+    // Unless a release brought it back in the meantime.
+    let (install, _) = stuck_file().unwrap();
+    let (v3, _) = release(&[("game.exe", "exe v2"), ("GONE/old.dll", "new")], "v3");
+    let (v4, _) = release(&[("game.exe", "exe v2"), ("gone/old.dll", "new")], "v4");
+    update(&install.0, &v4.0).unwrap();
+    cleanup(&install.0);
+    assert_eq!(install.read("gone/old.dll"), "new");
+    update(&install.0, &v3.0).unwrap();
+    cleanup(&install.0);
+    assert_eq!(install.read("GONE/old.dll"), "new");
+}
+
 #[test]
 fn region_lists_follow_the_documented_format_and_hide_nothing_they_need() {
     let pin = "a".repeat(64);

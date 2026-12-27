@@ -13,7 +13,7 @@
 
 use crate::{
     FileEntry, LOCAL_MANIFEST, Manifest, NEW_SUFFIX, OLD_SUFFIX, Plan, STAGING_DIR, hash_file,
-    manifest::{hex, invalid},
+    manifest::{hex, invalid, reserved},
     relaunch, safe_path, updates_off,
 };
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,10 @@ const FAILED_ENV: &str = "AMPER_UPDATE_FAILED";
 /// Names the release whose program ended twice before it could take its name. It is not offered
 /// again for a day ([refused]).
 pub(crate) const REFUSED: &str = "update-manifest.json.refused";
+
+/// Lists the files that a release dropped and that could not be deleted, for example because
+/// another copy of the game uses them.
+pub(crate) const STUCK: &str = "update-manifest.json.stuck";
 
 /// Whether this program calls [recover], so that a new one can be left waiting.
 static RECOVERS: AtomicBool = AtomicBool::new(false);
@@ -355,16 +359,16 @@ impl Swap {
             step()?;
             remove(&old_path(&parent))?;
         }
-        for path in self
-            .journal
-            .removed
-            .iter()
-            .filter_map(|path| safe_path(path))
-        {
+        let mut stuck = Vec::new();
+        for path in &self.journal.removed {
             step()?;
-            let _ = remove(&dir.join(&path));
-            remove_empty_parents(dir, &path);
+            if !delete_dropped(dir, path, remove) {
+                log::warn!("could not delete {path}, which the new release dropped");
+                stuck.push(path.clone());
+            }
         }
+        step()?;
+        write_stuck(dir, &stuck)?;
         let temp = dir.join(LOCAL_TEMP);
         step()?;
         write_synced(&temp, &self.journal.release.to_json())?;
@@ -1023,6 +1027,51 @@ fn remove(path: &Path) -> io::Result<()> {
             Ok(())
         }
         result => result,
+    }
+}
+
+/// False when the file is still there. A directory that has the name now is not the release's.
+fn delete_dropped(dir: &Path, path: &str, delete: fn(&Path) -> io::Result<()>) -> bool {
+    let Some(path) = safe_path(path) else {
+        return true;
+    };
+    let file = dir.join(&path);
+    if delete(&file).is_err() && fs::symlink_metadata(&file).is_ok_and(|meta| !meta.is_dir()) {
+        return false;
+    }
+    remove_empty_parents(dir, &path);
+    true
+}
+
+/// Files of earlier releases that could not be deleted and that `current` does not list.
+pub(crate) fn stuck(dir: &Path, current: &Manifest) -> Vec<String> {
+    let mut paths: Vec<String> = fs::read(dir.join(STUCK))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let listed = |path: &String| {
+        let mut files = current.files.iter();
+        files.any(|file| file.path.eq_ignore_ascii_case(path))
+    };
+    paths.retain(|path| safe_path(path).is_some() && !reserved(path) && !listed(path));
+    paths
+}
+
+fn write_stuck(dir: &Path, paths: &[String]) -> io::Result<()> {
+    let file = dir.join(STUCK);
+    if paths.is_empty() {
+        return remove(&file);
+    }
+    write_synced(&file, &serde_json::to_vec(paths)?)
+}
+
+/// Tries once more to delete the [stuck] files. The caller holds the [lock].
+pub(crate) fn delete_stuck(dir: &Path, current: &Manifest) {
+    if exists(&dir.join(STUCK)).unwrap_or(false) {
+        let mut paths = stuck(dir, current);
+        // Without patience: this runs at every start.
+        paths.retain(|path| !delete_dropped(dir, path, |file| fs::remove_file(file)));
+        let _ = write_stuck(dir, &paths);
     }
 }
 

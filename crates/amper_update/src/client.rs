@@ -4,8 +4,9 @@ use crate::{
     safe_path,
     swap::{
         BRIEF_TRIES, JOURNAL_TEMP, LOCK_TRIES, Recovered, Swap, applied, away_paths, can_wait,
-        check_staged, hand_over_failed, interrupted, lock, new_path, old_path, refused,
-        repair_unless_waiting, running_program, undo_waiting, unprotected, waits_for,
+        check_staged, delete_stuck, hand_over_failed, interrupted, lock, new_path, old_path,
+        refused, repair_unless_waiting, running_program, stuck, undo_waiting, unprotected,
+        waits_for,
     },
     updates_off,
 };
@@ -28,6 +29,7 @@ pub struct Plan {
     /// Total download progress in bytes, counting identical contents once.
     pub bytes: u64,
     /// Paths the last applied manifest lists and this release does not: [apply] deletes them.
+    /// With them go files of earlier releases that could not be deleted then.
     pub removed: Vec<String>,
 }
 
@@ -87,12 +89,16 @@ pub fn plan(dir: &Path, remote: &Manifest) -> io::Result<Plan> {
         .iter()
         .map(|f| f.path.to_ascii_lowercase())
         .collect();
-    let removed = local
+    let mut removed: Vec<String> = local
         .iter()
         .flat_map(|local| &local.files)
         .filter(|f| !kept.contains(&f.path.to_ascii_lowercase()))
         .map(|f| f.path.clone())
         .collect();
+    // Only along with other work: a file that stays stuck would make every check find an update.
+    if !files.is_empty() || !removed.is_empty() {
+        removed.extend(stuck(dir, remote));
+    }
     let mut hashes = BTreeSet::new();
     let bytes = files
         .iter()
@@ -329,7 +335,7 @@ impl Write for Checked<'_> {
 /// replaces are kept beside the new ones (`<name>.update-old`) until [cleanup]; on any failure
 /// they are put back and the install is as it was. Once the release is recorded, the files it no
 /// longer lists are deleted, with any directory that empties; one that cannot be deleted is left
-/// behind. Fails with updates off ([updates_off]).
+/// behind, and [cleanup] and the next release try again. Fails with updates off ([updates_off]).
 ///
 /// A process that stops halfway leaves a journal, and the next start repairs the install
 /// ([recover](crate::recover)). The program that runs this is placed last, when it is in `dir`,
@@ -384,7 +390,7 @@ pub fn apply(dir: &Path, remote: &Manifest, plan: &Plan) -> io::Result<()> {
 }
 
 /// Removes what an update left behind: the staging directory and the kept copies of every file
-/// the applied manifest lists. A copy still in use (the previous process has not exited yet)
+/// the applied manifest lists, and files that an update could not delete. A copy still in use (the previous process has not exited yet)
 /// stays until a later start. An update that was cut short is repaired first, as
 /// [recover](crate::recover) does, but this never starts or ends a program: a new one that waits
 /// is left alone. When the repair fails or another copy is updating, everything stays.
@@ -403,6 +409,7 @@ pub fn cleanup(dir: &Path) {
     let Some(local) = applied(dir) else {
         return;
     };
+    delete_stuck(dir, &local);
     for entry in &local.files {
         if let Some(path) = safe_path(&entry.path) {
             let target = dir.join(path);

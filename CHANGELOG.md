@@ -23,6 +23,8 @@ change a JSON key.
   such as one copied from an archive. It used to go through, and the old program then ran with the new files.
 - On Linux and macOS a program or script that an update adds, or brings back, can be started. Only one that replaced an
   existing program could.
+- A file that a release dropped and that could not be deleted, for example because another copy of the game used it, no
+  longer stays for ever. `cleanup` tries again at the next start, and so does the next update.
 
 ## [0.3.29] - 2026-12-26
 
