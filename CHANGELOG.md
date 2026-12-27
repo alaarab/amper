@@ -15,6 +15,21 @@ change a JSON key.
   file apart. See "Publish a small file beside the release" on the self-update page. Nothing changes for a game that
   does not use it.
 
+### Fixed
+
+- A game no longer crashes at the start when it was saved in windowed mode on a chosen monitor and the system lists no
+  monitor at that moment. The window opens where the system puts it, and the choice stays saved.
+- A download in the browser that stops without an end is asked for again after a minute in which no download received a
+  byte. The asset loaded for ever. A slow connection is never cut off.
+- A download in the browser whose tries bring almost nothing new gives up and shows the reload message. One new byte
+  gave it all its tries back, so it could fetch the start of a file again and again.
+- `Assets::release_file` ends a download in the browser that is under way. It ran on unseen, so more than two secondary
+  downloads could compete at once.
+- `Assets::release_file` frees the bytes inside the path of a file from `defer_file` that has not started. They stayed in
+  memory until its pack opened.
+- In the browser, a pack or a `.glb` may have a query in its address, such as `level.zpak?v=7`. The pack was read as a
+  `.glb` and failed.
+
 ## [0.3.29] - 2026-12-26
 
 One fix for the start of a game.
