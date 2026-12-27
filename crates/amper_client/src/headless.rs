@@ -3498,6 +3498,73 @@ mod tests {
         Ok(())
     }
 
+    /// Asks once for a model ahead and notes whether the engine still waits for it.
+    #[cfg(target_os = "linux")]
+    struct AsksOnce {
+        id: ModelId,
+        ask: bool,
+        waits: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Game for AsksOnce {
+        fn simulate(&mut self, _: &mut SimCx<'_>) {}
+        fn present(&mut self, cx: &mut PresentCx<'_>) {
+            if std::mem::take(&mut self.ask) {
+                cx.render.upload_model(self.id);
+            }
+            self.waits = cx.render.preparing();
+        }
+        fn ui(&mut self, _: &mut UiCx<'_>) {}
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_released_model_whose_file_is_gone_leaves_the_upload_queue() -> Result<(), Error> {
+        use crate::shell::gpu::{OFFSCREEN_FORMAT, Renderer};
+
+        let file = std::env::temp_dir().join(format!("amper-gone-{}.zpak", std::process::id()));
+        let pack = assets::write_zpak(&still(scene_model()), 16, &assets::RustBlockEncoder)?;
+        std::fs::write(&file, pack)?;
+        let mut client = Headless::new(
+            HeadlessConfig {
+                gpu: Gpu::Lavapipe,
+                size: [32, 16],
+                ..Default::default()
+            },
+            |cx| {
+                let source = DataPath::new(&file);
+                let id = cx.assets.request_path(source, None, false)?;
+                wait_for_test_models(cx.assets, &[id])?;
+                Ok(AsksOnce {
+                    id,
+                    ask: true,
+                    waits: false,
+                })
+            },
+        )?;
+        client.step(2);
+        let id = client.game().id;
+        assert!(!client.game().waits && client.assets().pixels_released(id));
+
+        // A new renderer needs the pixels again.
+        std::fs::remove_file(&file)?;
+        let (target, renderer) = client.target.as_mut().expect("real GPU");
+        *renderer = Renderer::new(&target.gpu, OFFSCREEN_FORMAT, client.runtime.render_setup())?;
+        client.game().ask = true;
+        client.step(1);
+        assert!(client.game().waits);
+        // wall-clock: the loader thread answers on its own time
+        let started = std::time::Instant::now();
+        while client.game().waits && started.elapsed() < std::time::Duration::from_secs(10) {
+            client.step(1);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(client.assets().error(id).is_some());
+        assert!(!client.game().waits, "a still menu would never save power");
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_model_that_cannot_upload_takes_no_turn_from_one_that_can() -> Result<(), Error> {

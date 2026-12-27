@@ -2672,7 +2672,10 @@ impl Renderer {
             let revision = assets.revision(id);
             if self.models.current(assets, id, revision).is_some()
                 || assets.requested_revision(id).is_none()
-                || revision.is_some_and(|revision| self.failed_models.get(&id.0) == Some(&revision))
+                || revision.is_some_and(|revision| {
+                    self.failed_models.get(&id.0) == Some(&revision)
+                        || self.gave_up(assets, id, revision)
+                })
                 || (revision.is_none() && assets.error(id).is_some())
             {
                 continue;
@@ -3246,6 +3249,15 @@ impl Renderer {
                 .insert(key, VariantBindings { revisions, groups });
         }
         Ok(Some(id))
+    }
+
+    /// Whether the released pixels of this revision could not be loaded again, however often
+    /// they were asked for.
+    fn gave_up(&self, assets: &Assets, id: ModelId, revision: u64) -> bool {
+        assets.pixels_released(id)
+            && self.reload_attempts.get(&id.0) == Some(&(revision, MAX_RELOAD_ATTEMPTS))
+            && !self.requested_reloads.contains_key(&id.0)
+            && !self.stream_queued(id, revision)
     }
 
     /// Clears a reload request that failed so the released model is asked for again.
