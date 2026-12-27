@@ -65,6 +65,7 @@ pub fn run_android<G: Game>(
     use winit::platform::android::EventLoopBuilderExtAndroid;
 
     if let Some(path) = app.internal_data_path() {
+        crate::settings::drop_backed_up_cache(&path, config.settings_key);
         let _ = crate::app::ANDROID_FILES_DIR.set(path);
     }
     let mut builder = EventLoop::with_user_event();
@@ -195,6 +196,8 @@ where
         live: None,
         health: None,
         focused: true,
+        #[cfg(not(target_arch = "wasm32"))]
+        missed_focus: None,
         occluded: false,
         #[cfg(not(target_arch = "wasm32"))]
         window_status: WindowStatus::default(),
@@ -1366,6 +1369,9 @@ struct App<G, F> {
     /// Outlives a start that fails and drops its surface.
     health: Option<super::gpu::DeviceHealth>,
     focused: bool,
+    /// The focus that changed while the live game was in the background. The resume tells it.
+    #[cfg(not(target_arch = "wasm32"))]
+    missed_focus: Option<bool>,
     occluded: bool,
     #[cfg(not(target_arch = "wasm32"))]
     window_status: WindowStatus,
@@ -1932,6 +1938,16 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             live.runtime
                 .intro_audio_focus(focused, live.surface.playing());
             live.runtime.shell_event(ShellEvent::Focused(focused));
+        }
+    }
+
+    /// Takes a focus change that comes while the app is away, on Android even without a window.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn focus_while_away(&mut self, focused: bool) {
+        if self.lifecycle.is_suspended() {
+            self.missed_focus = Some(focused);
+        } else {
+            self.set_focused(focused);
         }
     }
 
@@ -2818,8 +2834,13 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let resumed = {
             let live = self.live.as_mut().expect("live");
             live.window = Arc::clone(&window);
-            #[cfg(target_os = "ios")]
-            live.runtime.window_event(&WindowEvent::Focused(true));
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let focused = self.missed_focus.unwrap_or(self.focused);
+                live.runtime.window_event(&WindowEvent::Focused(focused));
+                // Before the sound comes back, not with the next frame.
+                live.runtime.apply_audio_focus(focused);
+            }
             self.lifecycle.resume(live)
         };
         #[cfg(target_os = "ios")]
@@ -2829,6 +2850,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         }
         match resumed {
             Ok(_) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(focused) = self.missed_focus.take()
+                    && focused != self.focused
+                {
+                    self.set_focused(focused);
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(live) = &mut self.live {
                     live.menu_visibility(self.occluded || self.window_status.minimized);
@@ -2922,6 +2949,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             if let Err(error) = started.surface.restore(window) {
                 self.fail(event_loop, error);
             } else {
+                started.runtime.set_audio_suspended(false);
+                started.runtime.game_resumed();
                 window.request_redraw();
             }
             return;
@@ -3057,7 +3086,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 self.window = None;
             }
         } else {
-            // Startup has not built the game yet. A native platform that takes the window away
+            // The game does not draw yet. A native platform that takes the window away
             // never lets the half-made surface be used, so drop the request and make it again
             // for the window that comes back. The browser's canvas survives, so its pending
             // surface is left alone.
@@ -3065,6 +3094,16 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             {
                 if let Some(started) = &mut self.started {
                     started.surface.stop_presenting(!cfg!(target_os = "ios"));
+                    // The game runs since its init, so it hears of this, but once.
+                    if self.surface_requested {
+                        started.runtime.set_audio_suspended(true);
+                        started.runtime.game_suspended();
+                        save_if_asked(
+                            &mut started.runtime,
+                            &started.confirmed,
+                            self.config.settings_key,
+                        );
+                    }
                 }
                 #[cfg(not(target_os = "ios"))]
                 {
@@ -3109,6 +3148,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
     ) {
         if self.lifecycle.is_stopped() {
             return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let WindowEvent::Focused(focused) = event
+            && (self.lifecycle.is_suspended() || self.window.is_none())
+        {
+            self.focus_while_away(focused);
         }
         let Some(window) = self
             .window
@@ -3388,7 +3433,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         }
         self.remember_place(false);
         #[cfg(all(test, target_os = "linux"))]
-        if self.live.is_some() && !event_loop.exiting() {
+        if (self.live.is_some() || menu_tests::starting()) && !event_loop.exiting() {
             menu_tests::drive(self, event_loop);
         }
     }

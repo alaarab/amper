@@ -36,6 +36,8 @@ enum Case {
     HiddenFxc,
     Minimize,
     SuspendSave,
+    SuspendStart,
+    SuspendFocus,
 }
 
 thread_local! {
@@ -55,10 +57,17 @@ thread_local! {
     static WARMING: Cell<bool> = const { Cell::new(false) };
     static SAVE: Cell<bool> = const { Cell::new(false) };
     static SUSPENDS: Cell<u64> = const { Cell::new(0) };
+    static RESUMES: Cell<u64> = const { Cell::new(0) };
+    static TOLD: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 pub(super) fn hidden_until_present() -> bool {
     CASE.get() == Some(Case::HiddenFxc) && !STARTED.get()
+}
+
+/// Whether the case acts before the game is live.
+pub(super) fn starting() -> bool {
+    CASE.get() == Some(Case::SuspendStart)
 }
 
 // Acquire after the callback so it can inject Outdated on exactly the first
@@ -120,6 +129,9 @@ impl Game for Probe {
         }
     }
     fn shell_event(&mut self, event: &ShellEvent, cx: &mut crate::app::ShellCx<'_>) {
+        if let ShellEvent::Focused(focused) = event {
+            TOLD.set(Some(*focused));
+        }
         if matches!(
             CASE.get(),
             Some(Case::FifoPreset | Case::EncodeDeadline | Case::EncodeLoss)
@@ -132,13 +144,16 @@ impl Game for Probe {
         }
     }
     fn suspended(&mut self, cx: &mut crate::app::ShellCx<'_>) {
-        if CASE.get() == Some(Case::SuspendSave) {
+        if matches!(CASE.get(), Some(Case::SuspendSave | Case::SuspendStart)) {
             SUSPENDS.set(SUSPENDS.get() + 1);
             cx.settings
                 .game
                 .insert("suspends".into(), SUSPENDS.get().into());
             cx.shell.save_settings = SAVE.get();
         }
+    }
+    fn resumed(&mut self, _: &mut crate::app::ShellCx<'_>) {
+        RESUMES.set(RESUMES.get() + 1);
     }
     fn allow_close(&mut self) -> bool {
         CLOSE.set(CLOSE.get() + 1);
@@ -172,6 +187,70 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
     let Some(case) = CASE.get() else { return };
     let window = app.window.clone().unwrap();
     let event = |app: &mut App<G, F>, e| app.window_event(events, window.id(), e);
+    if case == Case::SuspendStart {
+        let silent = |app: &mut App<G, F>| {
+            let started = app.started.as_mut().expect("the renderer still builds");
+            started.runtime.audio_mut().is_suspended()
+        };
+        if app.started.is_none() {
+            assert!(app.live.is_none(), "the game was live before the suspend");
+            return;
+        }
+        assert!(!silent(app));
+        SAVE.set(true);
+        app.suspended(events);
+        app.suspended(events);
+        assert!(silent(app), "music from init plays on in the background");
+        // Android has no window here, and can say so before the next one comes.
+        let held = app.window.take();
+        event(app, WindowEvent::Focused(false));
+        assert!(!app.focused);
+        event(app, WindowEvent::Focused(true));
+        assert!(app.focused);
+        app.window = held;
+        assert_eq!((SUSPENDS.get(), RESUMES.get()), (1, 0));
+        let saved = crate::settings::Settings::load("amper_menu_surface_test").unwrap();
+        assert_eq!(saved.game["suspends"], 1);
+        app.resumed(events);
+        app.resumed(events);
+        assert!(!silent(app));
+        assert_eq!((SUSPENDS.get(), RESUMES.get()), (1, 1));
+        EXERCISED.set(true);
+        events.exit();
+        return;
+    }
+    if case == Case::SuspendFocus {
+        let touches = |app: &mut App<G, F>, id| {
+            let input = &mut app.live.as_mut().unwrap().runtime.input;
+            input.queue_touch(id, crate::input::TouchPhase::Started, glam::Vec2::splat(9.));
+            input.touches().count()
+        };
+        let heard = |app: &App<G, F>| app.live.as_ref().unwrap().runtime.audio_focused;
+        event(app, WindowEvent::Focused(false));
+        // As the next frame does.
+        let live = app.live.as_mut().unwrap();
+        live.runtime.apply_audio_focus(false);
+        app.suspended(events);
+        let held = app.window.take();
+        event(app, WindowEvent::Focused(true));
+        app.window = held;
+        app.resumed(events);
+        assert!(heard(app), "the sound waits for a frame");
+        assert!(app.focused, "input and sound stay off");
+        assert_eq!(TOLD.get(), Some(true));
+        assert_eq!(touches(app, 1), 1);
+
+        app.suspended(events);
+        event(app, WindowEvent::Focused(false));
+        app.resumed(events);
+        assert!(!app.focused);
+        assert!(!heard(app), "sound without the focus");
+        assert_eq!(TOLD.get(), Some(false));
+        assert_eq!(touches(app, 2), 0, "input without the focus");
+        EXERCISED.set(true);
+        events.exit();
+        return;
+    }
     let stage = app.live.as_ref().unwrap().startup.stage();
     if case == Case::LiveLights {
         let live = app.live.as_mut().unwrap();
@@ -658,6 +737,8 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         | Case::PendingRecovery
         | Case::VfxDeadline
         | Case::SuspendSave
+        | Case::SuspendStart
+        | Case::SuspendFocus
         | Case::VfxClose => unreachable!(),
         Case::CloseA | Case::CloseB => {
             event(app, WindowEvent::CloseRequested);
@@ -880,7 +961,9 @@ fn run_case(case: Case) {
             ..Default::default()
         },
         |cx| {
-            cx.menu_first();
+            if !starting() {
+                cx.menu_first();
+            }
             if matches!(
                 CASE.get(),
                 Some(Case::FifoPreset | Case::EncodeDeadline | Case::EncodeLoss)
@@ -971,6 +1054,14 @@ fn stage_a_timeout_and_outdated_exclude_occlusion_and_suspend() {
 #[test]
 fn a_suspend_saves_before_it_returns() {
     run_case(Case::SuspendSave)
+}
+#[test]
+fn a_suspend_while_the_renderer_builds_silences_the_game() {
+    run_case(Case::SuspendStart);
+}
+#[test]
+fn a_focus_change_in_the_background_holds_after_the_resume() {
+    run_case(Case::SuspendFocus);
 }
 #[test]
 fn stage_a_close_veto_then_allow() {

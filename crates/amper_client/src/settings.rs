@@ -1297,8 +1297,9 @@ pub fn config_dir() -> Option<std::path::PathBuf> {
     dirs::config_dir()
 }
 
-/// The folder for caches, logs and other machine-local player files: `local` under
-/// [`PROFILE_DIR_ENV`] when it is set, otherwise the platform local data folder.
+/// The folder for logs and other machine-local player files: `local` under
+/// [`PROFILE_DIR_ENV`] when it is set, otherwise the platform local data folder. On iOS and
+/// Android that folder is in the player's backup. Put what can be made again in [`cache_dir`].
 /// Games should use this, not `dirs::data_local_dir`, for their own files.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn data_local_dir() -> Option<std::path::PathBuf> {
@@ -1309,6 +1310,51 @@ pub fn data_local_dir() -> Option<std::path::PathBuf> {
     return crate::app::ANDROID_FILES_DIR.get().cloned();
     #[cfg(not(target_os = "android"))]
     dirs::data_local_dir()
+}
+
+/// The folder for files the engine or a game can make again, such as the pipeline cache. On iOS
+/// it is the app's `Library/Caches`, which the system may empty. On Android it is the app's
+/// private storage outside the player's backup: Android backs up nothing at all when the files in
+/// the backup come to more than 25 MB, so a large cache beside the saves would keep them out as
+/// well. Elsewhere it is [`data_local_dir`]. The folder may not exist yet.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn cache_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = profile_dir("local") {
+        return Some(dir);
+    }
+    #[cfg(target_os = "android")]
+    return crate::app::ANDROID_FILES_DIR
+        .get()
+        .map(|files| beside_backup(files));
+    #[cfg(target_os = "ios")]
+    return dirs::cache_dir();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    data_local_dir()
+}
+
+/// Deletes the pipeline cache from `files`, the player's backup, where it lay up to 0.3.29.
+#[cfg(target_os = "android")]
+pub(crate) fn drop_backed_up_cache(files: &std::path::Path, key: &str) {
+    if let Some(cache) = backed_up_cache(files, key, profile_dir("local").is_some()) {
+        let _ = std::fs::remove_dir_all(cache);
+    }
+}
+
+/// None with a `profile` of its own, since the player's files stay untouched then.
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+fn backed_up_cache(
+    files: &std::path::Path,
+    key: &str,
+    profile: bool,
+) -> Option<std::path::PathBuf> {
+    let key = valid_key(key).ok().filter(|_| !profile)?;
+    Some(files.join(key).join("pipeline-cache"))
+}
+
+/// What Android's `Context.getNoBackupFilesDir` names, from what `getFilesDir` does.
+#[cfg(any(test, target_os = "android"))]
+fn beside_backup(files: &std::path::Path) -> std::path::PathBuf {
+    files.with_file_name("no_backup")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1463,6 +1509,26 @@ fn write(key: &str, value: &str) -> Result<(), Error> {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    #[test]
+    fn android_caches_stay_out_of_the_players_backup() {
+        let files = std::path::Path::new("/data/user/0/org.example.game/files");
+        assert_eq!(
+            beside_backup(files),
+            std::path::Path::new("/data/user/0/org.example.game/no_backup")
+        );
+    }
+
+    #[test]
+    fn a_throwaway_profile_leaves_the_players_old_cache_alone() {
+        let files = std::path::Path::new("/data/user/0/org.example.game/files");
+        assert_eq!(
+            backed_up_cache(files, "game", false),
+            Some(files.join("game").join("pipeline-cache"))
+        );
+        assert_eq!(backed_up_cache(files, "game", true), None);
+        assert_eq!(backed_up_cache(files, "../other", false), None);
+    }
+
     #[test]
     fn game_display_validation_and_save_keep_the_released_ceiling() -> Result<(), Error> {
         let mut settings = Settings::default();

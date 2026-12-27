@@ -4,7 +4,10 @@
 
 use super::{
     OFFSET_QUERY, TransportKind,
-    client::{dev_pin_tls, parse_url, preferred, remember, wt_client, wt_connect, wt_failure},
+    client::{
+        certificate_refused, dev_pin_tls, dial_tcp, parse_url, preferred, remember, wt_client,
+        wt_connect, wt_failure,
+    },
     fallback, header, nat64,
 };
 use crate::{
@@ -12,11 +15,14 @@ use crate::{
     transport::DialFailure,
 };
 use rustls::{CertificateError, pki_types::ServerName};
-use std::{fmt, io, sync::Arc};
+use std::{
+    fmt, io,
+    sync::{Arc, mpsc},
+    thread,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    time::{Duration, timeout},
+    time::{Duration, Instant, timeout},
 };
 use tokio_rustls::TlsConnector;
 use web_transport_quinn::{ClientError, ConnectError, Session};
@@ -152,6 +158,53 @@ pub fn fetch_status(authority: &str, pin: [u8; 32]) -> Result<ServerStatus, Fetc
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error).into())
 }
 
+/// Runs `request` to its end while the calling thread waits and writes the body to `sink`. The
+/// request has a thread of its own, because the caller's can already be running a runtime, and
+/// that would not start another.
+fn wait(
+    sink: &mut dyn io::Write,
+    request: impl AsyncFnOnce(&mut dyn io::Write) -> Result<u64, FetchError> + Send,
+) -> Result<u64, FetchError> {
+    let (parts, body) = mpsc::sync_channel(0);
+    let (replies, written) = mpsc::channel();
+    // The scope owns both ends here: a `sink` that panics drops them, and the request ends.
+    thread::scope(move |scope| {
+        let worker = thread::Builder::new()
+            .name("amper-net-fetch".into())
+            .spawn_scoped(scope, move || {
+                super::runtime()?.block_on(request(&mut Relay { parts, written }))
+            })?;
+        for part in body {
+            let part: Vec<u8> = part;
+            if replies.send(sink.write_all(&part)).is_err() {
+                break;
+            }
+        }
+        worker
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the request's thread panicked").into()))
+    })
+}
+
+/// Hands each part of a body to the thread in [wait] and waits until it is written.
+struct Relay {
+    parts: mpsc::SyncSender<Vec<u8>>,
+    written: mpsc::Receiver<io::Result<()>>,
+}
+
+impl io::Write for Relay {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let gone = || io::Error::from(io::ErrorKind::BrokenPipe);
+        self.parts.send(buf.to_vec()).map_err(|_| gone())?;
+        self.written.recv().map_err(|_| gone())??;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Drops the first `skip` bytes: the part of a whole answer the caller already has.
 struct Rest<'a> {
     sink: &'a mut dyn io::Write,
@@ -251,11 +304,12 @@ fn session_get(
 ) -> Result<u64, FetchError> {
     check_path(path)?;
     check_agent(authority)?;
-    super::runtime()?.block_on(async {
+    wait(sink, async |sink| {
         let client = wt_client(Some(pin)).map_err(|error| io::Error::other(error.to_string()))?;
         let url = parse_url(&format!("https://{authority}{path}"), |request| request.url)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server address"))?;
-        let (_client, session) = timeout(CONNECT, wt_connect(client, Some(pin), url))
+        let until = Instant::now() + CONNECT;
+        let (_client, session) = timeout(CONNECT, wt_connect(client, Some(pin), url, until))
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
             .map_err(session_refused)?;
@@ -357,7 +411,9 @@ fn https_get_from(
 ) -> Result<u64, FetchError> {
     check_path(path)?;
     check_agent(authority)?;
-    super::runtime()?.block_on(get(authority, pin, path, offset, limit, sink))
+    wait(sink, async |sink| {
+        get(authority, pin, path, offset, limit, sink).await
+    })
 }
 
 async fn get(
@@ -375,10 +431,13 @@ async fn get(
     let port = port.parse().map_err(|_| bad_address())?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let name = ServerName::try_from(host.to_owned()).map_err(|_| bad_address())?;
+    let until = Instant::now() + CONNECT;
     let connect = async {
-        let tcp = TcpStream::connect(nat64::lookup(host, port).await?.as_slice()).await?;
-        tcp.set_nodelay(true)?;
-        TlsConnector::from(Arc::new(tls)).connect(name, tcp).await
+        let addresses = nat64::lookup(host, port).await?;
+        let connector = TlsConnector::from(Arc::new(tls));
+        let open = move |tcp| connector.connect(name.clone(), tcp);
+        let same = std::convert::identity;
+        dial_tcp(&addresses, until, open, same, certificate_refused).await
     };
     let mut stream = timeout(CONNECT, connect)
         .await

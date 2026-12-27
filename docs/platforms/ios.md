@@ -154,7 +154,9 @@ foreground allows another set of retries.
 Name servers by hostname where you can. The native transport resolves a
 hostname through the system resolver, which on an IPv6-only network returns
 NAT64 addresses for an IPv4-only server, and binds its socket to the family of
-the address it dials.
+the address it dials. When a name has several addresses, the next one is dialled
+beside the last after a quarter of a second without an answer, or sooner when
+there are many, on both transports, with IPv6 and IPv4 addresses in turn, so an IPv6 address that leads nowhere does not hide an IPv4 one.
 
 Match connections and `amper_net` downloads also reach a server given as an
 IPv4 literal there, such as the second address of `set_fallback_host`. Without
@@ -193,6 +195,9 @@ another event.
 
 `settings::config_dir()` and `settings::data_local_dir()` are both the app
 container's `Library/Application Support`, which iOS backs up. Settings go there.
+Files you can make again belong in `settings::cache_dir()`, the container's
+`Library/Caches`: iOS does not back it up and may empty it. None of the folders
+need exist on a first start, so create them before you write.
 Put saves there too: give `amper_save::Slots::open` a folder under `config_dir()`,
 since it writes wherever it is told. The engine writes no pipeline cache on iOS,
 because Metal keeps its own.

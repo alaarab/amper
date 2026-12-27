@@ -21,7 +21,29 @@ pub(super) async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>>
     if !gateway.is_empty() {
         return Ok(gateway);
     }
-    Ok(lookup_host((host, port)).await?.collect())
+    #[cfg(test)]
+    if let Some(addresses) = tests::named(host, port) {
+        return Ok(in_turn(addresses));
+    }
+    Ok(in_turn(lookup_host((host, port)).await?.collect()))
+}
+
+/// IPv6 and IPv4 addresses in turn, each in the resolver's order, so that several addresses of a
+/// family that leads nowhere do not come before the first of the other.
+fn in_turn(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let Some(first) = addresses.first().map(SocketAddr::is_ipv6) else {
+        return addresses;
+    };
+    let (same, other): (Vec<_>, Vec<_>) = addresses
+        .into_iter()
+        .partition(|address| address.is_ipv6() == first);
+    let (mut same, mut other) = (same.into_iter(), other.into_iter());
+    let mut turns = Vec::with_capacity(same.len() + other.len());
+    while same.len() + other.len() > 0 {
+        turns.extend(same.next());
+        turns.extend(other.next());
+    }
+    turns
 }
 
 /// The gateway's addresses for `host`. Empty for anything but an IPv4 literal, on every
@@ -129,6 +151,33 @@ pub(super) mod tests {
     /// Leaves `ip` without an IPv4 route, on a network whose resolver gives these answers.
     pub(in super::super) fn behind_gateway(ip: Ipv4Addr, answers: Vec<Ipv6Addr>) {
         GATEWAYS.lock().unwrap().insert(ip, answers);
+    }
+
+    /// What the resolver says for a name and port, where a test decides it.
+    static NAMES: Mutex<BTreeMap<(String, u16), Vec<SocketAddr>>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn named(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+        NAMES.lock().unwrap().get(&(host.to_owned(), port)).cloned()
+    }
+
+    /// Gives `localhost` these addresses under a port of its own, since tests that run side by side
+    /// can have the same one for TCP and UDP. Returns the authority to dial.
+    pub(in super::super) fn localhost_at(addresses: Vec<SocketAddr>) -> String {
+        let mut names = NAMES.lock().unwrap();
+        let port = u16::try_from(names.len() + 1).unwrap();
+        names.insert(("localhost".to_owned(), port), addresses);
+        format!("localhost:{port}")
+    }
+
+    #[test]
+    fn the_families_are_dialled_in_turn() {
+        let at = |text: &str| text.parse::<SocketAddr>().unwrap();
+        let [a, b, c] = ["[2001:db8::1]:1", "[2001:db8::2]:1", "[2001:db8::3]:1"].map(at);
+        let [x, y] = ["192.0.2.1:1", "192.0.2.2:1"].map(at);
+        assert_eq!(in_turn(vec![a, b, c, x, y]), [a, x, b, y, c]);
+        assert_eq!(in_turn(vec![x, a, b]), [x, a, b]);
+        assert_eq!(in_turn(vec![y, x]), [y, x]);
+        assert!(in_turn(Vec::new()).is_empty());
     }
 
     fn v6(text: &str) -> Ipv6Addr {

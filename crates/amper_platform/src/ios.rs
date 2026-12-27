@@ -29,10 +29,8 @@ mod scene {
     use std::cell::RefCell;
 
     thread_local! {
-        /// The connected window scene, once UIKit has connected it.
-        static SCENE: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
-        /// Winit windows created before the scene connected.
-        static WAITING: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
+        /// The connected window scene and the winit windows, both on the main thread.
+        static STAGE: RefCell<super::Stage<Retained<AnyObject>>> = RefCell::default();
     }
 
     define_class!(
@@ -52,10 +50,10 @@ mod scene {
                 else {
                     return;
                 };
-                for window in WAITING.with_borrow_mut(std::mem::take) {
+                // Showing a window calls back into winit, so nothing stays borrowed.
+                for window in STAGE.with_borrow_mut(|stage| stage.connected(scene.clone())) {
                     show(&window, &scene);
                 }
-                SCENE.with_borrow_mut(|slot| *slot = Some(scene));
             }
         }
     );
@@ -134,10 +132,42 @@ mod scene {
                 let _: () = msg_send![view, setBackgroundColor: color];
             }
         }
-        match SCENE.with_borrow(Clone::clone) {
-            Some(scene) => show(&window, &scene),
-            None => WAITING.with_borrow_mut(|waiting| waiting.push(window)),
+        if let Some(scene) = STAGE.with_borrow_mut(|stage| stage.created(window.clone())) {
+            show(&window, &scene);
         }
+    }
+}
+
+/// The window scene and the windows that belong in it, whichever comes first.
+#[cfg(any(target_os = "ios", test))]
+struct Stage<T> {
+    scene: Option<T>,
+    windows: Vec<T>,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl<T> Default for Stage<T> {
+    fn default() -> Self {
+        Self {
+            scene: None,
+            windows: Vec::new(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl<T: Clone> Stage<T> {
+    /// UIKit connected `scene`. Returns the windows to show in it: all, since it can drop the
+    /// scene of an app in the background and connect another when the player comes back.
+    fn connected(&mut self, scene: T) -> Vec<T> {
+        self.scene = Some(scene);
+        self.windows.clone()
+    }
+
+    /// The app made `window`. Returns the scene to show it in, if one is connected.
+    fn created(&mut self, window: T) -> Option<T> {
+        self.windows.push(window);
+        self.scene.clone()
     }
 }
 
@@ -447,8 +477,8 @@ mod keyboard {
     use std::cell::Cell;
 
     thread_local! {
-        /// The top of the keyboard's last end frame, in points from the top of the screen.
-        static TOP: Cell<Option<f64>> = const { Cell::new(None) };
+        /// The keyboard's last end frame, in points on the screen.
+        static FRAME: Cell<Option<Rect>> = const { Cell::new(None) };
     }
 
     define_class!(
@@ -472,7 +502,7 @@ mod keyboard {
                     let value: Option<Retained<AnyObject>> = msg_send![&*info, objectForKey: &*key];
                     let Some(value) = value else { return };
                     let frame: Rect = msg_send![&*value, CGRectValue];
-                    TOP.set(Some(frame.origin.y));
+                    FRAME.set(Some(frame));
                 }
             }
         }
@@ -499,7 +529,9 @@ mod keyboard {
 
     /// How many points of a window `height` points tall the keyboard covers.
     pub(super) fn covered(height: f64) -> f32 {
-        TOP.get().map_or(0., |top| (height - top).clamp(0., height)) as f32
+        FRAME.get().map_or(0., |frame| {
+            super::keyboard_cover(frame.origin.y, frame.size.height, height)
+        })
     }
 }
 
@@ -913,6 +945,17 @@ fn turned([top, right, bottom, left]: [f32; 4], [width, height]: [f64; 2]) -> [f
     }
 }
 
+/// How many points of a window `window` points tall a keyboard with this frame covers. Only one
+/// at the bottom edge counts. While it floats on an iPad, and when it goes without its sliding
+/// animation (Prefer Cross-Fade Transitions), UIKit reports an empty frame at the top instead.
+#[cfg(any(test, target_os = "ios"))]
+fn keyboard_cover(top: f64, height: f64, window: f64) -> f32 {
+    if height <= 0. || top + height < window - 1. {
+        return 0.;
+    }
+    (window - top).clamp(0., window) as f32
+}
+
 fn insets(full: [u32; 2], safe: [u32; 2], offset: [i32; 2], scale: f32) -> [f32; 4] {
     let axis = |i: usize| {
         let gap = full[i].saturating_sub(safe[i]);
@@ -952,6 +995,31 @@ mod tests {
         let bar = [20., 0., 0., 0.];
         assert_eq!(turned(bar, sideways), bar);
         assert_eq!(turned([0.; 4], sideways), [0.; 4]);
+    }
+
+    #[test]
+    fn only_a_keyboard_at_the_bottom_takes_room() {
+        assert_eq!(keyboard_cover(620., 336., 956.), 336.);
+        assert_eq!(keyboard_cover(956., 336., 956.), 0., "put away");
+        // Without the sliding animation (Prefer Cross-Fade Transitions) and while it floats on an
+        // iPad, UIKit reports an empty frame at the top.
+        assert_eq!(keyboard_cover(0., 0., 956.), 0., "nothing is covered");
+        assert_eq!(keyboard_cover(300., 250., 1024.), 0., "floating");
+        // The bar over a hardware keyboard reaches below the screen.
+        assert_eq!(keyboard_cover(969., 400., 1024.), 55.);
+    }
+
+    #[test]
+    fn a_scene_connected_again_gets_the_window_back() {
+        let mut stage = Stage::default();
+        assert_eq!(stage.created("window"), None);
+        assert_eq!(stage.connected("scene"), ["window"]);
+        // UIKit drops the scene of an app in the background and connects another later.
+        assert_eq!(stage.connected("next scene"), ["window"]);
+        let mut stage = Stage::default();
+        assert!(stage.connected("scene").is_empty());
+        assert_eq!(stage.created("window"), Some("scene"));
+        assert_eq!(stage.connected("next scene"), ["window"]);
     }
 
     #[test]

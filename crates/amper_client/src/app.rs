@@ -839,7 +839,7 @@ pub(crate) struct Runtime<G> {
     platform: Box<dyn Platform>,
     pub cursor_images: CursorImages,
     visible: bool,
-    audio_focused: bool,
+    pub(crate) audio_focused: bool,
     platform_events: Vec<PlatformEvent>,
     scene: Scene,
     targets: BTreeMap<TargetId, TargetSubmission>,
@@ -1867,11 +1867,15 @@ impl<G: Game> Runtime<G> {
     /// Tells the game the app is going to the background. The shell has already released the
     /// surface and stopped the clock, so this must not expect to draw.
     pub(crate) fn game_suspended(&mut self) {
+        // The platform can take the window without an end for the touches and keys held on it.
+        self.input.set_gameplay_suspended(true);
         self.shell_callback(|game, cx| game.suspended(cx));
     }
 
     /// Tells the game the app is in the foreground again, after the surface and audio came back.
     pub(crate) fn game_resumed(&mut self) {
+        self.input
+            .set_gameplay_suspended(self.platform.overlay_active());
         self.shell_callback(|game, cx| game.resumed(cx));
     }
 
@@ -2995,6 +2999,33 @@ mod tests {
         runtime.memory_warning();
         assert!(runtime.take_save_request());
         assert_eq!((runtime.game.suspended, runtime.game.resumed), (0, 0));
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_suspend_lets_go_of_a_finger_that_never_lifts() -> Result<(), Error> {
+        use crate::input::TouchPhase;
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| Ok(TestGame::default()),
+        )?;
+        let down = |runtime: &mut Runtime<TestGame>, id| {
+            let at = crate::glam::Vec2::splat(9.);
+            runtime.input.queue_touch(id, TouchPhase::Started, at);
+        };
+        down(&mut runtime, 1);
+        assert_eq!(runtime.input.touches().count(), 1);
+        runtime.game_suspended();
+        assert_eq!(runtime.input.touches().count(), 0, "still held");
+        runtime.game_resumed();
+        // Before the first frame.
+        down(&mut runtime, 2);
+        assert_eq!(runtime.input.touches().count(), 1);
         Ok(())
     }
 
