@@ -119,9 +119,43 @@ fn the_final_view_holds_a_unit_that_came_on_the_last_step_into_a_full_table() {
 }
 
 #[test]
-fn an_explicit_finish_completes_the_view_sent_just_before_it() {
+fn a_finish_while_the_first_keyframe_is_under_way_is_announced() {
     let mut server = MemServer::for_attached_sessions();
-    let (conn, mut link) = server.connect();
+    let (conn, mut link) = server.connect_with(MAX_DATAGRAM, |packet| {
+        // The acknowledgement comes after the finish.
+        MemAction::DeliverAfter(if packet.direction == Direction::ToServer {
+            time(5)
+        } else {
+            Duration::ZERO
+        })
+    });
+    let mut game = authority(1, false, false);
+    game.replicator().flags = |_| SnapshotFlags::new().with_finished(true);
+    game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+    let mut player = session();
+    for step in 0..120 {
+        pump(&mut game, &mut server, &mut link, &mut player, step);
+        // Right after the step that sent the first keyframe.
+        if step == 0 {
+            game.finish();
+        }
+    }
+    assert_eq!(player.counters().keyframes, 1);
+    assert!(player.flags().finished);
+}
+
+#[test]
+fn an_explicit_finish_completes_the_view_sent_just_before_it() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let sent = std::sync::Arc::new(AtomicU32::new(0));
+    let count = sent.clone();
+    let mut server = MemServer::for_attached_sessions();
+    let (conn, mut link) = server.connect_with(MAX_DATAGRAM, move |packet| {
+        if packet.channel == Some(Channel::Keyframe) && packet.now >= time(u64::from(END)) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        MemAction::DeliverAfter(Duration::ZERO)
+    });
     let mut game = authority(1, false, true);
     game.replicator().relief = Some(END);
     game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
@@ -140,6 +174,8 @@ fn an_explicit_finish_completes_the_view_sent_just_before_it() {
         "{:?}",
         ids.collect::<Vec<_>>()
     );
+    // An acknowledgement cannot say which of the two views it is for.
+    assert_eq!(sent.load(Ordering::Relaxed), 4);
     assert_eq!(player.counters().malformed, 0);
 }
 

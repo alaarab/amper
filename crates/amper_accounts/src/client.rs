@@ -297,18 +297,19 @@ impl AccountService {
     /// the same one.
     pub async fn guest(&mut self) -> Result<Player, Error> {
         let mut spent = self.spent();
+        // Whether this call has made `new_guest` or asked about it.
+        let mut made_now = false;
         for _ in 0..GUEST_TRIES {
             let held = self.device.held();
-            // The file can be damaged or gone since it was written.
-            self.saved &= self
-                .token
-                .as_ref()
-                .is_some_and(|token| held.tokens.contains(token));
             let mut tokens: Vec<_> = self.token.iter().cloned().collect();
             tokens.extend(held.tokens.iter().chain(&self.unstored).cloned());
             if let Some(kept) = self.guest_among(tokens, &mut spent).await? {
                 let player = kept.player.clone();
-                let on_device = held.tokens.contains(&kept.token);
+                // Looked at again, because the service can take a while to answer.
+                let on_device = self.device.held().tokens.contains(&kept.token);
+                if self.token.as_ref() == Some(&kept.token) {
+                    self.saved &= on_device;
+                }
                 let stored = self.install(kept, &spent, None, !on_device);
                 return if on_device {
                     Ok(player)
@@ -319,7 +320,18 @@ impl AccountService {
             if held.unreadable {
                 return Err(Error::Storage);
             }
-            let session = match self.new_guest.clone() {
+            // One left by an earlier call may have ended since.
+            let new = match self.new_guest.take() {
+                Some(kept) if !made_now => {
+                    self.new_guest = Some(kept.clone());
+                    let current = self.ask(&kept.token, &mut spent).await?;
+                    self.new_guest = None;
+                    current
+                }
+                kept => kept,
+            };
+            made_now = true;
+            let session = match new {
                 Some(session) => session,
                 None => self.session("guests", false, ()).await?,
             };

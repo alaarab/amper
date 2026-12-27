@@ -153,8 +153,8 @@ pub struct ClientSession<
     clock: Clock,
     baselines: Baselines<View<R, P, NU, NX>>,
     latest_ack: Option<Ack>,
-    /// The sequence of the newest view that came as a keyframe.
-    last_keyframe: Option<u16>,
+    /// The sequence and tick of the newest view that came as a keyframe. Sequences come round again.
+    last_keyframe: Option<(u16, Tick)>,
     remote: Box<Remote<R, P, NU, NX>>,
     decode: Box<Decoded<R, P, NU, NX>>,
     bounds: Bounds,
@@ -711,7 +711,7 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
             // sequence, with what the snapshot had to leave out. If that was a keyframe too, the
             // two can change places on the way.
             let completes = (seq, tick) == (latest.seq, latest.tick)
-                && if self.last_keyframe == Some(seq) {
+                && if self.last_keyframe == Some((seq, tick)) {
                     self.decode.view.entity_count() > latest.view.entity_count()
                 } else {
                     !self.decode.view.same(&latest.view)
@@ -726,7 +726,7 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
         }
         self.baselines.clear();
         self.store(seq, tick);
-        self.last_keyframe = Some(seq);
+        self.last_keyframe = Some((seq, tick));
         self.counters.keyframes += 1;
         self.last_feedback_issue = Some(arrived);
         self.last_snapshot = self.last_snapshot.max(Some(arrived));

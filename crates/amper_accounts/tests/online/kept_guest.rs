@@ -379,6 +379,22 @@ async fn a_guest_whose_file_is_damaged_or_gone_is_stored_again() {
 }
 
 #[tokio::test]
+async fn a_guest_whose_file_is_damaged_while_the_service_answers_is_stored_again() {
+    let online = Online::start().await;
+    let mut client = online.client();
+    let guest = client.guest().await.unwrap();
+    let (current, _) = online.files().remove(0);
+    let (ready, go) = online.hold("/v1/sessions/resume");
+    let (again, ()) = tokio::join!(client.guest(), async {
+        ready.await.unwrap();
+        std::fs::write(&current, "damaged").unwrap();
+        go.send(()).unwrap();
+    });
+    assert_eq!(again.unwrap(), guest);
+    assert_eq!(online.client().guest().await.unwrap(), guest);
+}
+
+#[tokio::test]
 async fn a_new_guest_that_is_not_stored_is_not_played() {
     let online = Online::start().await;
     let mut client = online.client();
@@ -398,6 +414,10 @@ async fn a_new_guest_that_is_not_stored_is_not_played() {
         ));
     }
     std::fs::remove_dir(&lock).unwrap();
+    // The service has to know the guest still.
+    online.offline.store(true, Ordering::Relaxed);
+    assert!(matches!(client.guest().await, Err(ClientError::Transport)));
+    online.offline.store(false, Ordering::Relaxed);
     let guest = client.guest().await.unwrap();
     // The service made one guest for all three calls.
     assert_eq!(guest.account, first.account + 1);

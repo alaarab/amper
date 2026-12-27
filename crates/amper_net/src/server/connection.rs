@@ -482,6 +482,8 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
                 // An explicit finish followed a send for this very tick.
                 // A second sequence for the same tick would be malformed.
                 if peer.keyframe.is_some() && !self.units.waits() && !self.effects.waits() {
+                    // The keyframe under way already is the final view.
+                    peer.final_view = true;
                     return;
                 }
                 peer.next = peer.next.wrapping_sub(1);
