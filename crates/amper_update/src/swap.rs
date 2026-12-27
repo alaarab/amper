@@ -12,7 +12,8 @@
 //! Everything here runs under one lock file that is never renamed or deleted ([lock]).
 
 use crate::{
-    LOCAL_MANIFEST, Manifest, NEW_SUFFIX, OLD_SUFFIX, Plan, STAGING_DIR, hash_file,
+    FileEntry, KEPT_SUFFIX, LOCAL_MANIFEST, Manifest, NEW_SUFFIX, OLD_SUFFIX, Plan, STAGING_DIR,
+    hash_file,
     manifest::{hex, invalid},
     relaunch, safe_path, updates_off,
 };
@@ -22,7 +23,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{self, File, TryLockError},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
@@ -144,7 +145,11 @@ impl Swap {
         step: Step,
     ) -> io::Result<Self> {
         let is_program = |path: &str| program.is_some_and(|p| path.eq_ignore_ascii_case(p));
-        if plan.removed.iter().any(|path| is_program(path)) {
+        let renamed = match program {
+            Some(program) => program_renamed(dir, release, program)?,
+            None => false,
+        };
+        if renamed || plan.removed.iter().any(|path| is_program(path)) {
             return Err(invalid(
                 "the release does not contain the program that is running",
             ));
@@ -157,8 +162,8 @@ impl Swap {
             // A copy left by an update before this one must not pass for this one's backup.
             step()?;
             let old = old_path(&target);
-            if remove(&old).is_err() {
-                // It may be in use, or a directory.
+            if !keep_directory(&old, &target) && remove(&old).is_err() {
+                // It may be in use.
                 move_away(&old, &target)?;
             }
             files.push(Placed {
@@ -260,6 +265,7 @@ impl Swap {
                 step()?;
                 fs::create_dir_all(parent)?;
             }
+            let starts = is_startable(&staged)?;
             if file.replaces {
                 // The new copy keeps the permissions of the file it replaces: an executable
                 // stays one.
@@ -278,6 +284,9 @@ impl Swap {
                         patient(|| fs::rename(&target, &old))?;
                     }
                 }
+            }
+            if starts {
+                let_start(&staged)?;
             }
             if n + 1 == self.journal.files.len() {
                 // The last one says that the others are there.
@@ -341,21 +350,29 @@ impl Swap {
         Ok(Recovered::Finished)
     }
 
-    /// Deletes the files the new release dropped, records it and closes the journal.
+    /// Records the new release, deletes the files it dropped and closes the journal.
     pub(crate) fn finish(self, dir: &Path, step: Step) -> io::Result<()> {
         for parent in self.journal.replaced_parents(dir)? {
             step()?;
             remove(&old_path(&parent))?;
         }
-        for path in self
-            .journal
-            .removed
-            .iter()
-            .filter_map(|path| safe_path(path))
-        {
-            step()?;
-            let _ = remove(&dir.join(&path));
-            remove_empty_parents(dir, &path);
+        for file in &self.journal.files {
+            let target = target(dir, &file.path)?;
+            let old = old_path(&target);
+            if is_directory(&old) {
+                // The files of the old release go; what is left is the player's.
+                for path in self.journal.removed.iter().filter_map(|path| {
+                    let (parent, rest) = path.split_at_checked(file.path.len())?;
+                    let same = parent == file.path
+                        || cfg!(windows) && parent.eq_ignore_ascii_case(&file.path);
+                    rest.strip_prefix('/').filter(|_| same)
+                }) {
+                    step()?;
+                    delete_dropped(&old, path);
+                }
+                step()?;
+                keep_directory(&old, &target);
+            }
         }
         let temp = dir.join(LOCAL_TEMP);
         step()?;
@@ -363,6 +380,12 @@ impl Swap {
         step()?;
         put(&temp, &dir.join(LOCAL_MANIFEST))?;
         sync_dir(dir);
+        // Only now: a full disk can stop the lines above at every start, and the game runs
+        // meanwhile. A file the player made under a dropped name would be deleted by the next try.
+        for path in &self.journal.removed {
+            step()?;
+            delete_dropped(dir, path);
+        }
         step()?;
         close(dir)
     }
@@ -615,7 +638,7 @@ pub(crate) fn refused(dir: &Path, release: &Manifest) -> bool {
 }
 
 /// The same for one release from every server: they fill in their own pins and regions.
-fn release_id(release: &Manifest) -> String {
+pub(crate) fn release_id(release: &Manifest) -> String {
     let mut release = release.clone();
     release.pins.clear();
     release.regions.clear();
@@ -630,6 +653,15 @@ pub(crate) fn undo_waiting(dir: &Path) -> io::Result<Recovered> {
         Repair::Done(done) => Ok(done),
         Repair::HandOver(_) => unreachable!("no program to hand over from"),
     }
+}
+
+/// The [release_id] of the release whose program waits beside the running one for it to close.
+pub(crate) fn waiting_release(dir: &Path) -> io::Result<Option<String>> {
+    let Some(swap) = Swap::open(dir)? else {
+        return Ok(None);
+    };
+    let waits = !swap.settled(dir)? && swap.waiting(dir)?.is_some();
+    Ok(waits.then(|| release_id(&swap.journal.release)))
 }
 
 /// [undo_waiting], but a new program that waits is left alone. False when one does.
@@ -845,6 +877,39 @@ pub(crate) fn away_paths(target: &Path) -> impl Iterator<Item = PathBuf> {
     (0..4).map(move |n| beside(target, &format!(".{n}{AWAY_SUFFIX}")))
 }
 
+fn is_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+/// Gives the backup of a directory that a file replaced a name where the player finds it, or
+/// deletes it when it is empty. False when `backup` is no directory or could not be moved.
+pub(crate) fn keep_directory(backup: &Path, target: &Path) -> bool {
+    if !is_directory(backup) {
+        return false;
+    }
+    if fs::remove_dir(backup).is_ok() {
+        return true;
+    }
+    let free = (0..1000)
+        .map(|n| match n {
+            0 => beside(target, KEPT_SUFFIX),
+            n => beside(target, &format!(".{n}{KEPT_SUFFIX}")),
+        })
+        .find(|path| exists(path).is_ok_and(|taken| !taken));
+    let Some(kept) = free else {
+        return false;
+    };
+    let moved = patient(|| fs::rename(backup, &kept)).is_ok();
+    if moved {
+        log::warn!(
+            "{} is now a file of the game; other files that were in it are in {}",
+            target.display(),
+            kept.display()
+        );
+    }
+    moved
+}
+
 /// Checks the downloads again under the [lock]: another copy that downloads at the same time
 /// uses the same names, and can have put a part of a file there.
 pub(crate) fn check_staged(dir: &Path, plan: &Plan) -> io::Result<()> {
@@ -859,6 +924,40 @@ pub(crate) fn check_staged(dir: &Path, plan: &Plan) -> io::Result<()> {
             return Err(invalid("a download is missing or damaged; update again"));
         }
     }
+    Ok(())
+}
+
+/// Whether the system could start this file as a program, by its first bytes: a manifest does not
+/// say which files of a release are programs.
+fn is_startable(path: &Path) -> io::Result<bool> {
+    if !cfg!(unix) {
+        return Ok(false);
+    }
+    let mut head = Vec::new();
+    File::open(path)?.take(4).read_to_end(&mut head)?;
+    let formats: [&[u8]; 7] = [
+        b"#!",
+        b"\x7fELF",
+        // Mach-O: one architecture in either byte order, and several.
+        b"\xcf\xfa\xed\xfe",
+        b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xfe\xed\xfa\xce",
+        b"\xca\xfe\xba\xbe",
+    ];
+    Ok(formats.iter().any(|format| head.starts_with(format)))
+}
+
+/// Lets everyone who may read this file start it.
+#[cfg(unix)]
+fn let_start(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)?.permissions().mode();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode | (mode & 0o444) >> 2))
+}
+
+#[cfg(not(unix))]
+fn let_start(_: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -878,6 +977,39 @@ fn holds(path: &Path, sha256: &str) -> io::Result<bool> {
         }
         Err(error) => Err(error),
     }
+}
+
+/// The manifest of the release in place, when there is a readable one.
+pub(crate) fn applied(dir: &Path) -> Option<Manifest> {
+    Manifest::parse(&fs::read(dir.join(LOCAL_MANIFEST)).ok()?).ok()
+}
+
+/// Whether `release` seems to have the running program under a new name. An applied manifest
+/// says so by itself. Without one, as in a copied install, the program is not in the release,
+/// files of the release are here, and the only ones like the program (in its directory, with its
+/// extension) are missing. A launcher that is no part of the release has the game's program
+/// beside it, or nothing of the game yet.
+fn program_renamed(dir: &Path, release: &Manifest, program: &str) -> io::Result<bool> {
+    let listed = |file: &FileEntry| file.path.eq_ignore_ascii_case(program);
+    if release.files.iter().any(listed) || applied(dir).is_some() {
+        return Ok(false);
+    }
+    let like = |path: &str| {
+        let (path, program) = (Path::new(path), Path::new(program));
+        path.parent() == program.parent() && path.extension() == program.extension()
+    };
+    let (mut installed, mut new) = (false, false);
+    for file in &release.files {
+        let here = exists(&target(dir, &file.path)?)?;
+        if like(&file.path) {
+            if here {
+                return Ok(false);
+            }
+            new = true;
+        }
+        installed |= here;
+    }
+    Ok(installed && new)
 }
 
 fn manifest_hash(dir: &Path) -> io::Result<Option<String>> {
@@ -938,6 +1070,15 @@ fn remove(path: &Path) -> io::Result<()> {
             Ok(())
         }
         result => result,
+    }
+}
+
+/// One that cannot be deleted stays. No list of them is kept: a later try could meet a file that
+/// the player has put under that name since.
+fn delete_dropped(dir: &Path, path: &str) {
+    if let Some(path) = safe_path(path) {
+        let _ = remove(&dir.join(&path));
+        remove_empty_parents(dir, &path);
     }
 }
 

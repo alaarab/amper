@@ -63,13 +63,21 @@ impl Review {
     ) -> std::io::Result<Self> {
         let mut reports = Vec::new();
         for path in inbox.pending()? {
-            let size = path.metadata()?.len();
-            let digest = if size <= crate::LIMIT {
-                Some(crate::queue::fingerprint(&std::fs::read(&path)?))
-            } else {
-                None
+            let look = || -> std::io::Result<_> {
+                let size = path.metadata()?.len();
+                let digest = if size <= crate::LIMIT {
+                    Some(crate::queue::fingerprint(&std::fs::read(&path)?))
+                } else {
+                    None
+                };
+                Ok((size, digest))
             };
-            reports.push((path, size, digest));
+            match look() {
+                Ok((size, digest)) => reports.push((path, size, digest)),
+                // Another copy of the game decided it since the list was made.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(Self {
             reports,
@@ -87,8 +95,14 @@ impl Review {
             };
             if let Some(choice) = dialog(ctx, dest.map_or("", crate::Destination::url), kind, *size)
             {
-                inbox.reviewed(path, choice, dest, digest.as_deref())?;
-                self.reports.pop();
+                // Another review, as in a second copy of the game, may have decided it already.
+                let decided = inbox.reviewed(path, choice, dest, digest.as_deref());
+                let gone = matches!(path.try_exists(), Ok(false));
+                if decided.is_ok() || gone {
+                    self.reports.pop();
+                    return Ok(self.reports.is_empty());
+                }
+                decided?;
             }
         }
         Ok(self.reports.is_empty())
