@@ -50,10 +50,8 @@ impl Gamepads {
     pub(crate) fn poll(&mut self, input: &mut Input) {
         let old = self.pads.pad.and_then(|i| self.identity(i));
         self.refresh();
-        if old != self.pads.pad.and_then(|i| self.identity(i)) {
-            self.pads.poll(&[], input)
-        }
-        self.pads.poll(&self.snapshots, input);
+        let replaced = old != self.pads.pad.and_then(|i| self.identity(i));
+        self.pads.poll_replaced(replaced, &self.snapshots, input);
     }
 
     fn identity(&self, i: usize) -> Option<PadId> {
