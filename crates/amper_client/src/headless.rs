@@ -3459,6 +3459,64 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_drawn_model_without_room_beside_the_others_goes_first_in_the_next_frame()
+    -> Result<(), Error> {
+        // As above, but nothing asks for the model ahead: the scene only draws it.
+        let mut client = large(Some(4 * MIB), Show::Scene)?;
+        let assets = client.runtime.assets_mut();
+        let [drawn, changing] = [assets.reserve_terrain()?, assets.reserve_terrain()?];
+        assets.publish_terrain(drawn, painted(RED, 3584));
+        client.game().id = drawn;
+        client.game().first = Some(changing);
+        for _ in 0..3 {
+            assert!(!client.game().uploaded);
+            let assets = client.runtime.assets_mut();
+            assets.publish_terrain(changing, painted(BLUE, 1024));
+            client.step(1);
+        }
+        assert!(client.game().uploaded);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_large_model_replaced_half_way_is_drawn_beside_small_uploads() -> Result<(), Error> {
+        let mut client = large(Some(4 * MIB), Show::Scene)?;
+        client.step(1);
+        let id = client.game().id;
+        let assets = client.runtime.assets_mut();
+        let changing = assets.reserve_terrain()?;
+        assets.publish_terrain(id, large_model(BLUE));
+        client.game().first = Some(changing);
+        for _ in 0..3 {
+            assert!(!client.game().uploaded);
+            let assets = client.runtime.assets_mut();
+            assets.publish_terrain(changing, painted(BLUE, 1024));
+            client.step(1);
+        }
+        assert!(client.game().uploaded);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_model_that_cannot_upload_takes_no_turn_from_one_that_can() -> Result<(), Error> {
+        let mut client = large(Some(4 * MIB), Show::Ahead)?;
+        let assets = client.runtime.assets_mut();
+        let [queued, broken] = [assets.reserve_terrain()?, assets.reserve_terrain()?];
+        assets.publish_terrain(queued, painted(RED, 3584));
+        let mut model = painted(BLUE, 1024);
+        model.textures[0].mips[0].bytes.pop();
+        assets.publish_terrain(broken, model);
+        client.game().id = queued;
+        client.game().first = Some(broken);
+        client.step(3);
+        assert!(client.game().uploaded);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_smaller_budget_counts_for_an_upload_under_way() -> Result<(), Error> {
         let mut client = large(Some(8 * MIB), Show::Scene)?;
         client.step(1);

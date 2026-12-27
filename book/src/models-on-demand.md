@@ -23,7 +23,7 @@ A model published again before that is done goes in one piece from then on, unti
 that changes every few frames small.
 
 A texture that the device cannot take counts with the size it has after its conversion, in browsers too. A model you
-ask for that finds no room in a frame goes first in the next one, so what the scene uploads cannot keep it waiting.
+ask for or draw that finds no room in a frame goes first in the next one, so other uploads cannot keep it waiting.
 
 Each vertex, normal and index buffer must fit the device’s buffer size limit. The index buffer
 includes the indices for all uploaded detail levels. If a buffer is too large, the model fails to upload.

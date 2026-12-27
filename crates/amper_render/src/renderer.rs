@@ -396,8 +396,9 @@ pub struct Renderer {
     /// Models published again before all of the last version was uploaded. Until they are
     /// unloaded they go in one piece: one that changes in every frame would never be complete.
     restarted: Vec<ModelId>,
-    /// The front of the queue of [`upload_ahead`](Self::upload_ahead), which had no room in the
-    /// last frame. It goes first in the next one, so other uploads cannot take its room for good.
+    /// The first model that had no room in the last frame: one the scene draws, or the front of
+    /// the queue of [`upload_ahead`](Self::upload_ahead). It goes first in the next frame, so
+    /// other uploads cannot take its room for good.
     put_off: Option<ModelId>,
     /// Textures whose pixels the uploads in steps no longer need, and whether real-time lighting
     /// reads them.
@@ -2687,7 +2688,7 @@ impl Renderer {
                     break;
                 }
             } else if self.over_upload_budget(model, budget) {
-                self.put_off = Some(id);
+                self.put_off.get_or_insert(id);
                 queue.push_front(id);
                 break;
             }
@@ -2732,10 +2733,16 @@ impl Renderer {
         if self.goes_in_steps(assets, id, budget) {
             return !self.upload_in_steps(gpu, assets, id, budget);
         }
-        !assets.pixels_released(id)
+        // One that failed gets no turn: it would hold up those that can upload.
+        let waits = !assets.pixels_released(id)
+            && assets.revision(id).as_ref() != self.failed_models.get(&id.0)
             && assets
                 .model(id)
-                .is_some_and(|model| self.over_upload_budget(model, budget))
+                .is_some_and(|model| self.over_upload_budget(model, budget));
+        if waits {
+            self.put_off.get_or_insert(id);
+        }
+        waits
     }
 
     /// Updates material layers on every primitive of a resident model, ignoring unknown IDs.
