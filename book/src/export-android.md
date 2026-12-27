@@ -109,6 +109,12 @@ request a specific layout. By default the system chooses. Link native
 dependencies statically. Only the named library is bundled for each ABI.
 Store services and on-demand delivery are separate.
 
+For WebTransport with a pinned certificate, supply the server's certificate hash as usual.
+WebTransport with the Android system trust store also needs the Kotlin component of
+`rustls-platform-verifier`. The native-only exporter does not bundle it. For that setup, use
+an Android application that includes the component matching `rustls-platform-verifier-android`
+in your Cargo lockfile. See the [Android setup](https://github.com/rustls/rustls-platform-verifier#android).
+
 ## 3. Sign a release
 
 Debug builds reuse `~/.android/amper-debug.keystore`. Never distribute

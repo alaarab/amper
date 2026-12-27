@@ -81,10 +81,18 @@ match amper_update::recover(&install) {
 
 A release can replace an installed file with a directory. For example, when `maps` becomes
 `maps/one`, the updater saves the original file until it can finish the swap or restore it.
+If the original differs from the previous release or its hash is unavailable, finishing the
+swap moves it to `maps.update-kept`. If that name is taken, the updater tries
+`maps.1.update-kept` and then higher numbers.
 
 The other way round, a file can replace a directory. Files that a player put into that directory are then moved to `<name>.update-kept` beside it, for example `maps.update-kept`. The updater never deletes them. The log says where they are.
 
-A file that the new release no longer lists is deleted. If that fails, for example because another copy of the game has it open, the update still counts and the file stays.
+For a file the new release drops, the updater compares its contents with the previous release
+before removing it. A changed or unreadable file stays. Recovery repeats this check after an interruption.
+An older journal without the original hash leaves the file in place. When rolling back a new file,
+recovery removes it only if it still matches the update. When restoring a previous file, it moves
+any intervening edit to a free `.update-kept` name first. If the updater cannot move a directory with
+player files to a free backup name, it keeps the directory and retries on the next start.
 
 On Linux and macOS, programs and scripts in a release can be started after the update. The updater knows them by their first bytes (ELF, Mach-O or `#!`), because the manifest does not say which files are programs.
 

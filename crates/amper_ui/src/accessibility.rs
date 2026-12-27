@@ -159,6 +159,7 @@ impl Ui {
     fn receive_accessibility(&mut self, requests: impl Iterator<Item = ActionRequest>) {
         // Hosts without MenuActions still get focus and changes on the next frame.
         self.dispatch_accessibility();
+        let blocked = self.blocked();
         for request in requests.take(super::MAX_ACTIONS) {
             if request.target_node.0 >= 1 << 63
                 || (cfg!(target_arch = "wasm32") && request.action == Action::Focus)
@@ -166,7 +167,10 @@ impl Ui {
                 self.accessibility_action(request);
                 continue;
             }
-            self.access_requests.push(request);
+            // It would come through once the transition is over.
+            if !blocked || request.action == Action::Focus {
+                self.access_requests.push(request);
+            }
         }
     }
     /// Whether a pointer press moved the focus to `focus`. The browser's keyboard then stays
@@ -538,12 +542,13 @@ impl Ui {
             .collect()
     }
     /// Presses a control as assistive technology would, on the next frame. False when the control
-    /// is gone, disabled or takes no press.
+    /// is gone, disabled or takes no press, and while a screen transition blocks input.
     pub fn request_click(&mut self, node: u64) -> bool {
         let target_node = NodeId(node);
-        let pressable = self.accessibility_tree().nodes.iter().any(|(key, node)| {
-            *key == target_node && node.supports_action(Action::Click) && !node.is_disabled()
-        });
+        let pressable = !self.blocked()
+            && self.accessibility_tree().nodes.iter().any(|(key, node)| {
+                *key == target_node && node.supports_action(Action::Click) && !node.is_disabled()
+            });
         if pressable {
             self.receive_accessibility(std::iter::once(ActionRequest {
                 action: Action::Click,
@@ -617,6 +622,10 @@ impl Ui {
                     }
                 }
             }
+        }
+        // As for a pointer or a key. The focus may move: a screen reader or a browser already did.
+        if self.blocked() && request.action != Action::Focus {
+            return false;
         }
         if request.target_node.0 >> 61 == 1 && request.action == Action::Click {
             let index = (request.target_node.0 & ((1 << 29) - 1)) as usize;
@@ -1369,6 +1378,144 @@ mod tests {
         ui.pop(crate::LayerName::Modal);
         assert!(!ui.accessibility_action(click()));
     }
+    #[test]
+    fn a_blocking_transition_takes_no_assistive_action() {
+        let mut ui = Ui::default();
+        let volume = ui.model().declare("volume", crate::Kind::Float);
+        let screen = ui
+            .load_screen(&DataPath::from_bytes(
+                "shop.json",
+                &br#"{"screen":"shop","layer":"menu","enter":{"duration":1,"fade":true},"root":{"box":{"style":{"flex":"column"},"children":[
+                    {"button":{"id":"buy","on":{"activate":"buy"},"style":{"size":[200,100]}}},
+                    {"slider":{"id":"volume","bind":"volume","style":{"size":[200,40]}}}]}}}"#[..],
+                0,
+            ))
+            .unwrap();
+        ui.push(screen);
+        let [buy, slider] = ["buy", "volume"].map(|name| id(ui.node(screen, name).unwrap()));
+        let request = |target_node, action| ActionRequest {
+            target_tree: TreeId::ROOT,
+            target_node,
+            action,
+            data: None,
+        };
+        let mut fired = |now: f64| {
+            ui.update(
+                amper_client_core::FrameTime {
+                    now,
+                    ..Default::default()
+                },
+                &NoRigs,
+                glam::Mat4::IDENTITY,
+            );
+            ui.layout([1280, 720]);
+            ui.clear_actions();
+            let clicked = ui.request_click(buy.0);
+            ui.receive_accessibility(
+                [
+                    request(buy, Action::Click),
+                    request(slider, Action::Increment),
+                    request(buy, Action::Focus),
+                ]
+                .into_iter(),
+            );
+            ui.dispatch_accessibility();
+            // The focus alone may move: a screen reader or the browser already did.
+            assert_eq!(ui.focused().map(|p| id(ui.instance(p).id)), Some(buy));
+            (clicked, ui.actions().len(), ui.model().f32(volume))
+        };
+        assert_eq!(fired(0.5), (false, 0, Some(0.)));
+        assert_eq!(fired(1.1), (true, 2, Some(0.05)));
+    }
+
+    #[test]
+    fn nothing_waits_for_a_blocking_transition_to_end() {
+        let mut ui = Ui::default();
+        let volume = ui.model().declare("volume", crate::Kind::Float);
+        let [menu, news] = [
+            r#"{"screen":"menu","layer":"menu","enter":{"duration":1,"fade":true},"root":{"slider":{"id":"volume","bind":"volume","style":{"size":[200,40]}}}}"#,
+            r#"{"screen":"news","layer":"toast","enter":{"duration":1,"fade":true},"root":{"box":{}}}"#,
+        ]
+        .map(|doc| {
+            ui.load_screen(&DataPath::from_bytes("menu.json", doc.as_bytes(), 0))
+                .unwrap()
+        });
+        ui.push(menu);
+        let target_node = id(ui.node(menu, "volume").unwrap());
+        let increment = || {
+            std::iter::once(ActionRequest {
+                target_tree: TreeId::ROOT,
+                target_node,
+                action: Action::Increment,
+                data: None,
+            })
+        };
+        let at = |ui: &mut Ui, now: f64| {
+            let time = amper_client_core::FrameTime {
+                now,
+                ..Default::default()
+            };
+            ui.update(time, &NoRigs, glam::Mat4::IDENTITY);
+            ui.layout([1280, 720]);
+        };
+        // Received in the last blocked frame.
+        at(&mut ui, 0.9);
+        ui.receive_accessibility(increment());
+        at(&mut ui, 1.1);
+        ui.dispatch_accessibility();
+        assert_eq!(ui.model().f32(volume), Some(0.));
+
+        // Received before a transition that is over by the next frame.
+        ui.receive_accessibility(increment());
+        ui.push(news);
+        at(&mut ui, 2.5);
+        ui.dispatch_accessibility();
+        assert_eq!(ui.model().f32(volume), Some(0.));
+
+        ui.receive_accessibility(increment());
+        ui.dispatch_accessibility();
+        assert_eq!(ui.model().f32(volume), Some(0.05));
+    }
+
+    struct NoRigs;
+    impl amper_client_core::Sockets for NoRigs {
+        fn socket(
+            &self,
+            _: amper_client_core::RigId,
+            _: amper_client_core::SocketId,
+        ) -> Option<glam::Affine3A> {
+            None
+        }
+        fn root(&self, _: amper_client_core::RigId) -> Option<glam::Affine3A> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_long_list_of_wrapped_buttons_finds_its_scroll_container_without_a_search() {
+        let looked_at = |rows: usize| {
+            let row = r#"{"box":{"style":{"size":[400,60],"shrink":0},"children":[{"button":{"style":{"size":[400,60]}}}]}}"#;
+            let doc = format!(
+                r#"{{"screen":"rows","layer":"menu","root":{{"scroll":{{"style":{{"size":[400,600]}},"children":[{}]}}}}}}"#,
+                vec![row; rows].join(",")
+            );
+            let mut ui = Ui::default();
+            let screen = ui
+                .load_screen(&DataPath::from_bytes("rows.json", doc.into_bytes(), 0))
+                .unwrap();
+            ui.push(screen);
+            ui.layout([1280, 720]);
+            ui.placed_looked_at.set(0);
+            assert!(ui.browser_inputs().is_some());
+            let work = ui.placed_looked_at.take();
+            assert!(work > 0);
+            work
+        };
+        let [small, large] = [512, 1024].map(looked_at);
+        println!("placements looked at: {small} for 512 rows, {large} for 1024");
+        assert!(large < small * 3, "{small} for 512 rows, {large} for 1024");
+    }
+
     #[test]
     fn only_a_pointer_press_leaves_the_browser_focus_on_the_canvas() {
         let mut ui = dialog();

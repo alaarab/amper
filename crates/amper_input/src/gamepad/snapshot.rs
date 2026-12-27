@@ -49,6 +49,25 @@ pub(crate) struct SnapshotPads {
 }
 
 impl SnapshotPads {
+    /// [Self::poll], after the pads in the `replaced` slots left or made room for others.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn poll_replaced(
+        &mut self,
+        replaced: &[bool],
+        pads: &[Option<PadSnapshot>],
+        input: &mut Input,
+    ) {
+        if replaced.contains(&true) {
+            // Only they let go. Without what the others held, that would be pressed again.
+            let kept = pads.iter().zip(replaced);
+            let kept: Vec<_> = kept
+                .map(|(pad, replaced)| pad.filter(|_| !replaced))
+                .collect();
+            self.poll(&kept, input);
+        }
+        self.poll(pads, input);
+    }
+
     /// Apply one poll. Slots are browser pad indices; `None` is an empty slot or a pad
     /// without the standard mapping.
     pub(crate) fn poll(&mut self, pads: &[Option<PadSnapshot>], input: &mut Input) {
@@ -180,5 +199,83 @@ impl PadSnapshot {
             .filter_map(move |(i, button)| {
                 (self.buttons[i] && !previous.buttons[i]).then_some(button)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amper_client_core::{DataPath, FrameTime};
+
+    #[test]
+    fn a_pad_that_leaves_or_is_replaced_does_not_press_what_another_one_holds() {
+        let mut input = Input::default();
+        input
+            .load_actions(&DataPath::from_bytes(
+                "pads.json",
+                br#"{"contexts":{"match":{"actions":{
+                    "jump":{"kind":"button","bindings":[{"device":"gamepad","control":"South"}]},
+                    "cast":{"kind":"button","bindings":[{"device":"gamepad","control":"East"}]}
+                }}}}"#
+                    .as_slice(),
+                0,
+            ))
+            .unwrap();
+        let [jump, cast] = ["jump", "cast"].map(|name| input.action(name));
+        let holds = |button: usize| {
+            let mut pad = PadSnapshot::default();
+            pad.buttons[button] = true;
+            Some(pad)
+        };
+        let (idle, south, east) = (Some(PadSnapshot::default()), holds(0), holds(1));
+        // The slot of the selected pad is empty, or another pad is in it.
+        for slot in [None, idle] {
+            let mut pads = SnapshotPads::default();
+            let mut poll =
+                |input: &mut Input, replaced: [bool; 2], slots: [Option<PadSnapshot>; 2]| {
+                    pads.poll_replaced(&replaced, &slots, input);
+                    input.sample(FrameTime::default());
+                    [jump, cast].map(|action| {
+                        let edges = input.state().get(action).edges;
+                        (edges.pressed, edges.released)
+                    })
+                };
+            poll(&mut input, [false; 2], [idle; 2]);
+            assert_eq!(
+                poll(&mut input, [false; 2], [south, idle]),
+                [(1, 0), (0, 0)]
+            );
+            assert_eq!(
+                poll(&mut input, [false; 2], [south, east]),
+                [(0, 1), (1, 0)]
+            );
+            assert_eq!(
+                poll(&mut input, [false, true], [south, slot]),
+                [(0, 0), (0, 1)]
+            );
+            assert_eq!(poll(&mut input, [false; 2], [idle, slot]), [(0, 0); 2]);
+            assert_eq!(
+                poll(&mut input, [false; 2], [south, slot]),
+                [(1, 0), (0, 0)]
+            );
+            poll(&mut input, [true; 2], [None; 2]);
+        }
+    }
+
+    #[test]
+    fn a_pad_in_the_slot_of_an_unselected_one_presses_what_it_holds() {
+        let mut input = Input::default();
+        let mut pads = SnapshotPads::default();
+        let (idle, mut south) = (Some(PadSnapshot::default()), PadSnapshot::default());
+        south.buttons[0] = true;
+        pads.poll_replaced(&[true; 2], &[Some(south), idle], &mut input);
+        let mut east = PadSnapshot::default();
+        east.buttons[1] = true;
+        pads.poll_replaced(&[false; 2], &[Some(south), Some(east)], &mut input);
+        assert_eq!(pads.pad, Some(1));
+        pads.poll_replaced(&[false; 2], &[Some(south), Some(east)], &mut input);
+        assert_eq!(pads.pad, Some(1));
+        pads.poll_replaced(&[true, false], &[Some(south), Some(east)], &mut input);
+        assert_eq!(pads.pad, Some(0), "its first press is lost");
     }
 }

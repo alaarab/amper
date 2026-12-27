@@ -82,7 +82,9 @@ struct Log {
     dropped: usize,
 }
 
-/// Bounded log shared by presentation observers during a test run.
+/// Bounded log shared by presentation observers during a test run. Once it is full it keeps what
+/// it has and drops every later call: it prints a line, and [`dropped`](Self::dropped) counts
+/// them. [`clear`](Self::clear) it before the frames a long test looks at.
 pub struct Recorder(Rc<RefCell<Log>>);
 
 impl Default for Recorder {
@@ -105,7 +107,8 @@ impl Recorder {
         })))
     }
 
-    /// Borrow retained operations in order. Drop the borrow before stepping or clearing the
+    /// Borrow retained operations in order. The last one is the newest only while
+    /// [`dropped`](Self::dropped) is zero. Drop the borrow before stepping or clearing the
     /// recorder.
     pub fn calls(&self) -> Ref<'_, [RecordedCall]> {
         Ref::map(self.0.borrow(), |log| log.calls.as_slice())
@@ -136,6 +139,15 @@ impl Recorder {
         Observer::new(move |call: C| {
             let mut log = log.borrow_mut();
             if log.calls.len() == log.calls.capacity() {
+                if log.dropped == 0 {
+                    let held = log.calls.len();
+                    let calls = if held == 1 { "call" } else { "calls" };
+                    // A test shows this line when it fails.
+                    eprintln!(
+                        "amper: the recorder is full. It holds {held} {calls} and drops every later one \
+                         until clear(), so the last of calls() is an old one"
+                    );
+                }
                 log.dropped += 1;
             } else {
                 let frame = log.frame;
@@ -259,6 +271,44 @@ mod tests {
         assert_eq!(kick.call, Call::Camera(CameraCall::Kick(0.25)));
         assert_eq!(recorder.dropped(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn a_full_recorder_says_so_once_until_it_is_cleared() {
+        const CHILD: &str = "AMPER_FULL_RECORDER";
+        if std::env::var_os(CHILD).is_some() {
+            let recorder = Recorder::with_capacity(1);
+            let observer = recorder.observer::<CameraCall>();
+            for _ in 0..2 {
+                observer.emit(CameraCall::Kick(0.25));
+                eprintln!("kept");
+                observer.emit(CameraCall::Kick(0.5));
+                observer.emit(CameraCall::Kick(0.75));
+                assert_eq!((recorder.calls().len(), recorder.dropped()), (1, 2));
+                recorder.clear();
+            }
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_full_recorder_says_so", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let said = String::from_utf8(output.stderr).unwrap();
+        let said: Vec<_> = said
+            .lines()
+            .filter(|line| *line == "kept" || line.contains("recorder"))
+            .collect();
+        let [kept, full, again, twice] = said[..] else {
+            panic!("{said:?}")
+        };
+        assert_eq!((kept, again), ("kept", "kept"));
+        assert!(
+            full.contains("holds 1 call") && full.contains("clear()"),
+            "{full}"
+        );
+        assert_eq!(full, twice);
     }
 
     #[test]

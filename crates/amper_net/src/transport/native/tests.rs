@@ -15,12 +15,13 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpSocket, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     time::{self, sleep, timeout},
 };
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config, tungstenite::Message,
 };
+use web_transport_quinn::ClientError;
 
 #[cfg(target_os = "linux")]
 use {super::limits::PENDING_LIMIT, std::collections::BTreeMap};
@@ -396,15 +397,27 @@ async fn webtransport_datagrams_streams_dev_hash_and_close() {
     assert!(!client.is_open());
 }
 
+/// Where a test binds on IPv6. A host without it skips the test and says so past the harness's
+/// capture, so that a passing run tells whether IPv6 was tried.
+fn ipv6_loopback() -> Option<SocketAddr> {
+    let address = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
+    let bound = UdpSocket::bind(address);
+    let verdict = match &bound {
+        Ok(_) => "uses the IPv6 loopback".into(),
+        Err(error) => format!("skipped (no IPv6 loopback: {error})"),
+    };
+    let test = thread::current().name().unwrap_or("test").to_owned();
+    let _ = io::Write::write_all(&mut io::stderr(), format!("{test} {verdict}\n").as_bytes());
+    bound.ok().map(|_| address)
+}
+
 /// An IPv6-only network, as some phone carriers have, needs every socket to be IPv6. There is no
 /// IPv4 address here for either side to fall back to.
 #[tokio::test]
 async fn clients_join_over_ipv6_alone_on_both_transports() {
-    let address = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
-    if let Err(error) = UdpSocket::bind(address) {
-        eprintln!("skipped: this host has no IPv6 loopback: {error}");
+    let Some(address) = ipv6_loopback() else {
         return;
-    }
+    };
     for kind in [TransportKind::WebTransport, TransportKind::WebSocket] {
         let mut settings = config(CertificateConfig::dev());
         settings.bind = address;
@@ -428,11 +441,9 @@ async fn clients_join_over_ipv6_alone_on_both_transports() {
 /// the value 1. The certificate names only that IPv4 address, and WSS checks it.
 #[tokio::test]
 async fn an_ipv4_address_is_reached_through_the_gateway_of_an_ipv6_network() {
-    let address = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
-    if let Err(error) = UdpSocket::bind(address) {
-        eprintln!("skipped: this host has no IPv6 loopback: {error}");
+    let Some(address) = ipv6_loopback() else {
         return;
-    }
+    };
     let literal = Ipv4Addr::new(0, 0, 0, 1);
     let answer = Ipv4Addr::new(192, 0, 0, 170).to_ipv6_compatible();
     nat64::tests::behind_gateway(literal, vec![answer]);
@@ -493,7 +504,14 @@ async fn a_silent_address_does_not_keep_the_next_from_being_dialled() {
         let (endpoint, settings) = (&endpoint, &settings);
         async move {
             let host = Ipv4Addr::LOCALHOST.to_string();
-            super::client::dial_first(endpoint, settings, &addresses, &host).await
+            let connect = |address| {
+                let connecting = endpoint.connect_with(settings.clone(), address, &host)?;
+                Ok(async move { connecting.await.map_err(ClientError::from) })
+            };
+            let failed = |error| ClientError::IoError(Arc::new(error));
+            // wall-clock: epoch for the dialler's address schedule
+            let until = time::Instant::now() + CONNECT_TIMEOUT;
+            super::client::dial_first(&addresses, until, connect, failed, |_| false).await
         }
     };
     // Poll the dialler before the deadline, without waiting for either handshake.
@@ -512,10 +530,236 @@ async fn a_silent_address_does_not_keep_the_next_from_being_dialled() {
         .expect("the server's address is dialled while the first is silent");
     assert_eq!(opened.unwrap().remote_address(), address);
     let failed = timeout(WAIT, dial(vec![invalid])).await.unwrap();
-    assert!(matches!(
-        failed,
-        Err(web_transport_quinn::ClientError::QuinnError(_))
-    ));
+    assert!(matches!(failed, Err(ClientError::QuinnError(_))));
+}
+
+/// The first address of a name never answers, as on a network whose IPv6 leads nowhere. The
+/// server has only the second.
+#[tokio::test]
+async fn a_name_is_dialled_at_every_address_it_has() {
+    let mut settings = config(CertificateConfig::dev());
+    settings.files = Some(FileRoutes::new(|_| {
+        Some(FileReply::Bytes {
+            body: b"hi".to_vec(),
+            content_type: "text/plain",
+        })
+    }));
+    let Some(address) = ipv6_loopback() else {
+        return;
+    };
+    let mut server = QuicServer::bind(settings).unwrap();
+    let silent = UdpSocket::bind(address).unwrap();
+    let addresses = vec![silent.local_addr().unwrap(), server.local_addr()];
+    let authority = nat64::tests::localhost_at(addresses);
+    let pin = server.cert_hash().unwrap();
+    let mut dial = ConnectConfig::new(&authority);
+    dial.cert_hash = Some(pin);
+    let mut client = connect_webtransport(&dial);
+    open(&mut client, TransportKind::WebTransport).await;
+    let conn = join(&mut server, &mut client).await;
+    round_trip(&mut server, &mut client, conn).await;
+    let body = tokio::task::spawn_blocking(move || {
+        let mut body = Vec::new();
+        webtransport_get(&authority, pin, "/hello", 16, &mut body).map(|_| body)
+    });
+    assert_eq!(body.await.unwrap().unwrap(), b"hi");
+}
+
+/// Ten silent addresses, one after the other, would take all the time a connection has.
+#[tokio::test]
+async fn the_last_of_many_addresses_is_dialled_in_time() {
+    let server = QuicServer::bind(config(CertificateConfig::dev())).unwrap();
+    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut addresses = vec![silent.local_addr().unwrap(); 10];
+    addresses.push(server.local_addr());
+    let mut dial = ConnectConfig::new(nat64::tests::localhost_at(addresses));
+    dial.cert_hash = server.cert_hash();
+    let mut client = connect_webtransport(&dial);
+    open(&mut client, TransportKind::WebTransport).await;
+}
+
+/// The refusal is the server's answer, so it is not lost while another address stays silent.
+#[tokio::test]
+async fn a_wrong_certificate_is_final_beside_a_silent_address() {
+    let server = QuicServer::bind(config(CertificateConfig::dev())).unwrap();
+    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addresses = vec![silent.local_addr().unwrap(), server.local_addr()];
+    let authority = nat64::tests::localhost_at(addresses);
+    let refused = tokio::task::spawn_blocking(move || {
+        webtransport_get(&authority, [7; 32], "/hello", 16, &mut Vec::new())
+    });
+    let refused = refused.await.unwrap();
+    assert!(matches!(refused, Err(FetchError::Pin)), "{refused:?}");
+}
+
+/// The same for the TCP roads. Linux drops the handshake of a listener with a full queue, as a
+/// network without a way to the address does.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_silent_tcp_address_does_not_keep_the_next_from_being_dialled() {
+    let full = TcpSocket::new_v4().unwrap();
+    full.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let full = full.listen(1).unwrap();
+    let silent = full.local_addr().unwrap();
+    let mut waiting = Vec::new();
+    while let Ok(socket) = timeout(Duration::from_millis(200), TcpStream::connect(silent)).await {
+        waiting.push(socket.unwrap());
+    }
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = server.local_addr().unwrap();
+    let dial = |addresses: Vec<SocketAddr>| async move {
+        // wall-clock: epoch for spacing address attempts within the handshake budget
+        let until = time::Instant::now() + super::HANDSHAKE_TIMEOUT;
+        let open = |socket| std::future::ready(Ok(socket));
+        let same = std::convert::identity;
+        super::client::dial_tcp(&addresses, until, open, same, |_| false).await
+    };
+    let opened = timeout(super::HANDSHAKE_TIMEOUT / 2, dial(vec![silent, address]))
+        .await
+        .expect("the server's address is dialled while the first is silent");
+    assert_eq!(opened.unwrap().peer_addr().unwrap(), address);
+
+    drop(server);
+    let refused = dial(vec![address]).await.unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+}
+
+/// A dead gateway can take the TCP connection and say nothing after it.
+#[tokio::test]
+async fn an_address_that_never_answers_tls_does_not_keep_the_next_from_being_dialled() {
+    let mut settings = config(CertificateConfig::dev());
+    settings.files = Some(FileRoutes::new(|_| {
+        Some(FileReply::Bytes {
+            body: b"hi".to_vec(),
+            content_type: "text/plain",
+        })
+    }));
+    let mut server = QuicServer::bind(settings).unwrap();
+    let pin = server.cert_hash().unwrap();
+    // The system takes the connections of a listener that nobody asks for them.
+    let mute = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addresses = vec![mute.local_addr().unwrap(), server.local_addr()];
+    let authority = nat64::tests::localhost_at(addresses);
+    let mut dial = ConnectConfig::new(&authority);
+    dial.cert_hash = Some(pin);
+    let mut client = connect_websocket(&dial);
+    open(&mut client, TransportKind::WebSocket).await;
+    join(&mut server, &mut client).await;
+    let get = |pin| {
+        let authority = authority.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut body = Vec::new();
+            https_get(&authority, pin, "/hello", 16, &mut body).map(|_| body)
+        })
+    };
+    assert_eq!(get(pin).await.unwrap().unwrap(), b"hi");
+    let refused = get([7; 32]).await.unwrap();
+    assert!(matches!(refused, Err(FetchError::Pin)), "{refused:?}");
+}
+
+/// The first address belongs to a server that fails after its certificate was accepted. It keeps
+/// the QUIC connection without a word, and closes the TLS one.
+#[tokio::test]
+async fn an_address_that_fails_after_its_certificate_leaves_the_others_their_turn() {
+    let pem = PemFixture::new("half-dead");
+    pem.replace_for(vec!["localhost".into()]);
+    let mut server = QuicServer::bind(config(pem.config())).unwrap();
+    let certs =
+        Arc::new(cert::Certificates::new(pem.config(), Ipv4Addr::LOCALHOST.into()).unwrap());
+
+    let tls = certs.tls(true).unwrap();
+    let tls = web_transport_quinn::crypto::QuicServerConfig::try_from(tls).unwrap();
+    let mut quic = web_transport_quinn::crypto::server_config(Arc::new(tls)).unwrap();
+    quic.transport_config(Arc::new(quic_config()));
+    let mute =
+        quinn::Endpoint::server(quic, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let addresses = vec![mute.local_addr().unwrap(), server.local_addr()];
+    let mute = tokio::spawn(async move {
+        let _open = mute.accept().await.unwrap().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let mut dial = ConnectConfig::new(nat64::tests::localhost_at(addresses));
+    dial.cert_hash = Some(pem.hash());
+    let mut client = connect_webtransport(&dial);
+    open(&mut client, TransportKind::WebTransport).await;
+    join(&mut server, &mut client).await;
+    mute.abort();
+
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(certs.tls(false).unwrap()));
+    let closing = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addresses = vec![closing.local_addr().unwrap(), server.local_addr()];
+    let closed = tokio::spawn(async move {
+        let (socket, _) = closing.accept().await.unwrap();
+        let mut socket = acceptor.accept(socket).await.unwrap();
+        // Reads the request, so that the close is a clean one.
+        let _ = socket.read(&mut [0; 4096]).await;
+        socket.shutdown().await.unwrap();
+        while socket.read(&mut [0; 4096]).await.is_ok_and(|read| read > 0) {}
+    });
+    let mut dial = ConnectConfig::new(nat64::tests::localhost_at(addresses));
+    dial.cert_hash = Some(pem.hash());
+    let mut client = connect_websocket(&dial);
+    open(&mut client, TransportKind::WebSocket).await;
+    join(&mut server, &mut client).await;
+    closed.await.unwrap();
+}
+
+/// A caller inside a runtime blocks its thread, but it gets the file, and its writer's error.
+#[tokio::test]
+async fn a_file_can_be_fetched_from_inside_a_runtime() {
+    let mut settings = config(CertificateConfig::dev());
+    settings.files = Some(FileRoutes::new(|_| {
+        Some(FileReply::Bytes {
+            body: vec![7; 200_000],
+            content_type: "application/octet-stream",
+        })
+    }));
+    let server = QuicServer::bind(settings).unwrap();
+    let authority = server.local_addr().to_string();
+    let pin = server.cert_hash().unwrap();
+    for get in [webtransport_get as Get, https_get] {
+        let mut body = Vec::new();
+        let length = get(&authority, pin, "/big", 1 << 20, &mut body).unwrap();
+        assert_eq!((length, body), (200_000, vec![7; 200_000]));
+        // Full after one byte.
+        let refused = get(&authority, pin, "/big", 1 << 20, &mut &mut [0; 1][..]);
+        let Err(FetchError::Io(error)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
+}
+
+/// The request's thread waits for the writer's answer, which never comes from one that panics.
+#[test]
+fn a_writer_that_panics_ends_the_download() {
+    struct Broken;
+    impl io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            panic!("the writer is broken")
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut settings = config(CertificateConfig::dev());
+    settings.files = Some(FileRoutes::new(|_| {
+        Some(FileReply::Bytes {
+            body: b"hi".to_vec(),
+            content_type: "text/plain",
+        })
+    }));
+    let server = QuicServer::bind(settings).unwrap();
+    let authority = server.local_addr().to_string();
+    let pin = server.cert_hash().unwrap();
+    let (done, ended) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let get = || https_get(&authority, pin, "/hello", 16, &mut Broken);
+        let _ = done.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(get)).is_err());
+    });
+    // wall-clock: hang guard
+    let panicked = ended.recv_timeout(Duration::from_secs(20));
+    assert_eq!(panicked, Ok(true), "the download hangs");
 }
 
 /// The IO thread sends the game's keepalive on both transports while the game
@@ -856,6 +1100,87 @@ async fn a_file_continues_from_a_server_too_old_for_offsets() {
     assert_eq!(old.await.unwrap(), [Some("offset=7".to_owned()), None]);
 }
 
+/// The endpoint acknowledges a short file by itself, so on a loaded computer the server can close
+/// the session before the client asks for the stream.
+#[tokio::test]
+async fn a_file_is_read_whole_after_the_server_closed_its_session() {
+    let mut listener = config(CertificateConfig::dev());
+    listener.files = Some(FileRoutes::new(|_| {
+        Some(FileReply::Bytes {
+            body: b"0123456789".to_vec(),
+            content_type: "text/plain",
+        })
+    }));
+    let server = QuicServer::bind(listener).unwrap();
+    let client =
+        web_transport_quinn::Client::from(super::client::wt_config(server.cert_hash()).unwrap());
+    let url = format!("https://{}/file", server.local_addr());
+    let url = super::client::parse_url(&url, |request| request.url).unwrap();
+    let session = client.connect(url).await.unwrap();
+    timeout(WAIT, session.closed()).await.unwrap();
+    let mut body = Vec::new();
+    let read = super::fetch::read_session(&session, 10, &mut body).await;
+    assert_eq!(read.unwrap(), 10);
+    assert_eq!(body, b"0123456789");
+}
+
+/// HTTP/3 lets a server open other streams beside the file, and nothing orders their first bytes.
+#[tokio::test]
+async fn a_file_is_found_among_the_other_streams_of_its_connection() {
+    let certs = Arc::new(
+        super::cert::Certificates::new(CertificateConfig::dev(), Ipv4Addr::LOCALHOST.into())
+            .unwrap(),
+    );
+    let tls = certs.tls(true).unwrap();
+    let tls = web_transport_quinn::crypto::QuicServerConfig::try_from(tls).unwrap();
+    let mut quic = web_transport_quinn::crypto::server_config(Arc::new(tls)).unwrap();
+    quic.transport_config(Arc::new(quic_config()));
+    let endpoint =
+        quinn::Endpoint::server(quic, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let authority = endpoint.local_addr().unwrap().to_string();
+    let server = tokio::spawn(async move {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        let request = web_transport_quinn::Request::accept(conn.clone()).await;
+        let session = request.unwrap().ok().await.unwrap();
+        let mut open = Vec::new();
+        // QPACK's two streams, half of a header, a header without an end, and another session's stream.
+        for head in [&[2][..], &[3], &[0x40], &[], &[0x40, 0x54, 4, 0, 0, 0]] {
+            let mut stream = conn.open_uni().await.unwrap();
+            stream.write_all(head).await.unwrap();
+            open.push(stream);
+        }
+        open[3].reset(1u32.into()).unwrap();
+        // Wait for the client to reject the other session's stream. This puts the
+        // incomplete headers ahead of the file even on a busy host.
+        assert!(
+            timeout(WAIT, open[4].stopped())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+        let mut file = session.open_uni().await.unwrap();
+        file.write_all(&2u64.to_be_bytes()).await.unwrap();
+        file.write_all(b"hi").await.unwrap();
+        file.finish().unwrap();
+        // The end of the connection ends QPACK's streams, not the client.
+        for critical in &open[..2] {
+            let stopped = critical.stopped().await;
+            assert!(stopped.is_err(), "the client stopped it: {stopped:?}");
+        }
+    });
+    let pin = certs.hash().unwrap();
+    let body = tokio::task::spawn_blocking(move || {
+        let mut body = Vec::new();
+        webtransport_get(&authority, pin, "/file", 1 << 20, &mut body).map(|_| body)
+    });
+    let body = timeout(WAIT, body)
+        .await
+        .expect("the file waits for others");
+    assert_eq!(body.unwrap().unwrap(), b"hi");
+    timeout(WAIT, server).await.unwrap().unwrap();
+}
+
 /// More players update at once than the server sends files to: the rest wait their turn.
 #[tokio::test]
 async fn a_fetch_waits_out_a_server_busy_with_other_downloads() {
@@ -877,7 +1202,8 @@ async fn a_fetch_waits_out_a_server_busy_with_other_downloads() {
     let url = format!("https://{authority}/file");
     let mut held = Vec::new();
     for _ in 0..4 {
-        let client = super::client::wt_client(Some(pin)).unwrap();
+        let client =
+            web_transport_quinn::Client::from(super::client::wt_config(Some(pin)).unwrap());
         let url = super::client::parse_url(&url, |request| request.url).unwrap();
         let session = client.connect(url).await.unwrap();
         held.push((session.accept_uni().await.unwrap(), session, client));
@@ -1238,7 +1564,8 @@ async fn dropping_a_pem_server_closes_joined_sessions_with_the_shutdown_code() {
         listener.handshake_timeout = WAIT;
         let mut server = QuicServer::bind(listener).unwrap();
         let address = server.local_addr();
-        let client = client::wt_client(Some(pem.hash())).unwrap();
+        let client =
+            web_transport_quinn::Client::from(client::wt_config(Some(pem.hash())).unwrap());
         let url = client::parse_url(&format!("https://{address}{MATCH_PATH}"), |request| {
             request.url
         })
@@ -2645,7 +2972,14 @@ async fn failed_dials_report_why_they_failed() {
         }
     };
     let silent = ConnectConfig::new(silent_udp.local_addr().unwrap().to_string());
+    // wall-clock: a silent destination gets only the initial dial budget.
+    let begun = Instant::now();
     let report = dial_report(&mut connect_webtransport(&silent)).await;
+    let elapsed = begun.elapsed();
+    assert!(
+        elapsed >= CONNECT_TIMEOUT && elapsed < Duration::from_secs(5),
+        "{elapsed:?}"
+    );
     assert_eq!(report.failed, [Some((WebTransport, TimedOut)), None]);
     // Darwin silently drops SYNs for a bound, non-listening socket.
     // Release it just before the dial to exercise a real TCP refusal.
@@ -2930,4 +3264,237 @@ fn named_certificate_validation_and_dev_pin() {
     pem.replace();
     certs.reload_pem(false).unwrap();
     assert_eq!(certs.hash(), Some(pin));
+}
+
+/// A slow line between one client and a server: `delay` each way, the same for every datagram, so
+/// a handshake always takes the same steps. `lost` picks the datagrams that never arrive, by their
+/// number from 1 with both directions counted together.
+struct SlowLine {
+    address: SocketAddr,
+    relay: tokio::task::JoinHandle<()>,
+}
+
+/// As slow as a line with 100 ms and up to 60 ms of jitter gets.
+const SLOW: Duration = Duration::from_millis(160);
+
+impl SlowLine {
+    async fn new(
+        server: SocketAddr,
+        delay: Duration,
+        mut lost: impl FnMut(u64) -> bool + Send + 'static,
+    ) -> Self {
+        Self::with_delays(server, move |n| (!lost(n)).then_some(delay)).await
+    }
+
+    async fn with_delays(
+        server: SocketAddr,
+        mut next: impl FnMut(u64) -> Option<Duration> + Send + 'static,
+    ) -> Self {
+        let any = (Ipv4Addr::LOCALHOST, 0);
+        let near = Arc::new(tokio::net::UdpSocket::bind(any).await.unwrap());
+        let far = Arc::new(tokio::net::UdpSocket::bind(any).await.unwrap());
+        far.connect(server).await.unwrap();
+        let address = near.local_addr().unwrap();
+        let relay = tokio::spawn(async move {
+            let (mut up, mut down) = ([0; 2048], [0; 2048]);
+            let mut client = None;
+            for number in 1.. {
+                let (to_server, body) = tokio::select! {
+                    Ok((len, from)) = near.recv_from(&mut up) => {
+                        client = Some(from);
+                        (true, up[..len].to_vec())
+                    }
+                    Ok(len) = far.recv(&mut down) => (false, down[..len].to_vec()),
+                };
+                let Some(delay) = next(number) else {
+                    continue;
+                };
+                let (near, far) = (near.clone(), far.clone());
+                tokio::spawn(async move {
+                    // wall-clock: the line's delay
+                    sleep(delay).await;
+                    let _ = if to_server {
+                        far.send(&body).await
+                    } else {
+                        near.send_to(&body, client.expect("the client spoke first"))
+                            .await
+                    };
+                });
+            }
+        });
+        Self { address, relay }
+    }
+}
+
+impl Drop for SlowLine {
+    fn drop(&mut self) {
+        self.relay.abort();
+    }
+}
+
+/// Replay the first 64 datagrams of the seed 3 line in #171. Microseconds, zero for loss.
+// Python: r = random.Random(3)
+// [0 if r.random() < .02 else round(r.uniform(100, 160) * 1000) for _ in range(64)]
+#[tokio::test]
+async fn seed_three_joins_with_100ms_delay_60ms_jitter_and_two_percent_loss() {
+    const TRACE: [u64; 64] = [
+        132654, 136235, 103932, 0, 115561, 159739, 150188, 138344, 138092, 131391, 140285, 145494,
+        118076, 151932, 143129, 142848, 123698, 126677, 152732, 108158, 157929, 137599, 130435,
+        121055, 135055, 140919, 151384, 140276, 151638, 154282, 142829, 149896, 117097, 151237,
+        105311, 124628, 117633, 152366, 136872, 143106, 152854, 130325, 118580, 135986, 111843,
+        136628, 102546, 118830, 153800, 127625, 138633, 133556, 156437, 125871, 114258, 158668,
+        132906, 0, 134798, 136948, 103605, 127975, 121155, 144282,
+    ];
+    assert_eq!(TRACE.iter().position(|&us| us == 0), Some(3));
+    let settings = ServerConfig::new(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
+        CertificateConfig::dev(),
+        test_policy(&[]),
+    );
+    let mut server = QuicServer::bind(settings).unwrap();
+    let line = SlowLine::with_delays(server.local_addr(), |n| {
+        let us = TRACE[(n as usize - 1) % TRACE.len()];
+        (us != 0).then(|| Duration::from_micros(us))
+    })
+    .await;
+    let mut endpoint = ConnectConfig::new(line.address.to_string());
+    endpoint.cert_hash = server.cert_hash();
+    // wall-clock: measure the dial against the client's five-second budget.
+    let begun = Instant::now();
+    let mut client = connect_webtransport(&endpoint);
+    let failed = until(|| {
+        let mut closed = false;
+        client.poll(&mut |event| closed |= matches!(event, Received::Closed(_)));
+        (closed || client.is_open()).then_some(closed)
+    })
+    .await;
+    assert!(
+        !failed,
+        "{:?} {:?}",
+        client.connect_report(),
+        server.admission_stats()
+    );
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    join(&mut server, &mut client).await;
+    assert_eq!(server.admission_stats(), AdmissionStats::default());
+}
+
+/// QUIC knows nothing of the line yet when one of the first datagrams is lost, and takes a second
+/// to send it again. The join still fits, with the limits a game gets unless it changes them.
+#[tokio::test]
+async fn a_lost_early_datagram_does_not_end_the_join_on_a_slow_line() {
+    // The last one is too slow for a server that allows 2 s.
+    let slower = (Duration::from_millis(200), 4);
+    let lines = (1..=6).map(|lost| (SLOW, lost)).chain([slower]);
+    let joins = lines.map(async |(delay, lost)| {
+        let mut settings = config(CertificateConfig::dev());
+        settings.handshake_timeout =
+            ServerConfig::new(settings.bind, CertificateConfig::dev(), test_policy(&[]))
+                .handshake_timeout;
+        let mut server = QuicServer::bind(settings).unwrap();
+        let line = SlowLine::new(server.local_addr(), delay, move |number| number == lost).await;
+        let mut endpoint = ConnectConfig::new(line.address.to_string());
+        endpoint.cert_hash = server.cert_hash();
+        let mut client = connect_webtransport(&endpoint);
+        let failed = until(|| {
+            let mut closed = false;
+            client.poll(&mut |event| closed |= matches!(event, Received::Closed(_)));
+            (closed || client.is_open()).then_some(closed)
+        })
+        .await;
+        let report = client.connect_report();
+        assert!(!failed, "datagram {lost} was lost at {delay:?}: {report:?}");
+        join(&mut server, &mut client).await;
+        assert_eq!(server.admission_stats(), AdmissionStats::default());
+    });
+    futures_util::future::join_all(joins).await;
+}
+
+#[tokio::test]
+async fn a_server_handshake_timeout_wins_over_failed_and_silent_addresses() {
+    let mut settings = config(CertificateConfig::dev());
+    settings.handshake_timeout = Duration::from_millis(500);
+    let server = QuicServer::bind(settings).unwrap();
+    let line = SlowLine::new(server.local_addr(), SLOW, |_| false).await;
+    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let invalid = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let addresses = vec![invalid, silent.local_addr().unwrap(), line.address];
+    let mut endpoint = ConnectConfig::new(nat64::tests::localhost_at(addresses));
+    endpoint.cert_hash = server.cert_hash();
+    let mut client = connect_webtransport(&endpoint);
+    let report = timeout(CONNECT_TIMEOUT, dial_report(&mut client))
+        .await
+        .expect("the server's timeout should end the dial while another address is silent");
+    assert_eq!(
+        report.failed[0],
+        Some((
+            TransportKind::WebTransport,
+            crate::transport::DialFailure::TimedOut
+        ))
+    );
+    assert_eq!(server.admission_stats().webtransport.handshake_timeouts, 1);
+}
+
+/// The server gives up while the QUIC handshake is unfinished (its answer was lost), and after it,
+/// before the match request. The client hears of both and does not wait for its own limit.
+#[tokio::test]
+async fn a_client_learns_that_the_server_gave_up_on_its_handshake() {
+    for lost in [Some(4), None] {
+        let mut settings = config(CertificateConfig::dev());
+        settings.handshake_timeout = Duration::from_millis(500);
+        let server = QuicServer::bind(settings).unwrap();
+        let line = SlowLine::new(server.local_addr(), SLOW, move |number| {
+            Some(number) == lost
+        })
+        .await;
+        let mut endpoint = ConnectConfig::new(line.address.to_string());
+        endpoint.cert_hash = server.cert_hash();
+        // wall-clock: the client's own limit is what must not end this
+        let begun = Instant::now();
+        let report = dial_report(&mut connect_webtransport(&endpoint)).await;
+        let took = begun.elapsed();
+        assert_eq!(
+            report.failed[0],
+            Some((
+                TransportKind::WebTransport,
+                crate::transport::DialFailure::TimedOut
+            )),
+            "lost {lost:?}"
+        );
+        assert!(took < CONNECT_TIMEOUT, "lost {lost:?}: took {took:?}");
+        assert_eq!(server.admission_stats().webtransport.handshake_timeouts, 1);
+    }
+}
+
+/// Clients that finish the QUIC handshake and never ask for a match lose their slots at the
+/// deadline, and are told so. Their IP can join again.
+#[tokio::test]
+async fn the_handshake_deadline_returns_a_stalled_quic_slot_to_its_ip() {
+    let pem = PemFixture::new("slow-quic-deadline");
+    let tls = pem.replace();
+    let mut settings = config(pem.config());
+    settings.handshake_timeout = Duration::from_secs(1);
+    let mut server = QuicServer::bind(settings).unwrap();
+    let address = server.local_addr();
+    let endpoint = quinn::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let mut stalled = Vec::new();
+    for _ in 0..PENDING_PER_SOURCE {
+        let connecting = endpoint.connect_with(quic_client(&tls), address, "127.0.0.1");
+        stalled.push(connecting.unwrap().await.unwrap());
+    }
+    for connection in stalled {
+        let closed = timeout(WAIT, connection.closed()).await.unwrap();
+        assert!(
+            matches!(&closed, quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code == HANDSHAKE_TIMED_OUT),
+            "{closed:?}"
+        );
+    }
+    let stats = server.admission_stats().webtransport;
+    assert_eq!(stats.handshake_timeouts, PENDING_PER_SOURCE as u64);
+    let mut dial = ConnectConfig::new(address.to_string());
+    dial.cert_hash = Some(pem.hash());
+    let mut newcomer = connect_webtransport(&dial);
+    open(&mut newcomer, TransportKind::WebTransport).await;
+    join(&mut server, &mut newcomer).await;
 }

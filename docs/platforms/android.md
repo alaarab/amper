@@ -42,8 +42,10 @@ Set the manifest's `android.app.lib_name` to the shared library basename
 without the `lib` prefix or `.so` suffix. The shell supplies the activity to
 winit, reuses its mobile Vulkan selection with a GL fallback, and drops and
 recreates the surface across suspend and resume. Audio uses the native Kira
-and CPAL path. Settings and the pipeline cache use the activity's private files
-directory.
+and CPAL path. Settings use the activity's private files directory, which is part
+of the player's backup. The pipeline cache goes to `settings::cache_dir()`, the
+private `no_backup` directory beside it. Put your own caches there too: when
+the files in the backup come to more than 25 MB, Android backs up none of them.
 
 The starter embeds its data with `include_bytes!` and
 `DataPath::from_bytes`. APK assets are not mapped into `DataRoot` in this

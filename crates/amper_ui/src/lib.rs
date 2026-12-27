@@ -199,8 +199,8 @@ pub trait Widget {
     ///
     /// A [`UiInput::Press`] is followed by [`UiInput::Release`] when the pointer lifts over the
     /// node, or by [`UiInput::PointerLeft`] when the press ends in any other way: it lifts
-    /// elsewhere, scrolls the list around the node, is cancelled, or a dialog opens. Stop
-    /// dragging on either.
+    /// elsewhere, scrolls the list around the node, is cancelled, a dialog opens, or the screen is
+    /// loaded again. Stop dragging on either.
     fn input(&mut self, _node: &NodeView<'_>, _ev: &UiInput) -> Option<UiAction> {
         None
     }

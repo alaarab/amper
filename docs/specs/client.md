@@ -1542,7 +1542,7 @@ dimension. Omit `sheet` for a static frame. Tiling and sheet playback are exclus
 | Web unlock | The `AudioManager` is created on the first pointer or key gesture (browsers start Web Audio suspended). Before that, one-shots are dropped (`expired_before_unlock`); loops and the last music request are held and start once the context runs. The context can stop again later (a call, an app switch, a device change): its state is read every frame, and while it is not running the mixer behaves as before the unlock, except that one-shots already playing are cut so they cannot all sound late when it resumes (`dropped_while_suspended`). A stopped context is asked to resume once a second, and at once by the next gesture. |
 | Music | Streamed natively on kira's decode thread. On the web, which has no such thread, packets are decoded on the main thread into a 65,536-frame buffer per lane (1.37 s at 48 kHz) that kira's mixer plays; a 100 ms browser timer and every frame top it up, so music continues while no frame runs (a hidden tab, whose timers browsers slow to about one a second). A main-thread stall longer than the buffer still interrupts it; the music then fades out and back in over 256 frames. |
 | Focus | Optional mute when unfocused (setting) |
-| Suspend | `Audio::set_suspended(true)` silences the master bus while the app is in the background; clearing it restores the sliders and the focus mute. Voices, loops and music keep their place, so a resume continues rather than restarts. |
+| Suspend | `Audio::set_suspended(true)` silences the master bus while the app is in the background; clearing it restores the sliders and the focus mute. With a native sound device, voices, loops and music keep their place, also when the device plays on, so a resume continues rather than restarts. If the game runs frames meanwhile, one-shots end after a second. In a browser they go on unheard while the audio context runs. |
 
 Games choose which music track and voice line to play.
 
@@ -1814,7 +1814,8 @@ the CPU texture pixels unless the game sets the flag. With `gpu: None` nothing u
 The **recorder** (`amper_client::testing::Recorder`) wraps the present-phase subsystems and logs every call (VFX spawn
 with recipe and anchor, sound, clip play with alignment, hit-stop, camera kick, world UI). Presenter tests assert on
 the log ("a contact event on a rig spawns the contact recipe at the victim's chest, holds the victim's timeline
-50 ms, kicks the camera"), with no renderer. The API stubs (10.3) ship the recorder first.
+50 ms, kicks the camera"), with no renderer. The API stubs (10.3) ship the recorder first. It holds 4096 calls. Then it
+prints a line and drops every later one until `clear`, and `dropped` counts them.
 
 A scene call records what the instance draws with as well as the look the caller passed:
 `SceneCall::Mesh(model, xf, look, payload)`, `SceneCall::Skinned(model, lod, rig, look, payload)` and

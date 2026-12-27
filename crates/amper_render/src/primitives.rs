@@ -38,6 +38,21 @@ pub fn vertex(position: Vec3, normal: Vec3) -> Vertex {
 
 /// One unskinned mesh from a triangle list, with its bounds.
 pub fn model(vertices: Vec<Vertex>, indices: Vec<u16>) -> Model {
+    indexed(vertices, Indices::U16(indices))
+}
+
+/// As [`model`], with indices of 32 bits where the vertices need them. Index 65,535 needs them too:
+/// WebGL 2 always takes it in 16 bits as the end of a strip.
+fn wide_model(vertices: Vec<Vertex>, indices: Vec<u32>) -> Model {
+    let indices = if vertices.len() < 1 << 16 {
+        Indices::U16(indices.into_iter().map(|index| index as u16).collect())
+    } else {
+        Indices::U32(indices)
+    };
+    indexed(vertices, indices)
+}
+
+fn indexed(vertices: Vec<Vertex>, indices: Indices) -> Model {
     let mut bounds = Bounds {
         min: Vec3::splat(f32::INFINITY),
         max: Vec3::splat(f32::NEG_INFINITY),
@@ -63,7 +78,7 @@ pub fn model(vertices: Vec<Vertex>, indices: Vec<u16>) -> Model {
                 material: None,
                 bounds,
                 vertices,
-                indices: Indices::U16(indices),
+                indices,
                 uv_scale: [1.0; 2],
                 uv_offset: [0.0; 2],
                 uv1: None,
@@ -106,11 +121,11 @@ pub fn disc(sides: u16, inner: f32) -> Model {
         vertices.push(vertex(rim * inner.clamp(0.0, 1.0), Vec3::Y));
         vertices.push(vertex(rim, Vec3::Y));
         if side < sides {
-            let a = side * 2;
+            let a = u32::from(side) * 2;
             indices.extend([a, a + 1, a + 2, a + 2, a + 1, a + 3]);
         }
     }
-    model(vertices, indices)
+    wide_model(vertices, indices)
 }
 
 /// A flat-shaded solid of revolution: `profile` is (height, radius) pairs from the base up,
@@ -151,12 +166,12 @@ fn faceted(sides: u16, profile: &[(f32, f32)], turn: f32, stretch: f32) -> Model
             normal = (points[2] - points[1]).cross(points[0] - points[1]);
         }
         let normal = normal.normalize_or_zero();
-        let base = vertices.len() as u16;
+        let base = vertices.len() as u32;
         vertices.extend(points.map(|point| vertex(point, normal)));
         indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
     };
     let (Some(&first), Some(&last)) = (profile.first(), profile.last()) else {
-        return model(vertices, indices);
+        return wide_model(vertices, indices);
     };
     for side in 0..sides {
         for pair in profile.windows(2) {
@@ -181,7 +196,7 @@ fn faceted(sides: u16, profile: &[(f32, f32)], turn: f32, stretch: f32) -> Model
             }
         }
     }
-    model(vertices, indices)
+    wide_model(vertices, indices)
 }
 
 /// A smooth sphere one unit across, resting on the ground, with `sides` segments around and
@@ -203,13 +218,14 @@ pub fn sphere_radius(radius: f32, sides: u16, rings: u16) -> Model {
             let normal = Vec3::new(cos * radial, y, sin * radial);
             vertices.push(vertex(normal * radius + Vec3::Y * radius, normal));
             if ring < rings && side < sides {
-                let a = ring * (sides + 1) + side;
-                let b = a + sides + 1;
+                let row = u32::from(sides) + 1;
+                let a = u32::from(ring) * row + u32::from(side);
+                let b = a + row;
                 indices.extend([a, b, a + 1, a + 1, b, b + 1]);
             }
         }
     }
-    model(vertices, indices)
+    wide_model(vertices, indices)
 }
 
 /// A smooth capsule standing on the ground: a cylinder of `radius` and twice `half_height`
@@ -218,12 +234,13 @@ pub fn capsule(radius: f32, half_height: f32, sides: u16, rings: u16) -> Model {
     let (sides, rings) = (sides.max(3), rings.max(1));
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
+    let (sides, rings) = (u32::from(sides), u32::from(rings));
     for ring in 0..=2 * rings + 1 {
         let top = ring > rings;
         let latitude = if top {
-            f32::from(ring - rings - 1) / f32::from(rings) * FRAC_PI_2
+            (ring - rings - 1) as f32 / rings as f32 * FRAC_PI_2
         } else {
-            (f32::from(ring) / f32::from(rings) - 1.0) * FRAC_PI_2
+            (ring as f32 / rings as f32 - 1.0) * FRAC_PI_2
         };
         let (y, radial) = latitude.sin_cos();
         let center = if top {
@@ -232,7 +249,7 @@ pub fn capsule(radius: f32, half_height: f32, sides: u16, rings: u16) -> Model {
             radius
         };
         for side in 0..sides {
-            let (sin, cos) = (f32::from(side) / f32::from(sides) * TAU).sin_cos();
+            let (sin, cos) = (side as f32 / sides as f32 * TAU).sin_cos();
             let normal = Vec3::new(cos * radial, y, sin * radial);
             vertices.push(vertex(normal * radius + Vec3::Y * center, normal));
             if ring > 0 {
@@ -242,7 +259,7 @@ pub fn capsule(radius: f32, half_height: f32, sides: u16, rings: u16) -> Model {
             }
         }
     }
-    model(vertices, indices)
+    wide_model(vertices, indices)
 }
 
 /// The colours [`lit_material_with`] and [`unlit_material_with`] bake into a material. An
@@ -459,6 +476,25 @@ mod tests {
             primitive(&sphere_radius(0.5, 16, 8)),
             primitive(&sphere(16, 8))
         );
+    }
+
+    #[test]
+    fn meshes_with_more_vertices_than_16_bits_count_keep_their_triangles() {
+        // 16 bits hold every index up to 65,534; WebGL 2 keeps 65,535 for itself.
+        for (model, last) in [
+            (sphere(254, 255), 65_279),
+            (sphere(255, 255), 65_535),
+            (sphere(256, 256), 66_048),
+            (capsule(0.5, 0.5, 256, 128), 66_047),
+            (disc(40_000, 0.5), 80_001),
+            (lathe(16_384, &[(0.0, 0.5), (1.0, 0.0)]), 131_071),
+        ] {
+            let part = primitive(&model);
+            assert_eq!(part.vertices.len(), last as usize + 1);
+            assert_eq!(part.indices.iter().max(), Some(last));
+            let short = matches!(part.indices, Indices::U16(_));
+            assert_eq!(short, last < 65_535, "{last}");
+        }
     }
 
     #[test]

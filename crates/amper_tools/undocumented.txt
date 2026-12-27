@@ -48,7 +48,6 @@ amper_accounts::client::AccountService
 amper_accounts::client::AccountService::change_password
 amper_accounts::client::AccountService::claim
 amper_accounts::client::AccountService::create
-amper_accounts::client::AccountService::guest
 amper_accounts::client::AccountService::player
 amper_accounts::client::AccountService::remembered
 amper_accounts::client::AccountService::resume

@@ -29,10 +29,8 @@ mod scene {
     use std::cell::RefCell;
 
     thread_local! {
-        /// The connected window scene, once UIKit has connected it.
-        static SCENE: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
-        /// Winit windows created before the scene connected.
-        static WAITING: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
+        /// The connected window scene and the winit windows, both on the main thread.
+        static STAGE: RefCell<super::Stage<Retained<AnyObject>>> = RefCell::default();
     }
 
     define_class!(
@@ -52,10 +50,10 @@ mod scene {
                 else {
                     return;
                 };
-                for window in WAITING.with_borrow_mut(std::mem::take) {
+                // Showing a window calls back into winit, so nothing stays borrowed.
+                for window in STAGE.with_borrow_mut(|stage| stage.connected(scene.clone())) {
                     show(&window, &scene);
                 }
-                SCENE.with_borrow_mut(|slot| *slot = Some(scene));
             }
         }
     );
@@ -134,10 +132,42 @@ mod scene {
                 let _: () = msg_send![view, setBackgroundColor: color];
             }
         }
-        match SCENE.with_borrow(Clone::clone) {
-            Some(scene) => show(&window, &scene),
-            None => WAITING.with_borrow_mut(|waiting| waiting.push(window)),
+        if let Some(scene) = STAGE.with_borrow_mut(|stage| stage.created(window.clone())) {
+            show(&window, &scene);
         }
+    }
+}
+
+/// The window scene and the windows that belong in it, whichever comes first.
+#[cfg(any(target_os = "ios", test))]
+struct Stage<T> {
+    scene: Option<T>,
+    windows: Vec<T>,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl<T> Default for Stage<T> {
+    fn default() -> Self {
+        Self {
+            scene: None,
+            windows: Vec::new(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl<T: Clone> Stage<T> {
+    /// UIKit connected `scene`. Returns the windows to show in it: all, since it can drop the
+    /// scene of an app in the background and connect another when the player comes back.
+    fn connected(&mut self, scene: T) -> Vec<T> {
+        self.scene = Some(scene);
+        self.windows.clone()
+    }
+
+    /// The app made `window`. Returns the scene to show it in, if one is connected.
+    fn created(&mut self, window: T) -> Option<T> {
+        self.windows.push(window);
+        self.scene.clone()
     }
 }
 
@@ -436,7 +466,7 @@ pub fn show_stopped(window: &winit::window::Window, error: &str) {
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod keyboard {
-    use super::geom::Rect;
+    use super::geom::{Point, Rect, Size};
     use objc2::{
         MainThreadMarker, MainThreadOnly, define_class, msg_send,
         rc::Retained,
@@ -447,8 +477,12 @@ mod keyboard {
     use std::cell::Cell;
 
     thread_local! {
-        /// The top of the keyboard's last end frame, in points from the top of the screen.
-        static TOP: Cell<Option<f64>> = const { Cell::new(None) };
+        static KEYBOARD: Cell<super::Keyboard> = const {
+            Cell::new(super::Keyboard {
+                frame: None,
+                hidden: false,
+            })
+        };
     }
 
     define_class!(
@@ -472,36 +506,98 @@ mod keyboard {
                     let value: Option<Retained<AnyObject>> = msg_send![&*info, objectForKey: &*key];
                     let Some(value) = value else { return };
                     let frame: Rect = msg_send![&*value, CGRectValue];
-                    TOP.set(Some(frame.origin.y));
+                    KEYBOARD.set(super::Keyboard {
+                        frame: Some([
+                            frame.origin.x,
+                            frame.origin.y,
+                            frame.size.width,
+                            frame.size.height,
+                        ]),
+                        ..KEYBOARD.get()
+                    });
                 }
+            }
+
+            // SAFETY: as above. A notice of the frame can come before or after these two.
+            #[unsafe(method(keyboardWillShow:))]
+            fn shown(&self, _: &AnyObject) {
+                hide(false);
+            }
+
+            // SAFETY: as above.
+            #[unsafe(method(keyboardWillHide:))]
+            fn hidden(&self, _: &AnyObject) {
+                hide(true);
             }
         }
     );
 
-    /// Starts following the keyboard's frame. Call once on the main thread.
+    fn hide(hidden: bool) {
+        KEYBOARD.set(super::Keyboard {
+            hidden,
+            ..KEYBOARD.get()
+        });
+    }
+
+    /// Starts following the keyboard. Call once on the main thread.
     pub(super) fn register() {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
-        let name = NSString::from_str("UIKeyboardWillChangeFrameNotification");
         // SAFETY: plain allocation and init of an NSObject subclass; the notification center
         // keeps a weak reference, so the observer is leaked to live as long as the app.
         unsafe {
             let observer: Retained<Observer> = msg_send![Observer::alloc(mtm), init];
             let center: Retained<AnyObject> =
                 msg_send![objc2::class!(NSNotificationCenter), defaultCenter];
-            let _: () = msg_send![&*center, addObserver: &*observer,
-                selector: sel!(keyboardWillChangeFrame:), name: &*name,
-                object: std::ptr::null::<AnyObject>()];
+            for (selector, name) in [
+                (
+                    sel!(keyboardWillChangeFrame:),
+                    "UIKeyboardWillChangeFrameNotification",
+                ),
+                (sel!(keyboardWillShow:), "UIKeyboardWillShowNotification"),
+                (sel!(keyboardWillHide:), "UIKeyboardWillHideNotification"),
+            ] {
+                let name = NSString::from_str(name);
+                let _: () = msg_send![&*center, addObserver: &*observer,
+                    selector: selector, name: &*name, object: std::ptr::null::<AnyObject>()];
+            }
             std::mem::forget(observer);
         }
     }
 
-    /// How many points of a window `height` points tall the keyboard covers.
-    pub(super) fn covered(height: f64) -> f32 {
-        TOP.get().map_or(0., |top| (height - top).clamp(0., height)) as f32
+    /// How many points at the bottom of `view` the keyboard covers.
+    pub(super) fn covered(view: &AnyObject) -> f32 {
+        KEYBOARD.get().covered(super::layers::size(view), |frame| {
+            let [x, y, width, height] = frame;
+            let frame = Rect {
+                origin: Point { x, y },
+                size: Size { width, height },
+            };
+            // SAFETY: UIKit getters on live objects, on the main thread.
+            unsafe {
+                let window: Option<Retained<AnyObject>> = msg_send![view, window];
+                let screen: Option<Retained<AnyObject>> =
+                    window.and_then(|window| msg_send![&*window, screen]);
+                let Some(screen) = screen else { return [0.; 4] };
+                let space: Retained<AnyObject> = msg_send![&*screen, coordinateSpace];
+                let frame: Rect = msg_send![view, convertRect: frame, fromCoordinateSpace: &*space];
+                [
+                    frame.origin.x,
+                    frame.origin.y,
+                    frame.size.width,
+                    frame.size.height,
+                ]
+            }
+        })
     }
 }
+
+#[cfg(any(target_os = "ios", test))]
+const RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+/// The longest time between two tries to get the session back.
+#[cfg(any(target_os = "ios", test))]
+const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 
 // Session activation and a running audio unit are separate acknowledgements.
 #[cfg(any(target_os = "ios", test))]
@@ -510,6 +606,12 @@ enum Recovery {
     #[default]
     Idle,
     Interrupted,
+    /// Sound should resume, since the interruption ended or the player came back, but iOS did not give the session.
+    Refused {
+        /// When to ask again, once a frame has set it.
+        next: Option<std::time::Instant>,
+        wait: std::time::Duration,
+    },
     Activated,
     Waiting {
         callbacks: u32,
@@ -526,7 +628,10 @@ struct Outstanding(std::cell::Cell<Recovery>);
 impl Outstanding {
     // An end without "should resume" leaves this true until the player leaves the app and comes back.
     fn interrupted(&self) -> bool {
-        matches!(self.0.get(), Recovery::Interrupted)
+        matches!(
+            self.0.get(),
+            Recovery::Interrupted | Recovery::Refused { .. }
+        )
     }
 
     fn began(&self) {
@@ -534,16 +639,35 @@ impl Outstanding {
     }
 
     fn ended(&self, should_resume: bool, activate: impl FnOnce() -> bool) {
-        if should_resume && matches!(self.0.get(), Recovery::Interrupted) && activate() {
-            self.0.set(Recovery::Activated);
+        if !self.interrupted() {
+            return;
         }
+        if !should_resume {
+            self.began();
+        } else if activate() {
+            self.0.set(Recovery::Activated);
+        } else if matches!(self.0.get(), Recovery::Interrupted) {
+            self.refused();
+        }
+    }
+
+    fn refused(&self) {
+        self.0.set(Recovery::Refused {
+            next: None,
+            wait: RETRY,
+        });
     }
 
     fn recover(&self, activate: impl FnOnce() -> bool, post: impl FnOnce()) {
         match self.0.get() {
-            Recovery::Interrupted if activate() => {
-                self.0.set(Recovery::Activated);
-                post();
+            Recovery::Interrupted | Recovery::Refused { .. } => {
+                if activate() {
+                    self.0.set(Recovery::Activated);
+                    post();
+                } else {
+                    // A call can still hold the session, and iOS may not say when it ends.
+                    self.refused();
+                }
             }
             // A new foreground transition gives a stalled unit another chance.
             Recovery::Waiting {
@@ -560,12 +684,28 @@ impl Outstanding {
     }
 
     fn poll(&self, callbacks: u32, now: std::time::Instant, retry: impl FnOnce()) {
-        let delay = std::time::Duration::from_millis(500);
         match self.0.get() {
+            Recovery::Refused { next: None, wait } => {
+                self.0.set(Recovery::Refused {
+                    next: Some(now + wait),
+                    wait,
+                });
+            }
+            Recovery::Refused {
+                next: Some(next),
+                wait,
+            } if now >= next => {
+                let wait = (wait * 2).min(LONGEST_WAIT);
+                self.0.set(Recovery::Refused {
+                    next: Some(now + wait),
+                    wait,
+                });
+                retry();
+            }
             Recovery::Activated => {
                 self.0.set(Recovery::Waiting {
                     callbacks,
-                    next: now + delay,
+                    next: now + RETRY,
                     retries: 0,
                 });
             }
@@ -580,7 +720,7 @@ impl Outstanding {
                     // Posting is synchronous. Our own observer must not reset the budget.
                     self.0.set(Recovery::Waiting {
                         callbacks,
-                        next: now + delay,
+                        next: now + RETRY,
                         retries: retries + 1,
                     });
                     retry();
@@ -817,21 +957,22 @@ pub fn attach_startup_window(window: &winit::window::Window, intro: bool) {
 pub fn safe_area(window: &winit::window::Window) -> [f32; 4] {
     // The view's own insets, read each time: winit's inner position and size lag behind a
     // rotation and keep the portrait insets in landscape.
-    let mut area = match layers::view(window) {
+    let view = layers::view(window);
+    let mut area = match &view {
         Some(view) => {
-            let i = layers::safe_insets(&view);
+            let i = layers::safe_insets(view);
             let area = [i.top, i.right, i.bottom, i.left].map(|v| v.max(0.) as f32);
             if layers::is_phone() {
-                turned(area, layers::size(&view))
+                turned(area, layers::size(view))
             } else {
                 area
             }
         }
         None => winit_safe_area(window),
     };
-    area[2] = area[2].max(keyboard::covered(
-        window.outer_size().height as f64 / window.scale_factor(),
-    ));
+    if let Some(view) = &view {
+        area[2] = area[2].max(keyboard::covered(view));
+    }
     thread_local! {
         static LAST: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([-1.; 4]) };
     }
@@ -913,6 +1054,43 @@ fn turned([top, right, bottom, left]: [f32; 4], [width, height]: [f64; 2]) -> [f
     }
 }
 
+/// How many points of a window `window` points tall a keyboard with this frame covers. Only one
+/// at the bottom edge counts. While it floats on an iPad, and when it goes without its sliding
+/// animation (Prefer Cross-Fade Transitions), UIKit reports an empty frame at the top instead.
+#[cfg(any(test, target_os = "ios"))]
+fn keyboard_cover(top: f64, height: f64, window: f64) -> f32 {
+    if height <= 0. || top + height < window - 1. {
+        return 0.;
+    }
+    (window - top).clamp(0., window) as f32
+}
+
+/// What the keyboard's notices said last.
+#[cfg(any(test, target_os = "ios"))]
+#[derive(Clone, Copy)]
+struct Keyboard {
+    /// Its end frame on the screen: left, top, width and height in points.
+    frame: Option<[f64; 4]>,
+    /// It is put away or floats. Its frame can lie inside the window after a rotation.
+    hidden: bool,
+}
+
+#[cfg(any(test, target_os = "ios"))]
+impl Keyboard {
+    /// How many points at the bottom of a window of this size it covers. `convert` turns a frame on
+    /// the screen into one in the window, which can move without a notice of the keyboard.
+    fn covered(self, window: [f64; 2], convert: impl FnOnce([f64; 4]) -> [f64; 4]) -> f32 {
+        let Some(frame) = self.frame.filter(|_| !self.hidden) else {
+            return 0.;
+        };
+        let [left, top, width, height] = convert(frame);
+        if left >= window[0] || left + width <= 0. {
+            return 0.;
+        }
+        keyboard_cover(top, height, window[1])
+    }
+}
+
 fn insets(full: [u32; 2], safe: [u32; 2], offset: [i32; 2], scale: f32) -> [f32; 4] {
     let axis = |i: usize| {
         let gap = full[i].saturating_sub(safe[i]);
@@ -952,6 +1130,64 @@ mod tests {
         let bar = [20., 0., 0., 0.];
         assert_eq!(turned(bar, sideways), bar);
         assert_eq!(turned([0.; 4], sideways), [0.; 4]);
+    }
+
+    #[test]
+    fn only_a_keyboard_at_the_bottom_takes_room() {
+        assert_eq!(keyboard_cover(620., 336., 956.), 336.);
+        assert_eq!(keyboard_cover(956., 336., 956.), 0., "put away");
+        // Without the sliding animation (Prefer Cross-Fade Transitions) and while it floats on an
+        // iPad, UIKit reports an empty frame at the top.
+        assert_eq!(keyboard_cover(0., 0., 956.), 0., "nothing is covered");
+        assert_eq!(keyboard_cover(300., 250., 1024.), 0., "floating");
+        // The bar over a hardware keyboard reaches below the screen.
+        assert_eq!(keyboard_cover(969., 400., 1024.), 55.);
+    }
+
+    #[test]
+    fn a_keyboard_put_away_before_a_rotation_takes_no_room_after_it() {
+        // An iPad on its side, 1180 by 820 points. Turning it upright brings no new frame.
+        let mut keyboard = Keyboard {
+            frame: Some([0., 420., 1180., 400.]),
+            hidden: false,
+        };
+        assert_eq!(keyboard.covered([1180., 820.], |frame| frame), 400.);
+        keyboard.frame = Some([0., 820., 1180., 400.]);
+        keyboard.hidden = true;
+        assert_eq!(keyboard.covered([820., 1180.], |frame| frame), 0.);
+    }
+
+    #[test]
+    fn a_keyboard_covers_the_part_of_a_window_that_lies_under_it() {
+        // An iPad on its side with a window somewhere on it: left, top, width and height.
+        let covered = |[x, y, width, height]: [f64; 4]| {
+            let keyboard = Keyboard {
+                frame: Some([0., 420., 1180., 400.]),
+                hidden: false,
+            };
+            keyboard.covered([width, height], |[left, top, w, h]| {
+                [left - x, top - y, w, h]
+            })
+        };
+        assert_eq!(covered([0., 0., 1180., 820.]), 400.);
+        assert_eq!(covered([200., 120., 600., 700.]), 400., "down to the edge");
+        assert_eq!(covered([200., 100., 600., 500.]), 180., "above the edge");
+        assert_eq!(covered([200., 0., 600., 400.]), 0., "above the keyboard");
+        assert_eq!(covered([200., 500., 600., 300.]), 300., "all of it");
+        assert_eq!(covered([1200., 0., 600., 820.]), 0., "beside it");
+    }
+
+    #[test]
+    fn a_scene_connected_again_gets_the_window_back() {
+        let mut stage = Stage::default();
+        assert_eq!(stage.created("window"), None);
+        assert_eq!(stage.connected("scene"), ["window"]);
+        // UIKit drops the scene of an app in the background and connects another later.
+        assert_eq!(stage.connected("next scene"), ["window"]);
+        let mut stage = Stage::default();
+        assert!(stage.connected("scene").is_empty());
+        assert_eq!(stage.created("window"), Some("scene"));
+        assert_eq!(stage.connected("next scene"), ["window"]);
     }
 
     #[test]
@@ -1036,6 +1272,85 @@ mod tests {
         state.ended(false, || panic!("resume was not allowed"));
         poll(14000, 9);
         assert_eq!(attempts.get(), 4);
+    }
+
+    #[test]
+    fn a_resume_that_ios_refuses_is_tried_again_until_the_session_is_free() {
+        let state = Outstanding::default();
+        // wall-clock: epoch for the injected retry clock
+        let start = std::time::Instant::now();
+        let tries = std::cell::Cell::new(0);
+        let poll = |ms, free: bool| {
+            state.poll(7, start + std::time::Duration::from_millis(ms), || {
+                tries.set(tries.get() + 1);
+                if free {
+                    // The observer hears the notice that a retry sends.
+                    state.ended(true, || true);
+                }
+            });
+        };
+        state.began();
+        poll(0, true);
+        assert_eq!(tries.get(), 0, "the call goes on");
+        state.ended(true, || false);
+        assert!(state.interrupted());
+        for frame in 0..600 {
+            poll(frame * 100, false);
+        }
+        assert!(state.interrupted());
+        assert!((5..=15).contains(&tries.get()), "{} tries", tries.get());
+        for frame in 600..700 {
+            poll(frame * 100, true);
+        }
+        assert!(!state.interrupted(), "no sound for the rest of the game");
+
+        // Another call, and an end that leaves the resume to the player.
+        state.began();
+        state.ended(true, || false);
+        state.began();
+        state.ended(false, || panic!("resume was not allowed"));
+        let before = tries.get();
+        for frame in 700..900 {
+            poll(frame * 100, true);
+        }
+        assert_eq!(tries.get(), before);
+    }
+
+    #[test]
+    fn sound_comes_back_when_ios_refuses_the_session_as_the_player_returns() {
+        let state = Outstanding::default();
+        // wall-clock: epoch for the injected retry clock
+        let start = std::time::Instant::now();
+        let poll = |ms, free: bool| {
+            state.poll(7, start + std::time::Duration::from_millis(ms), || {
+                if free {
+                    state.ended(true, || true);
+                }
+            });
+        };
+        // iOS took the session when it suspended the app, or a call did. It says nothing of the end.
+        state.began();
+        state.recover(|| false, || panic!("the session is not free"));
+        for frame in 0..50 {
+            poll(frame * 100, false);
+        }
+        assert!(state.interrupted(), "sound during a call");
+        for frame in 50..200 {
+            poll(frame * 100, true);
+        }
+        assert!(
+            !state.interrupted(),
+            "no sound until the player leaves again"
+        );
+
+        // The end of the call asks to wait for the player.
+        state.began();
+        state.recover(|| false, || {});
+        state.ended(false, || panic!("resume was not allowed"));
+        for frame in 200..400 {
+            poll(frame * 100, true);
+        }
+        assert!(state.interrupted());
     }
 
     #[test]

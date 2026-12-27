@@ -3,7 +3,7 @@
 GitHub Actions checks every PR and every push to `engine` on Ubuntu with the repository
 toolchain. Mesa supplies software Vulkan. Two more jobs lint the phone code,
 see [Phones](#phones). The heavy pipeline covers pinned
-rendering checks, the full gate, Windows hardware, browser backends, FXC
+rendering checks, the full gate, Windows hardware, a macOS client build, browser backends, FXC
 and a downstream build. See [Heavy CI setup](releases.md#heavy-ci-setup).
 The following sections also document standalone diagnostics.
 
@@ -23,10 +23,10 @@ The Linux jobs never compile the code behind `target_os = "android"` or `"ios"`.
 | Job | Target | Runner | Also linted |
 | --- | --- | --- | --- |
 | `android` | `aarch64-linux-android`, API 26 | Ubuntu, its own NDK | `hello_window_android` |
-| `ios` | `aarch64-apple-ios` | macOS, its Xcode | `hello_window`, `touch_controls`, `sign_in` |
+| `ios` | `aarch64-apple-ios` | Ubuntu, lint only | `hello_window`, `touch_controls`, `sign_in` |
 
-They use the default features with `net` and `intro`. They link nothing and start nothing, and they compile no unit tests.
-A missing symbol, a wrong picture or a crash on a phone does not show here.
+Both jobs lint the client with `net` and `intro`. Android also links the starter library with
+those features using the NDK. Neither job launches an app or checks device behavior.
 
 ## Starter projects
 

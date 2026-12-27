@@ -154,7 +154,10 @@ If you change the preset again during the wait, the shell uses the latest select
 The countdown in `confirm_remaining` starts once a picture was drawn with the new quality.
 You can confirm earlier, in the frame of the edit or during the wait. The edit is then saved
 after that picture. A quality that the device cannot draw therefore never reaches
-the settings file. Another edit during the wait needs its own confirmation. The point
+the settings file. Another edit during the wait needs its own confirmation.
+Lights, scale or VSync can change before that picture without losing the confirmation, but need
+one of their own. A confirmed quality that has not been drawn within 15 seconds is taken back.
+That time stands still while the window is minimized or hidden. The point
 light budget needs no new renderer and changes with the next frame.
 For a slider, send `confirm_display` when the player releases it, not for each step:
 each confirmation can write the settings file.
@@ -174,6 +177,51 @@ Changing presets on the Video page preserves manual scale.
 During initialization the renderer adopts the game's preset and quality.
 Calling `set_preset` here also returns a saved Video manual scale to Auto.
 Window and presentation changes still go through the normal game trial.
+
+## After a start without a picture
+
+If a quality takes the graphics device down, every start would end the same way. The shell
+therefore marks each start before it builds the device, and takes the mark away once the GPU
+has finished the first picture of the scene. A mark that is left over tells the next start that
+the one before crashed, was killed in the foreground or lost its device.
+
+That next start uses, in this order, the first quality that is not known to fail:
+
+1. The stored one, if it drew a picture on this computer before. It gets one more try, because
+   a single crash says little about it.
+2. The last qualities that drew a picture on this computer, newest first.
+3. The Low preset, or Mobile on a phone or tablet. This is what a computer uses on which no
+   quality ever drew a picture.
+
+If all of these failed too, the quality is not the reason, and the start uses the stored one.
+
+Only `preset`, `quality` and `render_scale` fall back. The game sees the quality in use in
+`cx.settings.display` from the startup function on. `cx.display.error` says why it is another
+one, as it does for a rejected change, and the Video page shows it. The settings file keeps the
+player's quality until the other one has drawn a picture. Then the shell writes the new quality
+to the file, and nothing else. If the player or another running copy saved another quality since
+the start read the file, that one stays.
+
+A game that loads its settings again in its startup function still gets the fallback. If it
+sets a quality of its own there, that one is used.
+
+These ends are not failures: closing the window, quitting, `SIGTERM`, `SIGINT` or `SIGHUP`,
+`std::process::exit` on Linux and macOS, the end of a Windows session, closing a browser tab,
+and errors that have nothing to do with the device, such as missing data. An app in the
+background, a hidden browser tab, and a desktop window that is minimized or that the system
+reports as covered can be killed without one. On Windows, end the game with
+`cx.shell.quit` while it loads; `std::process::exit` there looks like a crash. A window that does not
+answer because the program or the driver is busy, and is then killed, also counts as a crash. So
+can a power cut or a hard reboot before the first picture: a driver that stops the whole computer
+ends the same way.
+
+Each running copy has its own mark. A start waits up to a quarter of a second to be sure that
+the mark of another copy, which is loading at that moment, is not a dead one. The marks and the
+qualities that worked are in the folder `start` of the game's local data, so a settings file from
+another computer does not bring them along.
+A browser keeps them in local storage and needs Web Locks for them, which only pages with a
+secure origin have. On other pages no start is marked. A folder that cannot be written
+costs the mark, never the start.
 
 ## Saved settings
 

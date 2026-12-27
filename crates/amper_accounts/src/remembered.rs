@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn path(directory: &Path, authority: &str) -> PathBuf {
+pub(crate) fn path(directory: &Path, authority: &str) -> PathBuf {
     let digest = Sha256::digest(authority.to_ascii_lowercase());
     let filename = format!(
         "{}.json",
@@ -32,6 +32,11 @@ pub fn save(directory: &Path, authority: &str, value: Option<&Remembered>) -> io
             result => result,
         };
     };
+    write(&destination, value)
+}
+
+pub(crate) fn write(destination: &Path, value: &Remembered) -> io::Result<()> {
+    let directory = destination.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(directory)?;
     // tempfile creates private files on Unix by default. Persist replaces the old
     // entry in one filesystem operation, including on Windows.

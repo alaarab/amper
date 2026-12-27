@@ -43,9 +43,8 @@ pub enum FileState<'a> {
 }
 
 fn is_model_source(path: &DataPath) -> bool {
-    let path = path.as_path();
     crate::io::is_pack(path)
-        || path
+        || crate::io::file_name(path, cfg!(target_arch = "wasm32"))
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"))
 }
@@ -53,6 +52,9 @@ fn is_model_source(path: &DataPath) -> bool {
 enum FileSlot {
     Loading {
         model_source: bool,
+        /// Ends the download when the slot is released or replaced.
+        #[cfg(target_arch = "wasm32")]
+        _request: Option<super::web::PackRequest>,
     },
     Ready {
         bytes: Arc<[u8]>,
@@ -124,6 +126,8 @@ impl Assets {
             id.index,
             FileSlot::Loading {
                 model_source: is_model_source(path),
+                #[cfg(target_arch = "wasm32")]
+                _request: None,
             },
         );
         id
@@ -139,7 +143,8 @@ impl Assets {
                 model_source,
             },
             None => {
-                if let Err(error) = files.submit(index, &path) {
+                let submitted = files.submit(index, &path);
+                if let Err(error) = &submitted {
                     let _ = files.send.send(Completed {
                         index,
                         result: Err(path.error(error).to_string()),
@@ -147,7 +152,11 @@ impl Assets {
                         _source: None,
                     });
                 }
-                FileSlot::Loading { model_source }
+                FileSlot::Loading {
+                    model_source,
+                    #[cfg(target_arch = "wasm32")]
+                    _request: submitted.ok(),
+                }
             }
         };
         files.slots.insert(index, slot);
@@ -168,8 +177,10 @@ impl Assets {
 
     /// Drops the stored bytes and marks the request as `Released`, even if its read is pending.
     pub fn release_file(&mut self, id: FileId) {
-        if id.owner == self.files.owner {
-            self.files.slots.remove(&id.index);
+        if id.owner == self.files.owner
+            && let Some(FileSlot::Loading { .. }) = self.files.slots.remove(&id.index)
+        {
+            self.streams.forget_file(id);
         }
     }
 }
@@ -200,7 +211,13 @@ impl Files {
     pub(super) fn poll(&mut self) {
         while let Ok(Completed { index, result, .. }) = self.receive.try_recv() {
             if let Some(slot @ FileSlot::Loading { .. }) = self.slots.get_mut(&index) {
-                let model_source = matches!(slot, FileSlot::Loading { model_source: true });
+                let model_source = matches!(
+                    slot,
+                    FileSlot::Loading {
+                        model_source: true,
+                        ..
+                    }
+                );
                 *slot = match result {
                     Ok(bytes) => FileSlot::Ready {
                         bytes,
@@ -239,13 +256,15 @@ impl Files {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn submit(&mut self, index: usize, path: &DataPath) -> Result<(), Error> {
+    fn submit(&mut self, index: usize, path: &DataPath) -> Result<super::web::PackRequest, Error> {
+        let request = super::web::PackRequest::new()?;
+        let signal = request.signal();
         let path = path.clone();
         let output = self.send.clone();
         let mut source = self.source_bytes.track(is_model_source(&path));
         wasm_bindgen_futures::spawn_local(
             amper_client_core::heap_scope!(async Assets, async move {
-                let result = load_web(&path, &mut source)
+                let result = load_web(&path, &signal, &mut source)
                     .await
                     .map_err(|error| path.error(error).to_string());
                 source.set(result.as_ref().map_or(0, |bytes| bytes.len()));
@@ -256,7 +275,7 @@ impl Files {
                 });
             }),
         );
-        Ok(())
+        Ok(request)
     }
 }
 
@@ -311,6 +330,7 @@ fn read_file(path: &DataPath, limit: u64) -> Result<Arc<[u8]>, String> {
 #[cfg(target_arch = "wasm32")]
 async fn load_web(
     path: &DataPath,
+    signal: &web_sys::AbortSignal,
     source: &mut super::web::SourceReservation,
 ) -> Result<Arc<[u8]>, Error> {
     use super::{download::Download, web::read_body_shared};
@@ -318,6 +338,7 @@ async fn load_web(
     let window = web_sys::window().ok_or("fetch requires a browser window")?;
     let url = path.as_path().to_str().ok_or("asset URL must be UTF-8")?;
     let opened = Download::new(&window, url)
+        .cancelled_by(signal)
         .open(false)
         .await?
         .ok_or("missing asset response")?;

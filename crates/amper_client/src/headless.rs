@@ -3271,8 +3271,8 @@ mod tests {
         id: ModelId,
         budget: Option<usize>,
         show: Show,
-        /// Another model, which the scene draws before `id`.
-        first: Option<ModelId>,
+        /// Other models, which the scene draws before `id`.
+        first: Vec<ModelId>,
         uploaded: bool,
     }
 
@@ -3293,7 +3293,7 @@ mod tests {
                 cx.render.set_upload_budget(bytes);
             }
             self.uploaded = cx.render.uploaded(cx.assets, self.id);
-            if let Some(first) = self.first {
+            for &first in &self.first {
                 cx.scene.mesh(first, Affine3A::IDENTITY, &Look::default());
             }
             let view = TargetView {
@@ -3329,7 +3329,7 @@ mod tests {
                     id,
                     budget,
                     show,
-                    first: None,
+                    first: Vec::new(),
                     uploaded: false,
                 })
             },
@@ -3399,7 +3399,7 @@ mod tests {
         let assets = client.runtime.assets_mut();
         let first = assets.reserve_terrain()?;
         assets.publish_terrain(first, large_model(BLUE));
-        client.game().first = Some(first);
+        client.game().first = vec![first];
         client.step(4);
         // Its vertices leave main memory once all of a model is uploaded.
         let whole = |client: &Headless<Large>, id| {
@@ -3424,7 +3424,7 @@ mod tests {
         // The smallest budget: any other upload uses it up.
         let mut client = large(Some(1), Show::Ahead)?;
         let changing = client.runtime.assets_mut().reserve_terrain()?;
-        client.game().first = Some(changing);
+        client.game().first = vec![changing];
         for _ in 0..30 {
             let assets = client.runtime.assets_mut();
             assets.publish_terrain(changing, still(scene_model()));
@@ -3446,7 +3446,7 @@ mod tests {
         let [queued, changing] = [assets.reserve_terrain()?, assets.reserve_terrain()?];
         assets.publish_terrain(queued, painted(RED, 3584));
         client.game().id = queued;
-        client.game().first = Some(changing);
+        client.game().first = vec![changing];
         for _ in 0..3 {
             assert!(!client.game().uploaded);
             let assets = client.runtime.assets_mut();
@@ -3455,6 +3455,187 @@ mod tests {
         }
         assert!(client.game().uploaded);
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_drawn_model_without_room_beside_the_others_goes_first_in_the_next_frame()
+    -> Result<(), Error> {
+        // As above, but nothing asks for the model ahead: the scene only draws it.
+        let mut client = large(Some(4 * MIB), Show::Scene)?;
+        let assets = client.runtime.assets_mut();
+        let [drawn, changing] = [assets.reserve_terrain()?, assets.reserve_terrain()?];
+        assets.publish_terrain(drawn, painted(RED, 3584));
+        client.game().id = drawn;
+        client.game().first = vec![changing];
+        for _ in 0..3 {
+            assert!(!client.game().uploaded);
+            let assets = client.runtime.assets_mut();
+            assets.publish_terrain(changing, painted(BLUE, 1024));
+            client.step(1);
+        }
+        assert!(client.game().uploaded);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_large_model_replaced_half_way_is_drawn_beside_small_uploads() -> Result<(), Error> {
+        let mut client = large(Some(4 * MIB), Show::Scene)?;
+        client.step(1);
+        let id = client.game().id;
+        let assets = client.runtime.assets_mut();
+        let changing = assets.reserve_terrain()?;
+        assets.publish_terrain(id, large_model(BLUE));
+        client.game().first = vec![changing];
+        for _ in 0..3 {
+            assert!(!client.game().uploaded);
+            let assets = client.runtime.assets_mut();
+            assets.publish_terrain(changing, painted(BLUE, 1024));
+            client.step(1);
+        }
+        assert!(client.game().uploaded);
+        Ok(())
+    }
+
+    /// Asks once for a model ahead and notes whether the engine still waits for it.
+    #[cfg(target_os = "linux")]
+    struct AsksOnce {
+        id: ModelId,
+        ask: bool,
+        waits: bool,
+        error: Option<String>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Game for AsksOnce {
+        fn simulate(&mut self, _: &mut SimCx<'_>) {}
+        fn present(&mut self, cx: &mut PresentCx<'_>) {
+            if std::mem::take(&mut self.ask) {
+                cx.render.upload_model(self.id);
+            }
+            self.waits = cx.render.preparing();
+            self.error = cx.render.upload_error(cx.assets, self.id);
+        }
+        fn ui(&mut self, _: &mut UiCx<'_>) {}
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_released_model_whose_file_is_gone_leaves_the_upload_queue() -> Result<(), Error> {
+        use crate::shell::gpu::{OFFSCREEN_FORMAT, Renderer};
+
+        let file = std::env::temp_dir().join(format!("amper-gone-{}.zpak", std::process::id()));
+        let pack = assets::write_zpak(&still(scene_model()), 16, &assets::RustBlockEncoder)?;
+        std::fs::write(&file, pack)?;
+        let mut client = Headless::new(
+            HeadlessConfig {
+                gpu: Gpu::Lavapipe,
+                size: [32, 16],
+                ..Default::default()
+            },
+            |cx| {
+                let source = DataPath::new(&file);
+                let id = cx.assets.request_path(source, None, false)?;
+                wait_for_test_models(cx.assets, &[id])?;
+                Ok(AsksOnce {
+                    id,
+                    ask: true,
+                    waits: false,
+                    error: None,
+                })
+            },
+        )?;
+        client.step(2);
+        let id = client.game().id;
+        assert_eq!(client.game().error, None);
+        assert!(!client.game().waits && client.assets().pixels_released(id));
+
+        // A new renderer needs the pixels again.
+        std::fs::remove_file(&file)?;
+        let (target, renderer) = client.target.as_mut().expect("real GPU");
+        *renderer = Renderer::new(&target.gpu, OFFSCREEN_FORMAT, client.runtime.render_setup())?;
+        client.game().ask = true;
+        client.step(1);
+        assert!(client.game().waits);
+        // wall-clock: the loader thread answers on its own time
+        let started = std::time::Instant::now();
+        while client.game().waits && started.elapsed() < std::time::Duration::from_secs(10) {
+            client.step(1);
+            // wall-clock: poll backoff while the loader thread restores the model
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(client.assets().error(id).is_some());
+        assert!(!client.game().waits, "a still menu would never save power");
+        let error = client.game().error.take().unwrap();
+        assert!(error.contains("could not be restored"), "{error}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_game_hears_why_a_model_did_not_upload_until_a_good_version_comes() -> Result<(), Error> {
+        let mut client = Headless::new(
+            HeadlessConfig {
+                gpu: Gpu::Lavapipe,
+                size: [32, 16],
+                ..Default::default()
+            },
+            |cx| {
+                let id = cx.assets.reserve_terrain()?;
+                let mut broken = still(scene_model());
+                broken.textures[0].mips[0].bytes.pop();
+                cx.assets.publish_terrain(id, broken);
+                Ok(AsksOnce {
+                    id,
+                    ask: true,
+                    waits: false,
+                    error: None,
+                })
+            },
+        )?;
+        client.step(2);
+        let error = client.game().error.clone().unwrap();
+        assert!(error.contains("invalid mip 0"), "{error}");
+
+        let id = client.game().id;
+        let assets = client.runtime.assets_mut();
+        assets.publish_terrain(id, still(scene_model()));
+        client.game().ask = true;
+        client.step(2);
+        assert_eq!(client.game().error, None);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_model_that_cannot_upload_takes_no_turn_from_one_that_can() -> Result<(), Error> {
+        let mut client = large(Some(4 * MIB), Show::Ahead)?;
+        let assets = client.runtime.assets_mut();
+        let [queued, broken] = [assets.reserve_terrain()?, assets.reserve_terrain()?];
+        assets.publish_terrain(queued, painted(RED, 3584));
+        // As large as the other one: beside what each frame draws anew, it would need a turn too.
+        let mut model = painted(BLUE, 3584);
+        model.textures[0].mips[0].bytes.pop();
+        assets.publish_terrain(broken, model);
+        let changing = assets.reserve_terrain()?;
+        // It has failed once before the other one waits behind what each frame draws anew.
+        client.game().first = vec![broken];
+        client.game().show = Show::Nothing;
+        client.step(1);
+        client.game().first = vec![changing, broken];
+        client.game().show = Show::Ahead;
+        client.game().id = queued;
+        for _ in 0..4 {
+            assert!(!client.game().uploaded);
+            let assets = client.runtime.assets_mut();
+            assets.publish_terrain(changing, painted(BLUE, 1024));
+            client.step(1);
+            if client.game().uploaded {
+                return Ok(());
+            }
+        }
+        panic!("the broken model holds up the queued one");
     }
 
     #[cfg(target_os = "linux")]

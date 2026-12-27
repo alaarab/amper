@@ -4,19 +4,27 @@
 
 use super::{
     OFFSET_QUERY, TransportKind,
-    client::{dev_pin_tls, parse_url, preferred, remember, wt_client, wt_connect, wt_failure},
+    client::{
+        certificate_refused, dev_pin_tls, dial_tcp, parse_url, preferred, remember, wt_connect,
+        wt_failure,
+    },
     fallback, header, nat64,
 };
 use crate::{
     status::{STATUS_LIMIT, STATUS_PATH, ServerStatus},
     transport::DialFailure,
 };
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use rustls::{CertificateError, pki_types::ServerName};
-use std::{fmt, io, sync::Arc};
+use std::{
+    fmt, io,
+    pin::Pin,
+    sync::{Arc, mpsc},
+    thread,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    time::{Duration, timeout},
+    time::{Duration, Instant, timeout},
 };
 use tokio_rustls::TlsConnector;
 use web_transport_quinn::{ClientError, ConnectError, Session};
@@ -152,6 +160,53 @@ pub fn fetch_status(authority: &str, pin: [u8; 32]) -> Result<ServerStatus, Fetc
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error).into())
 }
 
+/// Runs `request` to its end while the calling thread waits and writes the body to `sink`. The
+/// request has a thread of its own, because the caller's can already be running a runtime, and
+/// that would not start another.
+fn wait(
+    sink: &mut dyn io::Write,
+    request: impl AsyncFnOnce(&mut dyn io::Write) -> Result<u64, FetchError> + Send,
+) -> Result<u64, FetchError> {
+    let (parts, body) = mpsc::sync_channel(0);
+    let (replies, written) = mpsc::channel();
+    // The scope owns both ends here: a `sink` that panics drops them, and the request ends.
+    thread::scope(move |scope| {
+        let worker = thread::Builder::new()
+            .name("amper-net-fetch".into())
+            .spawn_scoped(scope, move || {
+                super::runtime()?.block_on(request(&mut Relay { parts, written }))
+            })?;
+        for part in body {
+            let part: Vec<u8> = part;
+            if replies.send(sink.write_all(&part)).is_err() {
+                break;
+            }
+        }
+        worker
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the request's thread panicked").into()))
+    })
+}
+
+/// Hands each part of a body to the thread in [wait] and waits until it is written.
+struct Relay {
+    parts: mpsc::SyncSender<Vec<u8>>,
+    written: mpsc::Receiver<io::Result<()>>,
+}
+
+impl io::Write for Relay {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let gone = || io::Error::from(io::ErrorKind::BrokenPipe);
+        self.parts.send(buf.to_vec()).map_err(|_| gone())?;
+        self.written.recv().map_err(|_| gone())??;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Drops the first `skip` bytes: the part of a whole answer the caller already has.
 struct Rest<'a> {
     sink: &'a mut dyn io::Write,
@@ -251,31 +306,107 @@ fn session_get(
 ) -> Result<u64, FetchError> {
     check_path(path)?;
     check_agent(authority)?;
-    super::runtime()?.block_on(async {
-        let client = wt_client(Some(pin)).map_err(|error| io::Error::other(error.to_string()))?;
+    wait(sink, async |sink| {
         let url = parse_url(&format!("https://{authority}{path}"), |request| request.url)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad server address"))?;
-        let (_client, session) = timeout(CONNECT, wt_connect(client, Some(pin), url))
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-            .map_err(session_refused)?;
-        let result = read_stream(&session, limit, sink).await;
-        if result.is_ok() {
-            // The last bytes are acknowledged while this waits; the server then closes.
-            let _ = timeout(CLOSE_GRACE, session.closed()).await;
-        }
-        session.close(u32::from(result.is_err()), b"");
-        result
+        let until = Instant::now() + CONNECT;
+        let (_client, session) = timeout(
+            CONNECT,
+            wt_connect(Some(pin), url, until, &Default::default()),
+        )
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+        .map_err(session_refused)?;
+        read_session(&session, limit, sink).await
     })
 }
 
-async fn read_stream(
+/// Reads the one file of `session` and closes it.
+pub(super) async fn read_session(
     session: &Session,
     limit: u64,
     sink: &mut dyn io::Write,
 ) -> Result<u64, FetchError> {
-    let mut stream =
-        stalled(async { session.accept_uni().await.map_err(io::Error::other) }).await?;
+    let mut open = Streams::default();
+    let result = read_stream(session, &mut open, limit, sink).await;
+    if result.is_ok() {
+        // The last bytes are acknowledged while this waits; the server then closes.
+        let _ = timeout(CLOSE_GRACE, session.closed()).await;
+    }
+    session.close(u32::from(result.is_err()), b"");
+    result
+}
+
+/// The server's stream. [Session::accept_uni] reports a close before a stream that came first, so
+/// it loses a short file whose session is already closed. The connection still has the stream.
+/// `open` keeps what must stay open beside the file.
+async fn accept_stream(session: &Session, open: &mut Streams) -> io::Result<quinn::RecvStream> {
+    let connection: &quinn::Connection = session;
+    let mut closed = None;
+    loop {
+        tokio::select! {
+            stream = connection.accept_uni(), if closed.is_none() => match stream {
+                Ok(stream) => open.heads.push(Box::pin(head(stream))),
+                Err(error) => closed = Some(error),
+            },
+            Some(head) = open.heads.next() => match head {
+                Ok((WEBTRANSPORT, stream)) => return Ok(stream),
+                Ok((QPACK_ENCODER | QPACK_DECODER, stream)) => open.critical.push(stream),
+                // Another type, another session, or a stream without a whole header.
+                _ => {}
+            },
+            else => return Err(io::Error::other(closed.expect("the connection still opens streams"))),
+        }
+    }
+}
+
+/// The type of a WebTransport stream. The session's number follows it.
+const WEBTRANSPORT: u64 = 0x54;
+const QPACK_ENCODER: u64 = 2;
+const QPACK_DECODER: u64 = 3;
+
+type Head = io::Result<(u64, quinn::RecvStream)>;
+
+/// The server's other streams on a connection, 16 at most ([super::quic_config]). Dropping one stops it, and
+/// HTTP/3 ends a connection whose QPACK streams stop.
+#[derive(Default)]
+struct Streams {
+    /// Those whose first bytes have not come yet.
+    heads: FuturesUnordered<Pin<Box<dyn Future<Output = Head> + Send>>>,
+    critical: Vec<quinn::RecvStream>,
+}
+
+/// Reads the type of a stream, and of a WebTransport stream the session's number.
+async fn head(mut stream: quinn::RecvStream) -> Head {
+    let kind = varint(&mut stream).await?;
+    // The number is that of the stream which opened the session: the connection's first.
+    if kind == WEBTRANSPORT && varint(&mut stream).await? != 0 {
+        return Err(bad("a stream of another session"));
+    }
+    Ok((kind, stream))
+}
+
+/// QUIC's integer, whose first two bits give its length.
+async fn varint(stream: &mut quinn::RecvStream) -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    let read = stream.read_exact(&mut bytes[..1]).await;
+    read.map_err(io::Error::other)?;
+    let length = 1 << (bytes[0] >> 6);
+    bytes[0] &= 0x3f;
+    let read = stream.read_exact(&mut bytes[1..length]).await;
+    read.map_err(io::Error::other)?;
+    Ok(bytes[..length]
+        .iter()
+        .fold(0, |value, &byte| value << 8 | u64::from(byte)))
+}
+
+async fn read_stream(
+    session: &Session,
+    open: &mut Streams,
+    limit: u64,
+    sink: &mut dyn io::Write,
+) -> Result<u64, FetchError> {
+    let mut stream = stalled(accept_stream(session, open)).await?;
     let mut length = [0; 8];
     stalled(async {
         stream
@@ -357,7 +488,9 @@ fn https_get_from(
 ) -> Result<u64, FetchError> {
     check_path(path)?;
     check_agent(authority)?;
-    super::runtime()?.block_on(get(authority, pin, path, offset, limit, sink))
+    wait(sink, async |sink| {
+        get(authority, pin, path, offset, limit, sink).await
+    })
 }
 
 async fn get(
@@ -375,10 +508,13 @@ async fn get(
     let port = port.parse().map_err(|_| bad_address())?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let name = ServerName::try_from(host.to_owned()).map_err(|_| bad_address())?;
+    let until = Instant::now() + CONNECT;
     let connect = async {
-        let tcp = TcpStream::connect(nat64::lookup(host, port).await?.as_slice()).await?;
-        tcp.set_nodelay(true)?;
-        TlsConnector::from(Arc::new(tls)).connect(name, tcp).await
+        let addresses = nat64::lookup(host, port).await?;
+        let connector = TlsConnector::from(Arc::new(tls));
+        let open = move |tcp| connector.connect(name.clone(), tcp);
+        let same = std::convert::identity;
+        dial_tcp(&addresses, until, open, same, certificate_refused).await
     };
     let mut stream = timeout(CONNECT, connect)
         .await

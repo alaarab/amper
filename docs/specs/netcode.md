@@ -92,7 +92,11 @@ The network layer emits no new wire codes.
 
 - **Connect order (client).** WebTransport to `https://host:port/match`. If the browser has no `WebTransport`, or
   the session is not ready within 2.5 s, open `wss://host:port/match/ws`. Remember the choice for that server for
-  10 minutes. Native clients use the same order. Then open the control stream and send `Join`.
+  10 minutes. Native clients use the same order, and wait up to 5 s for a server that took up the QUIC handshake
+  within the 2.5 s. Then open the control stream and send `Join`.
+- **Handshake limit (server).** 4 s from the first packet to an open session (`ServerConfig::handshake_timeout`), which
+  leaves room to send one lost early packet again. Past it the server closes the QUIC connection with 0x10d, and the
+  native client reports `DialFailure::TimedOut` at once.
 
 ### 2.2 The `Transport` traits (`amper_net::transport`)
 
@@ -158,7 +162,7 @@ to everything that needs a clock, so the simulator can drive the same code on vi
 | --- | --- | --- |
 | Certificate | ECDSA P-256 leaf minted at startup, self-signed or signed by a local dev CA. Valid for 13 days starting one hour before minting. SANs include `localhost`, loopback, the bound IP, and any configured host and LAN IPs. | ACME (Let's Encrypt) per host name, one certificate shared by QUIC and TCP. `rustls-acme` with TLS-ALPN-01 on TCP 443, or certbot with HTTP-01 when 443 is taken (then the server loads the PEM files). Renew at 30 days left. The server compares the modification time and length of both PEM files every 30 s and loads a changed pair through a `ResolvesServerCert`: new handshakes on both listeners get the renewed certificate within 30 s and open sessions keep their keys. A pair that does not parse or match keeps the old identity and is tried again at the next check, so a renewal hook replaces each file with a rename. `QuicServer::reload_pem` loads at once and returns the error. |
 | Browser trust | WebTransport accepts `?certHash=` on the dev page, using the current leaf hash from the server's startup output or `/cert-hash`. WSS uses the browser's certificate store. | System roots. |
-| Native trust | Set `ConnectConfig::cert_hash` from a trusted dev server. WebTransport and WSS both pin the leaf. Native WSS also checks the certificate's name and validity dates. | Leave `cert_hash` unset and use system CA verification. |
+| Native trust | Set `ConnectConfig::cert_hash` from a trusted dev server. WebTransport and WSS both pin the leaf and check its validity dates. Native WSS also checks its name. WebTransport and the pinned downloads do not: the pin already says which certificate it is. | Leave `cert_hash` unset and use system CA verification. |
 | Rotation | Regenerated at every start and when 12 days old; the old hash keeps working for open sessions | ACME renewal; the PEM files are picked up within 30 s (above), with no restart |
 
 For browser WSS, mint a local root once with `CertificateConfig::generate_dev_ca()`.
@@ -363,7 +367,8 @@ pub trait Entity: Delta {
 - **Slot assignment is per connection and lives in `amper_net`.** The game hands over its entities as a list sorted by
   `NetId`; the session keeps each net id in the slot it had and gives new ones the lowest free slot. A freed slot is
   not reused until the client has acknowledged a snapshot in which it was empty, so an older baseline can never
-  confuse two entities.
+  confuse two entities. The final view of a match cannot wait for that. In it a new entity takes the slot of one that
+  left, because the view goes out as a keyframe and the client drops its older baselines for it.
 - **Records.** Each record is `slot` (7 bits), `op` (2 bits), payload:
 
 | `op` | Meaning | Payload |
@@ -550,7 +555,9 @@ estimate and derives three clocks from it.
 - **Sampling.** Each decoded view is complete, so the client interpolates each entity between the two decoded views
   around `R(t)`: positions linearly, angles along the short arc, everything discrete from the older view.
 - **Stale entities.** An entity deferred in the newer view has no sample there; the client treats it as missing at
-  that tick and interpolates or extrapolates from its last known samples.
+  that tick and interpolates or extrapolates from its last known samples. An entity deferred
+  in all of the client's views is held where it was last shown, also if those views build on one from before its
+  spawn. One that is not shown waits for a fresh sample.
 - **Extrapolation.** Past the newest sample: units continue linearly from their last two samples for at most 6 ticks
    (100 ms), then hold. The game can use additional motion fields to extrapolate and clamp to world bounds.
 - **Lower floor.** With the interval floor and 60 Hz snapshots, `m2-gate` runs without holds and `bad` holds no
@@ -727,13 +734,25 @@ loop:
   matches passes one raw clock to every call. Between steps the host may change the world (`world_mut`) to queue
   commands the next step applies. After each step the journal record is made from the world (`set_journal`), and a
   delayed spectator replica is handed the same view (`SpectatorReplica::follow`). When the match ends
-  (`finish`, or `Replicate::ended`) the world and seat inputs stop. Player connections receive the final
+  (`finish`, or `Replicate::ended`) the world and seat inputs stop. Every connection receives the final
   view on the keyframe stream and outstanding reliable events on the control stream. This happens on
-  the ending step for `Replicate::ended` and the next scheduled step for an explicit `finish`. A complete
+  the ending step for `Replicate::ended` and the next scheduled step for an explicit `finish`. A
+  spectator gets it on its first snapshot tick on which its source shows the last tick of the match. A complete
   final datagram can arrive first with the same sequence. Tail steps retry an unacknowledged or failed
   final frame without dropping the player,
   and serve any newly admitted connection the final view with a fresh event sequence. The schedule tick
   keeps counting and spectator sources are still served, so a delayed replica plays out its tail. `next_snapshot_tick` is the snapshot phase.
+- **The end reaches every client.** A keyframe has no flags. If the game set `finished`, tail steps therefore repeat
+  the flags once the client has acknowledged the final view: eight 8-byte datagrams, at least 100 ms apart (133 ms for
+  a spectator with four ticks between snapshots), with the sequence of that view. There are none if the final view is
+  larger than a keyframe can be. The first datagram with `finished` whose view a client already holds as its newest
+  gives it the flags of that view. An older client counts a duplicate and ignores it. Once a client knows that the match
+  finished, that stays until a rejoin, and its predicted world goes back to the final checkpoint.
+- **A finish right after a snapshot.** An explicit `finish` can follow a snapshot of the same tick. The final keyframe
+  then has that snapshot's sequence and tick. The client takes it if its view differs from the snapshot it holds. If it
+  holds a keyframe with that sequence, it takes only one with more entities, because the two can arrive in either order.
+  An acknowledgement can be for either view, so the server sends a keyframe that differs at least four times, at the
+  resend interval.
 - **Stalled frames are not silence.** The client session leaves its transport a keepalive (`set_keepalive`): an
   input packet with the newest ack, one neutral held input at a tick the server has already stepped, no presses
   or requests. The transport sends it once the game has sent no datagram for 250 ms and every 250 ms after, so a

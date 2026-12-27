@@ -301,6 +301,21 @@ impl std::fmt::Display for RecoverableStartupError {
 
 impl std::error::Error for RecoverableStartupError {}
 
+/// The thread that builds the renderer ended without a result, so it panicked.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct WorkerStopped;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Display for WorkerStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("renderer worker stopped")
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for WorkerStopped {}
+
 /// Errors that will fail every retry with the same `RenderSetup`.
 pub(crate) fn startup_error_is_permanent(error: &crate::Error) -> bool {
     !error.is::<RecoverableStartupError>()

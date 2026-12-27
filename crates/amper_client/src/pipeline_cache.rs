@@ -129,7 +129,7 @@ impl Policy {
 }
 
 fn cache_root() -> Result<PathBuf, Error> {
-    crate::settings::data_local_dir().ok_or_else(|| "no platform local data directory".into())
+    crate::settings::cache_dir().ok_or_else(|| "no platform cache directory".into())
 }
 
 fn load_from(

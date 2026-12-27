@@ -1548,7 +1548,7 @@ impl Audio {
             return None;
         }
         let looped = looped.unwrap_or_else(|| cue.is_some_and(|cue| cue.looped));
-        if self.wants_output && !self.ready && !looped {
+        if self.wants_output && (!self.ready || self.suspended) && !looped {
             if self.unlocked {
                 self.stats.dropped_while_suspended += 1;
             } else {
@@ -1794,7 +1794,8 @@ impl Audio {
         self.apply_volumes();
     }
 
-    /// Crossfades to a continuously looping track. Passing `None` fades to silence.
+    /// Crossfades to a continuously looping track. Passing `None` fades to silence, and with a fade of zero it also
+    /// ends a crossfade that still runs.
     pub fn music(&mut self, track: Option<SoundId>, fade: f32) {
         amper_client_core::heap_scope!(Audio);
         self.score.queued = None;
@@ -1815,23 +1816,21 @@ impl Audio {
         self.pending_music = None;
         #[cfg(not(target_arch = "wasm32"))]
         self.look_again();
-        if self.wants_output && !self.ready {
+        if track.is_none() && fade == 0.0 {
+            // An immediate stop ends both sides of a crossfade, also when the mixer stands still.
+            if let Some(output) = &mut self.output {
+                for lane in 0..self.music.len() {
+                    output.fade_music(lane, 0.0);
+                }
+            }
+            self.music.fill(None);
+            self.current_music = None;
+        } else if self.wants_output && !self.ready {
             match track {
                 Some(id) if self.music_media(id).is_some() => {
                     self.pending_music = Some((id, fade));
                 }
                 Some(_) => self.stats.rejected += 1,
-                // Both sides of a crossfade can be frozen in the mixer. An immediate
-                // stop must reach both before the first block after resumption.
-                None if fade == 0.0 => {
-                    if let Some(output) = &mut self.output {
-                        for lane in 0..self.music.len() {
-                            output.fade_music(lane, 0.0);
-                        }
-                    }
-                    self.music.fill(None);
-                    self.current_music = None;
-                }
                 None => self.change_music(None, fade),
             }
         } else {
@@ -2043,7 +2042,9 @@ impl Audio {
     }
 
     /// Silences the mixer while the host has the app in the background: the master bus drops to
-    /// zero and cues that arrive are not heard, while voices, loops and music keep their place.
+    /// zero and cues that arrive are not heard, and one-shots are dropped. With a native sound device,
+    /// voices, loops and music keep their place, also when the device plays on. If frames go on meanwhile, the
+    /// one-shots among them end after a second. In a browser everything goes on unheard while the context runs.
     /// Clearing it restores the volumes the sliders and [`Self::set_muted`] ask for, so a game's
     /// mute setting survives a suspend and resume. Meanwhile no sound device is looked for, and clearing it looks at
     /// once whether there is one to play on. The client shell calls this from its suspend

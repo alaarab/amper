@@ -773,3 +773,30 @@ fn a_window_to_the_end_of_the_sample_keeps_its_fades() {
         near(pair[0], 0.5 * edges * (480. - t) / 480.);
     }
 }
+
+#[test]
+fn an_immediate_stop_silences_both_tracks_of_a_crossfade() {
+    let bank = br#"{
+        "a":{"files":["a.wav"],"bus":"music","stream":false},
+        "b":{"files":["b.wav"],"bus":"music","stream":false}
+    }"#;
+    // The second stop comes while the first one still fades.
+    for stop in [None, Some(2.0)] {
+        let mut audio = rendered(1, bank);
+        audio.music(audio.sound("a"), 0.0);
+        frame(&mut audio, 1.0);
+        render(&mut audio);
+        audio.music(audio.sound("b"), 2.0);
+        frame(&mut audio, 2.0);
+        render(&mut audio);
+        if let Some(fade) = stop {
+            audio.music(None, fade);
+        }
+        assert!(render(&mut audio)[255] > 0.1);
+        audio.music(None, 0.0);
+        assert!(audio.music_layers().iter().all(Option::is_none));
+        assert_eq!(render(&mut audio), [0.0; 256], "after a stop with {stop:?}");
+        audio.music(audio.sound("a"), 0.0);
+        assert!(render(&mut audio)[255] > 0.1);
+    }
+}

@@ -49,6 +49,10 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 #[cfg(feature = "client-native")]
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The QUIC close code of a server whose [ServerConfig::handshake_timeout] ran out: HTTP/3's
+/// H3_REQUEST_INCOMPLETE.
+const HANDSHAKE_TIMED_OUT: quinn::VarInt = quinn::VarInt::from_u32(0x10d);
+
 fn install_ring_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();

@@ -4,7 +4,7 @@ use crate::{
     Error,
     input::{Binding, BindingSettings, BindingWarning, DeadZone, DeviceClass, Input},
     render::DebugView,
-    shell::{PresentMode, WindowMode},
+    shell::{PresentMode, Profile, WindowMode},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -64,6 +64,9 @@ pub(crate) struct WindowSession {
     key: &'static str,
     pub(crate) confirmed: WindowChoice,
     trial: Option<WindowChoice>,
+    /// The quality this start uses instead of the stored one, until it drew a picture. A save
+    /// before that leaves the quality in the file alone.
+    pub(crate) unproven: Option<Profile>,
 }
 
 impl WindowSession {
@@ -76,6 +79,7 @@ impl WindowSession {
             key,
             confirmed: WindowChoice::new(asked, used),
             trial: None,
+            unproven: None,
         }));
         WINDOW.set(Rc::downgrade(&window));
         window
@@ -83,6 +87,14 @@ impl WindowSession {
 
     pub(crate) fn active() -> Option<Rc<RefCell<Self>>> {
         WINDOW.with_borrow(Weak::upgrade)
+    }
+
+    /// Whether a save of `display` under `key` leaves the quality in the file alone.
+    fn leaves_quality(key: &str, display: &DisplaySettings) -> bool {
+        Self::active().is_some_and(|window| {
+            let window = window.borrow();
+            window.key == key && window.unproven == Some(Profile::of(display))
+        })
     }
 
     pub(crate) fn missing_monitor(&self) -> bool {
@@ -1111,6 +1123,7 @@ impl Settings {
         // An ordinary save can preserve an existing Video choice, but cannot
         // submit a different extended scale just because the key is marked.
         if marked
+            && !WindowSession::leaves_quality(key, &self.display)
             && self.display.validate().is_err()
             && let Some(data) = previous
         {
@@ -1145,7 +1158,12 @@ impl Settings {
         };
         let mut saved = self.clone();
         saved.display = window.borrow().confirmed.chosen_display(&self.display);
-        write(key, &saved.encode(marked)?)?;
+        let text = if WindowSession::leaves_quality(key, &self.display) {
+            saved.encode_without_quality()?
+        } else {
+            saved.encode(marked)?
+        };
+        write(key, &text)?;
         window.borrow_mut().confirmed.saved(&self.display);
         Ok(())
     }
@@ -1158,6 +1176,61 @@ impl Settings {
         let mut document = serde_json::to_value(self)?;
         document["display"]["video"] = 1.into();
         Ok(serde_json::to_string_pretty(&document)?)
+    }
+
+    /// What a save leaves out stays as it is in the file.
+    fn encode_without_quality(&self) -> Result<String, Error> {
+        self.validate_submission(true)?;
+        // Through text, which keeps the short form of the numbers.
+        let mut document: serde_json::Value = serde_json::from_str(&serde_json::to_string(self)?)?;
+        if let Some(display) = document["display"].as_object_mut() {
+            for field in ["preset", "quality", "render_scale"] {
+                display.remove(field);
+            }
+        }
+        Ok(serde_json::to_string_pretty(&document)?)
+    }
+
+    /// The quality in the file, or the one a missing or unreadable file stands for.
+    pub(crate) fn stored_quality(key: &str) -> Profile {
+        Self::quality_in(read(key, false).ok().flatten().as_deref())
+    }
+
+    fn quality_in(data: Option<&str>) -> Profile {
+        let settings = data.and_then(|data| Self::parse_with(data, |_, _| {}).ok());
+        Profile::of(&settings.unwrap_or_default().display)
+    }
+
+    /// Replaces the quality in the file and nothing else. False when the file has another one
+    /// than `stored` by now, which then stays.
+    pub(crate) fn save_quality(
+        key: &str,
+        stored: &Profile,
+        profile: &Profile,
+    ) -> Result<bool, Error> {
+        use serde_json::Value;
+        let data = read(key, false)?;
+        if Self::quality_in(data.as_deref()) != *stored {
+            return Ok(false);
+        }
+        let mut document = data
+            .and_then(|data| serde_json::from_str(&data).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        let display = &mut document["display"];
+        if !display.is_object() {
+            *display = serde_json::json!({});
+        }
+        let quality: Value = serde_json::from_str(&serde_json::to_string(profile)?)?;
+        for field in ["preset", "quality", "render_scale"] {
+            display[field] = quality[field].clone();
+        }
+        if profile.needs_video() {
+            display["video"] = 1.into();
+        }
+        // The write brings back unknown fields inside `quality`.
+        write(key, &serde_json::to_string_pretty(&document)?)?;
+        Ok(true)
     }
 
     /// Check display, audio, accessibility, input and interface values together.
@@ -1297,8 +1370,9 @@ pub fn config_dir() -> Option<std::path::PathBuf> {
     dirs::config_dir()
 }
 
-/// The folder for caches, logs and other machine-local player files: `local` under
-/// [`PROFILE_DIR_ENV`] when it is set, otherwise the platform local data folder.
+/// The folder for logs and other machine-local player files: `local` under
+/// [`PROFILE_DIR_ENV`] when it is set, otherwise the platform local data folder. On iOS and
+/// Android that folder is in the player's backup. Put what can be made again in [`cache_dir`].
 /// Games should use this, not `dirs::data_local_dir`, for their own files.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn data_local_dir() -> Option<std::path::PathBuf> {
@@ -1309,6 +1383,51 @@ pub fn data_local_dir() -> Option<std::path::PathBuf> {
     return crate::app::ANDROID_FILES_DIR.get().cloned();
     #[cfg(not(target_os = "android"))]
     dirs::data_local_dir()
+}
+
+/// The folder for files the engine or a game can make again, such as the pipeline cache. On iOS
+/// it is the app's `Library/Caches`, which the system may empty. On Android it is the app's
+/// private storage outside the player's backup: Android backs up nothing at all when the files in
+/// the backup come to more than 25 MB, so a large cache beside the saves would keep them out as
+/// well. Elsewhere it is [`data_local_dir`]. The folder may not exist yet.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn cache_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = profile_dir("local") {
+        return Some(dir);
+    }
+    #[cfg(target_os = "android")]
+    return crate::app::ANDROID_FILES_DIR
+        .get()
+        .map(|files| beside_backup(files));
+    #[cfg(target_os = "ios")]
+    return dirs::cache_dir();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    data_local_dir()
+}
+
+/// Deletes the pipeline cache from `files`, the player's backup, where it lay up to 0.3.29.
+#[cfg(target_os = "android")]
+pub(crate) fn drop_backed_up_cache(files: &std::path::Path, key: &str) {
+    if let Some(cache) = backed_up_cache(files, key, profile_dir("local").is_some()) {
+        let _ = std::fs::remove_dir_all(cache);
+    }
+}
+
+/// None with a `profile` of its own, since the player's files stay untouched then.
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+fn backed_up_cache(
+    files: &std::path::Path,
+    key: &str,
+    profile: bool,
+) -> Option<std::path::PathBuf> {
+    let key = valid_key(key).ok().filter(|_| !profile)?;
+    Some(files.join(key).join("pipeline-cache"))
+}
+
+/// What Android's `Context.getNoBackupFilesDir` names, from what `getFilesDir` does.
+#[cfg(any(test, target_os = "android"))]
+fn beside_backup(files: &std::path::Path) -> std::path::PathBuf {
+    files.with_file_name("no_backup")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1387,7 +1506,7 @@ fn write_file_if(path: &std::path::Path, value: &str, damaged: Option<&[u8]>) ->
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn replace_file(path: &std::path::Path, value: &[u8]) -> Result<(), Error> {
+pub(crate) fn replace_file(path: &std::path::Path, value: &[u8]) -> Result<(), Error> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let tmp = path.with_extension(format!(
@@ -1463,6 +1582,26 @@ fn write(key: &str, value: &str) -> Result<(), Error> {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    #[test]
+    fn android_caches_stay_out_of_the_players_backup() {
+        let files = std::path::Path::new("/data/user/0/org.example.game/files");
+        assert_eq!(
+            beside_backup(files),
+            std::path::Path::new("/data/user/0/org.example.game/no_backup")
+        );
+    }
+
+    #[test]
+    fn a_throwaway_profile_leaves_the_players_old_cache_alone() {
+        let files = std::path::Path::new("/data/user/0/org.example.game/files");
+        assert_eq!(
+            backed_up_cache(files, "game", false),
+            Some(files.join("game").join("pipeline-cache"))
+        );
+        assert_eq!(backed_up_cache(files, "game", true), None);
+        assert_eq!(backed_up_cache(files, "../other", false), None);
+    }
+
     #[test]
     fn game_display_validation_and_save_keep_the_released_ceiling() -> Result<(), Error> {
         let mut settings = Settings::default();

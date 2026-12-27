@@ -628,6 +628,69 @@ fn a_custom_widget_hears_how_every_press_on_it_ends() {
 }
 
 #[test]
+fn a_custom_widget_hears_that_its_screen_was_replaced_during_a_press() {
+    use amper_ui::{Draw2d, Model, NodeView, UiAction, Widget};
+    use std::{cell::RefCell, rc::Rc};
+
+    type Heard = Rc<RefCell<Vec<(&'static str, String, UiInput)>>>;
+    struct Knob(&'static str, Heard);
+    impl Widget for Knob {
+        fn measure(&self, _: &NodeView<'_>, _: Vec2) -> Vec2 {
+            Vec2::new(120.0, 44.0)
+        }
+
+        fn draw(&self, _: &NodeView<'_>, _: &Model, _: &mut Draw2d<'_>) {}
+
+        fn input(&mut self, node: &NodeView<'_>, event: &UiInput) -> Option<UiAction> {
+            if !matches!(event, UiInput::Pointer(_)) {
+                let heard = (self.0, node.name.to_owned(), *event);
+                self.1.borrow_mut().push(heard);
+            }
+            None
+        }
+    }
+
+    let [old, new] = ["a", "b"].map(|name| {
+        let doc = format!(
+            r#"{{"screen":"hud","layer":"hud","root":{{"custom":{{"id":"{name}_node","widget":"{name}","interactive":true}}}}}}"#
+        );
+        DataPath::from_bytes("fixture.json", doc.into_bytes(), 0)
+    });
+    for release_before in [false, true] {
+        let heard = Heard::default();
+        let mut ui = Ui::default();
+        ui.register_widget("a", Box::new(Knob("a", heard.clone())));
+        ui.register_widget("b", Box::new(Knob("b", heard.clone())));
+        let hud = ui.load_screen(&old).unwrap();
+        ui.push(hud);
+        ui.layout([1280, 800]);
+        let at = ui
+            .node_rect(ui.node(hud, "a_node").unwrap())
+            .unwrap()
+            .center();
+        ui.input(UiInput::Pointer(at));
+        ui.input(UiInput::Press);
+        if release_before {
+            ui.input(UiInput::Release);
+        }
+        assert_eq!(ui.load_screen(&new).unwrap(), hud);
+        ui.layout([1280, 800]);
+        if !release_before {
+            ui.input(UiInput::Release);
+        }
+        let end = if release_before {
+            UiInput::Release
+        } else {
+            UiInput::PointerLeft
+        };
+        assert_eq!(
+            heard.take(),
+            [UiInput::Press, end].map(|event| ("a", "a_node".to_owned(), event))
+        );
+    }
+}
+
+#[test]
 fn a_presentation_scale_override_wins_over_the_saved_scale_until_cleared() {
     let mut ui = Ui::default();
     let hud = ui

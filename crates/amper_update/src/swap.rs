@@ -89,6 +89,10 @@ struct Journal {
     /// The last file is the running program and waits for it to close.
     waits: bool,
     removed: Vec<String>,
+    /// Only the previous release's bytes may be discarded, even after a restart.
+    /// Older journals lack this evidence, so their dropped files stay.
+    #[serde(default)]
+    removed_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -103,9 +107,9 @@ struct Placed {
 impl Journal {
     // The existing journal already names both sides of file-to-directory
     // changes. Only move ancestors owned by the previous release.
-    fn replaced_parents(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
+    fn replaced_parents(&self) -> Vec<&str> {
         if self.removed.is_empty() {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         let removed: BTreeMap<_, _> = self
             .removed
@@ -117,13 +121,30 @@ impl Journal {
             for (end, _) in file.path.match_indices('/') {
                 if let Some(path) = removed.get(&file.path[..end].to_ascii_lowercase()) {
                     if cfg!(windows) || file.path[..end] == path[..] {
-                        parents.insert(target(dir, path)?);
+                        parents.insert(path.as_str());
                     }
                     break;
                 }
             }
         }
-        Ok(parents.into_iter().collect())
+        parents.into_iter().collect()
+    }
+
+    fn finish_parent(&self, dir: &Path, path: &str) -> io::Result<()> {
+        let parent = target(dir, path)?;
+        let old = old_path(&parent);
+        if !exists(&old)? {
+            return Ok(());
+        }
+        if self
+            .removed_hashes
+            .get(path)
+            .is_some_and(|hash| holds(&old, hash).unwrap_or(false))
+        {
+            remove(&old)
+        } else {
+            preserve(&old, &parent)
+        }
     }
 }
 
@@ -174,14 +195,27 @@ impl Swap {
             });
         }
         files.sort_by_key(|file| file.program);
+        let removed: BTreeSet<_> = plan.removed.iter().collect();
+        let removed_hashes = if removed.is_empty() {
+            BTreeMap::new()
+        } else {
+            applied(dir)
+                .into_iter()
+                .flat_map(|manifest| manifest.files)
+                .filter(|entry| removed.contains(&entry.path))
+                .map(|entry| (entry.path, entry.sha256))
+                .collect()
+        };
         let journal = Journal {
             release: release.clone(),
             before: manifest_hash(dir)?,
             waits: waits && files.last().is_some_and(|file| file.program),
             files,
             removed: plan.removed.clone(),
+            removed_hashes,
         };
-        for parent in journal.replaced_parents(dir)? {
+        for path in journal.replaced_parents() {
+            let parent = target(dir, path)?;
             step()?;
             let old = old_path(&parent);
             if remove(&old).is_err() {
@@ -217,8 +251,8 @@ impl Swap {
         let new = hex(&Sha256::digest(journal.release.to_json()));
         // A missing manifest is not a new install: a stop while it was replaced can leave none.
         if now.is_some() && now != journal.before && now.as_ref() != Some(&new) {
-            for parent in journal.replaced_parents(dir)? {
-                let _ = remove(&old_path(&parent));
+            for path in journal.replaced_parents() {
+                journal.finish_parent(dir, path)?;
             }
             for file in &journal.files {
                 let target = target(dir, &file.path)?;
@@ -234,7 +268,8 @@ impl Swap {
 
     /// Places every staged file, or leaves the program waiting beside the running one.
     pub(crate) fn place(&self, dir: &Path, step: Step) -> io::Result<()> {
-        for parent in self.journal.replaced_parents(dir)? {
+        for path in self.journal.replaced_parents() {
+            let parent = target(dir, path)?;
             if exists(&parent)? && fs::symlink_metadata(&parent)?.is_file() {
                 step()?;
                 patient(|| fs::rename(&parent, old_path(&parent)))?;
@@ -352,26 +387,37 @@ impl Swap {
 
     /// Records the new release, deletes the files it dropped and closes the journal.
     pub(crate) fn finish(self, dir: &Path, step: Step) -> io::Result<()> {
-        for parent in self.journal.replaced_parents(dir)? {
+        for path in self.journal.replaced_parents() {
             step()?;
-            remove(&old_path(&parent))?;
+            self.journal.finish_parent(dir, path)?;
         }
         for file in &self.journal.files {
             let target = target(dir, &file.path)?;
             let old = old_path(&target);
             if is_directory(&old) {
                 // The files of the old release go; what is left is the player's.
-                for path in self.journal.removed.iter().filter_map(|path| {
-                    let (parent, rest) = path.split_at_checked(file.path.len())?;
-                    let same = parent == file.path
-                        || cfg!(windows) && parent.eq_ignore_ascii_case(&file.path);
-                    rest.strip_prefix('/').filter(|_| same)
-                }) {
+                for (path, hash) in self
+                    .journal
+                    .removed_hashes
+                    .iter()
+                    .filter_map(|(path, hash)| {
+                        let (parent, rest) = path.split_at_checked(file.path.len())?;
+                        let same = parent == file.path
+                            || cfg!(windows) && parent.eq_ignore_ascii_case(&file.path);
+                        rest.strip_prefix('/')
+                            .filter(|_| same)
+                            .map(|rest| (rest, hash))
+                    })
+                {
                     step()?;
-                    delete_dropped(&old, path);
+                    delete_dropped(&old, path, hash);
                 }
                 step()?;
-                keep_directory(&old, &target);
+                if !keep_directory(&old, &target) {
+                    return Err(io::Error::other(
+                        "could not preserve the previous directory",
+                    ));
+                }
             }
         }
         let temp = dir.join(LOCAL_TEMP);
@@ -382,9 +428,9 @@ impl Swap {
         sync_dir(dir);
         // Only now: a full disk can stop the lines above at every start, and the game runs
         // meanwhile. A file the player made under a dropped name would be deleted by the next try.
-        for path in &self.journal.removed {
+        for (path, hash) in &self.journal.removed_hashes {
             step()?;
-            delete_dropped(dir, path);
+            delete_dropped(dir, path, hash);
         }
         step()?;
         close(dir)
@@ -398,14 +444,16 @@ impl Swap {
             result = result.and(file.undo(dir, step));
         }
         result?;
-        for parent in self.journal.replaced_parents(dir)? {
+        for path in self.journal.replaced_parents() {
+            let parent = target(dir, path)?;
             let old = old_path(&parent);
             if exists(&old)? {
-                // A stop after creating the directory can leave it empty.
-                // Never remove an unrelated file that appeared inside it.
+                // After undoing the children, anything still here belongs to the player.
                 if exists(&parent)? {
                     step()?;
-                    fs::remove_dir(&parent)?;
+                    if fs::remove_dir(&parent).is_err() {
+                        preserve(&parent, &parent)?;
+                    }
                 }
                 step()?;
                 patient(|| fs::rename(&old, &parent))?;
@@ -447,19 +495,26 @@ impl Placed {
             let _ = fs::remove_file(new_path(&target));
         }
         if !self.replaces {
-            step()?;
-            if remove(&target).is_err() {
-                put_away(&target)?;
+            // The journal precedes placement. An unrelated file may have appeared before
+            // this entry's turn, or replaced the installed file before recovery.
+            if self.is_new(dir)? {
+                step()?;
+                if remove(&target).is_err() {
+                    put_away(&target)?;
+                }
             }
+            // A stop after creating a directory can leave it empty before the file is placed.
             remove_empty_parents(dir, Path::new(&self.path));
             return Ok(());
         }
         let old = old_path(&target);
-        if old.is_dir() {
+        if is_directory(&old) {
             // The release has a file where a directory was.
             step()?;
-            if self.is_new(dir)? {
+            if self.is_new(dir).unwrap_or(false) {
                 remove(&target)?;
+            } else if exists(&target)? {
+                preserve(&target, &target)?;
             }
             step()?;
             return patient(|| fs::rename(&old, &target));
@@ -467,11 +522,22 @@ impl Placed {
         if fs::symlink_metadata(&old).is_ok() {
             let hash = patient(|| hash_file(&old))?;
             step()?;
-            if holds(&target, &hash)? {
+            if holds(&target, &hash).unwrap_or(false) {
                 // Its turn had not come. Both names can be of one file in use, which Windows may
                 // not delete; cleanup does it later.
                 let _ = remove(&old);
                 return Ok(());
+            }
+            // Only replace bytes from this update. A stop after moving an edit
+            // leaves the original and journal in place for the next recovery.
+            // This was a file in both releases. A directory here was never
+            // created by the swap, so leave it in place and retry later.
+            if is_directory(&target) {
+                return Err(io::ErrorKind::IsADirectory.into());
+            }
+            if exists(&target)? && !self.is_new(dir).unwrap_or(false) {
+                preserve(&target, &target)?;
+                step()?;
             }
             return put(&old, &target);
         }
@@ -890,24 +956,23 @@ pub(crate) fn keep_directory(backup: &Path, target: &Path) -> bool {
     if fs::remove_dir(backup).is_ok() {
         return true;
     }
-    let free = (0..1000)
+    preserve(backup, target).is_ok()
+}
+
+fn preserve(source: &Path, target: &Path) -> io::Result<()> {
+    let kept = (0..1000)
         .map(|n| match n {
             0 => beside(target, KEPT_SUFFIX),
             n => beside(target, &format!(".{n}{KEPT_SUFFIX}")),
         })
-        .find(|path| exists(path).is_ok_and(|taken| !taken));
-    let Some(kept) = free else {
-        return false;
-    };
-    let moved = patient(|| fs::rename(backup, &kept)).is_ok();
-    if moved {
-        log::warn!(
-            "{} is now a file of the game; other files that were in it are in {}",
-            target.display(),
-            kept.display()
-        );
+        .find(|path| exists(path).is_ok_and(|taken| !taken))
+        .ok_or(io::ErrorKind::ResourceBusy)?;
+    patient(|| fs::rename(source, &kept))?;
+    if let Some(parent) = kept.parent() {
+        sync_dir(parent);
     }
-    moved
+    log::warn!("Preserved {} as {}", source.display(), kept.display());
+    Ok(())
 }
 
 /// Checks the downloads again under the [lock]: another copy that downloads at the same time
@@ -1073,12 +1138,13 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
-/// One that cannot be deleted stays. No list of them is kept: a later try could meet a file that
-/// the player has put under that name since.
-fn delete_dropped(dir: &Path, path: &str) {
+/// A stop before closing the journal can repeat this step. Leave unreadable and changed files alone.
+fn delete_dropped(dir: &Path, path: &str, hash: &str) {
     if let Some(path) = safe_path(path) {
-        let _ = remove(&dir.join(&path));
-        remove_empty_parents(dir, &path);
+        let target = dir.join(&path);
+        if holds(&target, hash).unwrap_or(false) && remove(&target).is_ok() {
+            remove_empty_parents(dir, &path);
+        }
     }
 }
 

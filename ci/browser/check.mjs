@@ -1243,6 +1243,65 @@ check("page-close-save", async () => {
   return "saves asked for as a tab is hidden and as it is closed are both stored";
 });
 
+check("start-mark", async () => {
+  // The start before this one ended without a picture, and another tab is still loading.
+  const key = "amper-browser-check";
+  const marks = () => evaluate(`Object.keys(localStorage).filter((name) => name.startsWith("${key}.start.")).sort()`);
+  const saved = () => evaluate(`JSON.parse(localStorage.getItem("${key}"))`);
+  await until("the first page has taken its mark back", marks, (names) => names.length === 0);
+  await evaluate(`(async () => {
+    const mark = '[]\\n[{"preset":"high","quality":{},"render_scale":null}]\\n';
+    localStorage.removeItem("${key}.drawn");
+    localStorage.setItem("${key}", '{"display":{"preset":"high","later":1},"audio":{"music":0.25}}');
+    localStorage.setItem("${key}.start.dead", mark);
+    localStorage.setItem("${key}.start.live", mark);
+    await new Promise((held) => {
+      navigator.locks.request("${key}.start.live", () => {
+        held();
+        return new Promise((release) => (window.__releaseMark = release));
+      });
+    });
+  })()`);
+  const other = await send("Target.createTarget", { url: `${origin}/index.html` }, undefined);
+  try {
+    const { display, audio: sound } = await until("the fallback is saved", saved,
+      (settings) => settings.display.preset !== "high", 90000);
+    expect(display.preset === "low" && display.later === 1 && sound.music === 0.25,
+      `the settings became ${JSON.stringify({ display, sound })}`);
+    const left = await until("the second tab has taken its mark back", marks, (names) => names.length === 1);
+    expect(left[0] === `${key}.start.live`, `the mark of the running tab is gone, left: ${left}`);
+  } finally {
+    await send("Target.closeTarget", { targetId: other.targetId }, undefined);
+    await send("Target.activateTarget", { targetId }, undefined);
+    await evaluate(`window.__releaseMark?.();
+      for (const name of ["", ".drawn", ".bak", ".start.dead", ".start.live"]) localStorage.removeItem("${key}" + name);`);
+  }
+  // A tab that is opened after a crash and closed before anyone looks at it keeps what is known.
+  const unseen = await send("Target.createTarget", { url: "about:blank" }, undefined);
+  let open = true;
+  try {
+    const { sessionId } = await send("Target.attachToTarget", { targetId: unseen.targetId, flatten: true }, undefined);
+    await send("Target.activateTarget", { targetId }, undefined);
+    await evaluate(`localStorage.setItem("${key}.start.dead", '[]\\n[{"preset":"high","quality":{},"render_scale":null}]\\n')`);
+    await send("Page.navigate", { url: `${origin}/index.html` }, sessionId);
+    await until("the hidden tab has read the mark", marks, (names) => !names.includes(`${key}.start.dead`), 90000);
+    const { result } = await send("Runtime.evaluate", { expression: "document.visibilityState", returnByValue: true }, sessionId);
+    expect(result.value === "hidden", `the tab was ${result.value}`);
+    await send("Page.close", {}, sessionId);
+    open = false;
+    await sleep(1000);
+    const texts = await evaluate(`Object.entries(localStorage).filter(([name]) => name.startsWith("${key}.start.")).map(([, text]) => text)`);
+    expect(texts.length === 1 && texts[0].includes('"high"') && texts[0].trim().split("\n").length === 1,
+      `the hidden tab left ${JSON.stringify(texts)}`);
+  } finally {
+    if (open) await send("Target.closeTarget", { targetId: unseen.targetId }, undefined);
+    await send("Target.activateTarget", { targetId }, undefined);
+    await evaluate(`for (const name of Object.keys(localStorage)) if (name.startsWith("${key}.")) localStorage.removeItem(name);`);
+  }
+  await nextFrame("this page draws again");
+  return "a start after one without a picture falls back to low quality, leaves the mark of a running tab alone, and a hidden tab passes on what it read";
+});
+
 /**
  * A match on the loopback server: the seat must survive a hidden tab, and a Leave must arrive before the close.
  * With `intervalMs` the page sets that keepalive interval, and the hidden tab must send at about that rate.

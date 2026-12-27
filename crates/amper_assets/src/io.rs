@@ -38,7 +38,7 @@ pub(crate) fn read_model_sources(
     superseded: &dyn Fn() -> bool,
 ) -> Result<(Model, Vec<usize>), Error> {
     amper_client_core::heap_scope!(Assets);
-    if is_pack(source.as_path()) {
+    if is_pack(source) {
         if sidecar.is_some() {
             return Err(source.error("APAK already contains its sidecar"));
         }
@@ -131,9 +131,28 @@ pub(crate) async fn requested_sidecar<S>(
     bytes.map(|bytes| parse_sidecar(path, &bytes)).transpose()
 }
 
-pub(crate) fn is_pack(path: &Path) -> bool {
-    path.extension()
+pub(crate) fn is_pack(source: &DataPath) -> bool {
+    file_name(source, cfg!(target_arch = "wasm32"))
+        .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("zpak") || e.eq_ignore_ascii_case("apak"))
+}
+
+/// The path that names the file of `source`. In a browser it is a URL, unless the bytes are embedded.
+pub(crate) fn file_name(source: &DataPath, browser: bool) -> &Path {
+    without_query(
+        source.as_path(),
+        browser && source.embedded_bytes().is_none(),
+    )
+}
+
+/// The part of a source that names the file: a `url` may go on with a query or a fragment.
+pub(crate) fn without_query(path: &Path, url: bool) -> &Path {
+    path.to_str()
+        .filter(|_| url)
+        .and_then(|text| text.split_once(['?', '#']))
+        .map(|(name, _)| Path::new(name))
+        .filter(|name| name.extension().is_some())
+        .unwrap_or(path)
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -156,6 +175,82 @@ impl DownloadVersion {
     /// A weak tag will do: servers that compress on the fly send only those.
     pub fn can_continue(&self, next: &Self, received: u64) -> bool {
         self == next && (received == 0 || self.etag.is_some() || self.modified.is_some())
+    }
+}
+
+/// Waits before each further try, in milliseconds. `web/load.js` has the same ones.
+#[cfg(any(target_arch = "wasm32", test))]
+const RETRY_AFTER: [i32; 3] = [500, 1500, 4000];
+
+/// The further tries a download has used. Every try fetches the file from its start, so only one that
+/// got a good deal further gives the used ones back.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+pub(crate) struct Retries {
+    used: usize,
+    /// The bytes there were when the used tries were last given back.
+    renewed_at: u64,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl Retries {
+    /// The least new bytes that give the used tries back.
+    const RENEW_BYTES: u64 = 1 << 20;
+    /// A file that is further along needs this part of what it has.
+    const RENEW_PART: u64 = 8;
+
+    /// Takes the next try and returns the wait before it. None when all are used.
+    pub fn take(&mut self) -> Option<i32> {
+        let wait = RETRY_AFTER.get(self.used).copied()?;
+        self.used += 1;
+        Some(wait)
+    }
+
+    /// Call with the file's bytes so far, without those that were fetched again.
+    pub fn received(&mut self, bytes: u64) {
+        let needed = Self::RENEW_BYTES.max(self.renewed_at / Self::RENEW_PART);
+        if bytes.saturating_sub(self.renewed_at) >= needed {
+            self.used = 0;
+            self.renewed_at = bytes;
+        }
+    }
+}
+
+/// How long a request may bring nothing before the file is asked for again, in milliseconds. A phone
+/// that changes networks can be silent for most of a minute.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const STALL_AFTER: i32 = 60_000;
+
+/// Finds a request without an answer, or a response that has stopped without an end. It counts only time
+/// in which no download got a byte, so a request may wait behind others for as long as those go on.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) struct Stall {
+    silent: i32,
+    arrivals: u64,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl Stall {
+    /// The wait between two calls of [Self::waited], in milliseconds. Counting waits and not the clock
+    /// leaves out the time a computer slept.
+    pub const STEP: i32 = 5_000;
+
+    /// `arrivals` counts the chunks of all downloads.
+    pub fn new(arrivals: u64) -> Self {
+        Self {
+            silent: 0,
+            arrivals,
+        }
+    }
+
+    /// Call after each [Self::STEP] without a chunk. True when the request has stalled.
+    pub fn waited(&mut self, arrivals: u64) -> bool {
+        if arrivals != self.arrivals {
+            *self = Self::new(arrivals);
+            return false;
+        }
+        self.silent += Self::STEP;
+        self.silent >= STALL_AFTER
     }
 }
 
@@ -191,6 +286,69 @@ mod tests {
         }
         let later = version(None, Some("Wed, 02 Dec 2026 10:00:00 GMT"));
         assert!(!version(None, date).can_continue(&later, 512));
+    }
+
+    #[test]
+    fn a_url_query_is_no_part_of_the_file_name() {
+        let name = |path: &'static str, url| without_query(Path::new(path), url).to_str().unwrap();
+        assert_eq!(name("level.zpak?v=7", true), "level.zpak");
+        assert_eq!(
+            name("a/level.ZPAK?from=x/hero.glb#top", true),
+            "a/level.ZPAK"
+        );
+        assert_eq!(name("hero.glb#level.zpak", true), "hero.glb");
+        assert_eq!(name("set#1/level.zpak", true), "set#1/level.zpak");
+        // Names of embedded bytes may hold the same characters.
+        let embedded = DataPath::from_bytes("a.set#1/level.zpak", &b"pack"[..], 0);
+        assert_eq!(file_name(&embedded, true), embedded.as_path());
+        let fetched = DataPath::new("level.zpak?v=7");
+        assert_eq!(file_name(&fetched, true), Path::new("level.zpak"));
+        // On disk they are ordinary characters.
+        assert_eq!(name("a.set#1/level.zpak", false), "a.set#1/level.zpak");
+    }
+
+    /// Fetches of a file of `total` bytes when each one ends `step` bytes after the one before.
+    fn fetches(total: u64, step: u64) -> Option<u64> {
+        let mut retries = Retries::default();
+        for fetch in 1..10_000 {
+            let received = fetch * step;
+            retries.received(received.min(total));
+            if received >= total {
+                return Some(fetch);
+            }
+            retries.take()?;
+        }
+        panic!("never gives up");
+    }
+
+    #[test]
+    fn a_download_gives_up_when_its_tries_bring_little() {
+        const MIB: u64 = 1 << 20;
+        // A few more bytes each time would fetch the start of the file again for hours.
+        assert_eq!(fetches(100 * MIB, 1), None);
+        assert_eq!(fetches(500 * MIB, 64 << 10), None);
+        // A poor connection that gets on is not cut off.
+        assert_eq!(fetches(8 * MIB, MIB / 2), Some(16));
+        assert_eq!(fetches(100 * MIB, 5 * MIB), Some(20));
+
+        let mut retries = Retries::default();
+        let waits: Vec<_> = std::iter::from_fn(|| retries.take()).collect();
+        assert_eq!(waits, RETRY_AFTER);
+    }
+
+    #[test]
+    fn only_a_minute_without_any_bytes_is_a_stall() {
+        let steps = STALL_AFTER / Stall::STEP;
+        let mut stall = Stall::new(7);
+        assert!((1..steps).all(|_| !stall.waited(7)));
+        assert!(stall.waited(7));
+
+        // Another download that still gets bytes starts the count again.
+        let mut stall = Stall::new(7);
+        assert!((1..steps).all(|_| !stall.waited(7)));
+        assert!(!stall.waited(8));
+        assert!((1..steps).all(|_| !stall.waited(8)));
+        assert!(stall.waited(8));
     }
 
     #[test]

@@ -17,6 +17,8 @@ pub struct Gamepads {
     identities: Vec<Option<(PadId, String)>>,
     navigator: Navigator,
     pads: SnapshotPads,
+    /// The identities at the last poll of `pads`, by slot.
+    polled: Vec<Option<PadId>>,
     snapshots: Vec<Option<PadSnapshot>>,
 }
 
@@ -43,17 +45,19 @@ impl Gamepads {
             identities: Vec::new(),
             navigator: web_sys::window()?.navigator(),
             pads: SnapshotPads::default(),
+            polled: Vec::new(),
             snapshots: Vec::new(),
         })
     }
 
     pub(crate) fn poll(&mut self, input: &mut Input) {
-        let old = self.pads.pad.and_then(|i| self.identity(i));
         self.refresh();
-        if old != self.pads.pad.and_then(|i| self.identity(i)) {
-            self.pads.poll(&[], input)
-        }
-        self.pads.poll(&self.snapshots, input);
+        let now = |i: usize| self.identity(i);
+        let replaced: Vec<bool> = (0..self.snapshots.len())
+            .map(|i| self.polled.get(i).copied().flatten() != now(i))
+            .collect();
+        self.polled = (0..self.snapshots.len()).map(now).collect();
+        self.pads.poll_replaced(&replaced, &self.snapshots, input);
     }
 
     fn identity(&self, i: usize) -> Option<PadId> {

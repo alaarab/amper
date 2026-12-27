@@ -88,6 +88,32 @@ fn native_abort() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn rust_abort_ends_the_process_without_a_dump() {
+    if let Some(dir) = std::env::var_os("AMPER_TEST_RUST_ABORT") {
+        let inbox = Inbox::open(dir.as_ref(), &"a".repeat(64)).unwrap();
+        let _guard =
+            amper_crash::native::attach(&inbox, env!("CARGO_BIN_EXE_amper-monitor").as_ref())
+                .unwrap();
+        std::process::abort();
+    }
+    let (dir, inbox) = setup("rust-abort");
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "rust_abort_ends_the_process_without_a_dump"])
+        .env("AMPER_TEST_RUST_ABORT", &dir)
+        .output()
+        .unwrap();
+    // A failed setup would exit through the test harness with an ordinary failure.
+    assert!(
+        result.status.code().is_some_and(|code| code < 0),
+        "{result:?}"
+    );
+    assert!(inbox.pending().unwrap().is_empty(), "{result:?}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn private_until_approved() {
     let (dir, inbox) = setup("private");
