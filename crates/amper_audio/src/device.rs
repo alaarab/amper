@@ -114,6 +114,8 @@ pub(crate) struct Loan {
     renderer: Option<Renderer>,
     /// Frames mixed so far, up to the end of the rise.
     mixed: u32,
+    /// Frames mixed since the app went to the background, up to the end of the master's fade.
+    rested: u32,
     rate: u32,
     line: Line,
 }
@@ -164,6 +166,16 @@ impl Loan {
         let ports = shared.ports.get().expect("acknowledged stream");
         let width = usize::from(channels.max(1));
         let ramp = ramp_frames(self.rate);
+        if !shared.resting.load(Ordering::SeqCst) {
+            self.rested = 0;
+        } else if self.rested >= ramp {
+            // Some systems let the device play on. Voices and music keep their place until the app is back.
+            self.mixed = 0;
+            samples.fill(0.0);
+            return;
+        } else {
+            self.rested += (samples.len() / width) as u32;
+        }
         ports.rate.store(self.rate, Ordering::Relaxed);
         ports
             .played
@@ -309,6 +321,7 @@ impl Keeper {
         let loan = Loan {
             renderer: None,
             mixed: 0,
+            rested: 0,
             rate: found.rate,
             line: line.clone(),
         };
@@ -499,7 +512,7 @@ impl Speaker {
         Ok(())
     }
 
-    /// Whether a device plays. Call it once a frame: without frames nobody looks for a missing device. False once for
+    /// Whether a device plays, and the app is not in the background. Call it once a frame: without frames nobody looks for a missing device. False once for
     /// a stream that replaced another between two calls. The caller then clears the mixer of what must not sound late,
     /// and its next call lets the new stream play.
     pub fn running(&self) -> bool {
@@ -507,6 +520,7 @@ impl Speaker {
         let live = self.shared.live.load(Ordering::SeqCst);
         let seen = self.seen.load(Ordering::Relaxed);
         if live == 0
+            || self.shared.resting.load(Ordering::SeqCst)
             || self.shared.interrupted.load(Ordering::SeqCst)
             || self.shared.resuming.load(Ordering::SeqCst)
             || self.shared.starting.load(Ordering::SeqCst) != 0
@@ -1535,6 +1549,59 @@ mod tests {
         frame(&mut audio, 0.3);
         assert!(audio.has_output());
         assert!(fake.loud().unwrap()[255] > 0.1);
+    }
+
+    #[test]
+    fn a_device_that_plays_on_in_the_background_does_not_use_up_the_sound() {
+        let blocks = |away: usize, frames: bool| {
+            let fake = Fake::with("phone");
+            let mut audio = audio(&fake);
+            audio.music(audio.sound("theme"), 0.0);
+            play(&mut audio, "line", Emit::Ui);
+            frame(&mut audio, 0.1);
+            fake.loud().unwrap();
+            audio.set_suspended(true);
+            for block in 0..away {
+                if frames {
+                    frame(&mut audio, 0.1);
+                    let shot = audio.sound("shot").unwrap();
+                    assert!(audio.play(shot, Emit::Ui, &PlayParams::default()).is_none());
+                }
+                let heard = fake.hear().unwrap();
+                assert!(block < 8 || heard == [0.0; 256], "sound in the background");
+            }
+            audio.set_suspended(false);
+            frame(&mut audio, 0.1);
+            assert!(audio.has_output());
+            assert_eq!(audio.active_voices(Bus::Master), 1);
+            fake.loud().unwrap()
+        };
+        // Long enough for the pause to begin.
+        let short = blocks(20, false);
+        assert!(short[255] > 0.05, "the line ended in the background");
+        // The line is half a second long, which is 188 blocks.
+        same(&blocks(400, false), &short);
+        same(&blocks(400, true), &short);
+    }
+
+    #[test]
+    fn the_background_fades_out_and_back_without_a_click() {
+        let fake = Fake::with("phone");
+        let mut audio = audio(&fake);
+        play(&mut audio, "hum", Emit::Ui);
+        let mut last = fake.loud().unwrap()[254];
+        let loud = last;
+        for suspended in [true, false] {
+            audio.set_suspended(suspended);
+            for _ in 0..20 {
+                for frame in fake.hear().unwrap().chunks(2) {
+                    assert!((frame[0] - last).abs() < 0.01, "a step from {last}");
+                    last = frame[0];
+                }
+            }
+            let end = if suspended { 0.0 } else { loud };
+            assert!((last - end).abs() < 1e-4, "{last}");
+        }
     }
 
     #[test]

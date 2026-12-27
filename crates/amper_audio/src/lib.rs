@@ -2043,7 +2043,8 @@ impl Audio {
     }
 
     /// Silences the mixer while the host has the app in the background: the master bus drops to
-    /// zero and cues that arrive are not heard, while voices, loops and music keep their place.
+    /// zero and cues that arrive are not heard, while voices, loops and music keep their place, even
+    /// where the sound device plays on. One-shots wait for a second at most if frames go on meanwhile.
     /// Clearing it restores the volumes the sliders and [`Self::set_muted`] ask for, so a game's
     /// mute setting survives a suspend and resume. Meanwhile no sound device is looked for, and clearing it looks at
     /// once whether there is one to play on. The client shell calls this from its suspend

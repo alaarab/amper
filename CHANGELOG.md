@@ -41,6 +41,8 @@ change a JSON key.
 - On iOS, sound comes back after a call when the system still refuses the audio session at the moment the call ends. The
   game stayed silent until the player left it and came back.
 - On an iPad, a keyboard that was put away before the player turned the device takes no room after it.
+- While a phone game is in the background, its voices and music stand still also where the sound device plays on. A line
+  of speech could end unheard there.
 
 ## [0.3.29] - 2026-12-26
 
