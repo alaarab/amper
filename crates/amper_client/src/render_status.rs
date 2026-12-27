@@ -60,6 +60,8 @@ struct Models {
     budget: Option<usize>,
     draws: DrawUploads,
     uploaded: BTreeMap<u32, u64>,
+    /// Revisions that could not be uploaded, and why.
+    failed: BTreeMap<u32, (u64, String)>,
     /// Revisions `prepare_models` asked for. One that left the queue without an upload failed.
     prepared: BTreeMap<u32, u64>,
     /// Models whose pipelines are not ready, and how many materials in all are not.
@@ -352,8 +354,24 @@ impl RenderStatus {
         upload(&mut models.ahead, budget)
     }
 
+    /// Why the renderer could not upload the current revision of this model, or `None`. Such a
+    /// model is not drawn until it is loaded or published again, so a game can show something in
+    /// its place. [`Assets::error`] tells of files that did not load.
+    pub fn upload_error(&self, assets: &Assets, id: ModelId) -> Option<String> {
+        let revision = assets.revision(id)?;
+        let models = self.models();
+        let (failed, error) = models.failed.get(&id.0)?;
+        (*failed == revision).then(|| error.clone())
+    }
+
     pub(crate) fn set_uploaded(&self, id: ModelId, revision: u64) {
-        self.models().uploaded.insert(id.0, revision);
+        let mut models = self.models();
+        models.uploaded.insert(id.0, revision);
+        models.failed.remove(&id.0);
+    }
+
+    pub(crate) fn set_upload_error(&self, id: ModelId, revision: u64, error: String) {
+        self.models().failed.insert(id.0, (revision, error));
     }
 
     pub(crate) fn clear_uploaded(&self) {

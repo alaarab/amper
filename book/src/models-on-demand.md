@@ -42,7 +42,8 @@ if ready == total { self.start_match(); }
 ```
 
 It uploads them ahead and also gives the loading bar its numbers. A model that fails counts as ready, so it cannot
-hold the match back. An uploaded model is never held back by the budget. To upload everything in the frame
+hold the match back. `cx.render.upload_error(cx.assets, id)` says why a loaded model could not be uploaded, and
+`cx.assets.error(id)` why it did not load, so you can show something in its place. An uploaded model is never held back by the budget. To upload everything in the frame
 that first draws it instead, with the pause that causes, call `cx.render.set_upload_budget(usize::MAX)`.
 
 These upload at once, whatever their size. For a moment that takes memory for about three copies of the model (a

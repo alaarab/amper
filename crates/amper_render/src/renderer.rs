@@ -370,6 +370,8 @@ pub struct Renderer {
     variant_bindings: BTreeMap<(u32, MaterialVariantId), VariantBindings>,
     asset_unload_epoch: u64,
     failed_models: BTreeMap<u32, u64>,
+    /// Failures the host has not taken yet.
+    failed_uploads: Vec<(ModelId, u64, String)>,
     /// Released revisions this renderer asked to reload, cleared when the reload ends.
     requested_reloads: BTreeMap<u32, u64>,
     /// Failed reload attempts per model, so a broken asset stops being retried.
@@ -1855,6 +1857,7 @@ impl Renderer {
             variant_bindings: BTreeMap::new(),
             asset_unload_epoch: 0,
             failed_models: BTreeMap::new(),
+            failed_uploads: Vec::new(),
             requested_reloads: BTreeMap::new(),
             reload_attempts: BTreeMap::new(),
             reload_requests: Vec::new(),
@@ -2540,6 +2543,7 @@ impl Renderer {
             Err(error) => {
                 log::warn!("model {} revision {revision}: {error}", id.0);
                 self.failed_models.insert(id.0, revision);
+                self.failed_uploads.push((id, revision, error.to_string()));
                 self.models.edit().remove(&id.0);
                 false
             }
@@ -3137,6 +3141,7 @@ impl Renderer {
             .append(&mut previous.requested_reloads);
         self.reload_attempts.append(&mut previous.reload_attempts);
         self.uploads.append(&mut previous.uploads);
+        self.failed_uploads.append(&mut previous.failed_uploads);
         self.texture_uploads.append(&mut previous.texture_uploads);
         if self.half_model.is_none() {
             self.half_model = previous.half_model.take();
@@ -3263,18 +3268,19 @@ impl Renderer {
     /// Clears a reload request that failed so the released model is asked for again.
     /// After a few failures the model stays hidden instead of reloading forever.
     pub fn reload_failed(&mut self, id: ModelId) {
-        if self.requested_reloads.remove(&id.0).is_none() {
+        let Some(revision) = self.requested_reloads.remove(&id.0) else {
             return;
-        }
+        };
         if self
             .reload_attempts
             .get(&id.0)
             .is_some_and(|(_, attempts)| *attempts >= MAX_RELOAD_ATTEMPTS)
         {
-            log::warn!(
-                "model {}: released texture pixels could not be restored after {MAX_RELOAD_ATTEMPTS} attempts",
-                id.0
+            let error = format!(
+                "released texture pixels could not be restored after {MAX_RELOAD_ATTEMPTS} attempts"
             );
+            log::warn!("model {}: {error}", id.0);
+            self.failed_uploads.push((id, revision, error));
         }
     }
 
@@ -3282,6 +3288,12 @@ impl Renderer {
     /// Drained in place so the queue keeps its capacity between frames.
     pub fn take_uploads(&mut self) -> std::vec::Drain<'_, (ModelId, u64)> {
         self.uploads.drain(..)
+    }
+
+    /// Models whose upload failed since the last call, with their revisions and the reasons.
+    /// Such a model is not drawn until it is published again.
+    pub fn take_failed_uploads(&mut self) -> std::vec::Drain<'_, (ModelId, u64, String)> {
+        self.failed_uploads.drain(..)
     }
 
     /// Textures, by model, revision and index, that an upload over several frames has completed

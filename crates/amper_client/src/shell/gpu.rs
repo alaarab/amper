@@ -1151,6 +1151,16 @@ impl Renderer {
             .flat_map(|scene| scene.take_uploads())
     }
 
+    /// Models whose upload failed since the last call, with their revisions and the reasons.
+    pub fn take_failed_uploads(
+        &mut self,
+    ) -> impl Iterator<Item = (crate::render::ModelId, u64, String)> + '_ {
+        self.scene
+            .as_mut()
+            .into_iter()
+            .flat_map(|scene| scene.take_failed_uploads())
+    }
+
     /// Textures of half-uploaded models whose pixels are no longer needed. See
     /// [`take_texture_uploads`](crate::render::renderer::Renderer::take_texture_uploads).
     pub fn take_texture_uploads(

@@ -3504,6 +3504,7 @@ mod tests {
         id: ModelId,
         ask: bool,
         waits: bool,
+        error: Option<String>,
     }
 
     #[cfg(target_os = "linux")]
@@ -3514,6 +3515,7 @@ mod tests {
                 cx.render.upload_model(self.id);
             }
             self.waits = cx.render.preparing();
+            self.error = cx.render.upload_error(cx.assets, self.id);
         }
         fn ui(&mut self, _: &mut UiCx<'_>) {}
     }
@@ -3540,11 +3542,13 @@ mod tests {
                     id,
                     ask: true,
                     waits: false,
+                    error: None,
                 })
             },
         )?;
         client.step(2);
         let id = client.game().id;
+        assert_eq!(client.game().error, None);
         assert!(!client.game().waits && client.assets().pixels_released(id));
 
         // A new renderer needs the pixels again.
@@ -3562,6 +3566,43 @@ mod tests {
         }
         assert!(client.assets().error(id).is_some());
         assert!(!client.game().waits, "a still menu would never save power");
+        let error = client.game().error.take().unwrap();
+        assert!(error.contains("could not be restored"), "{error}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_game_hears_why_a_model_did_not_upload_until_a_good_version_comes() -> Result<(), Error> {
+        let mut client = Headless::new(
+            HeadlessConfig {
+                gpu: Gpu::Lavapipe,
+                size: [32, 16],
+                ..Default::default()
+            },
+            |cx| {
+                let id = cx.assets.reserve_terrain()?;
+                let mut broken = still(scene_model());
+                broken.textures[0].mips[0].bytes.pop();
+                cx.assets.publish_terrain(id, broken);
+                Ok(AsksOnce {
+                    id,
+                    ask: true,
+                    waits: false,
+                    error: None,
+                })
+            },
+        )?;
+        client.step(2);
+        let error = client.game().error.clone().unwrap();
+        assert!(error.contains("invalid mip 0"), "{error}");
+
+        let id = client.game().id;
+        let assets = client.runtime.assets_mut();
+        assets.publish_terrain(id, still(scene_model()));
+        client.game().ask = true;
+        client.step(2);
+        assert_eq!(client.game().error, None);
         Ok(())
     }
 
