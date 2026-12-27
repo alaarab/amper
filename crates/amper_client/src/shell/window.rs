@@ -1152,6 +1152,143 @@ struct Started<G> {
     stage_a: bool,
 }
 
+/// Advance renderer setup, keeping the initialized game between batches.
+fn prepare_start<T, R>(
+    started: &mut Option<T>,
+    prepare: impl FnOnce(&mut T) -> Result<Option<R>, Error>,
+) -> Result<Option<(T, R)>, Error> {
+    // A failed renderer stops drawing, but iOS can still send a suspend.
+    // Leave the game in the shell until it can move directly into Live.
+    let game = started.as_mut().expect("initialized game");
+    let renderer = prepare(game)?;
+    Ok(renderer.map(|renderer| (started.take().expect("initialized game"), renderer)))
+}
+
+impl<G: Game> Started<G> {
+    fn prepare_renderer(
+        &mut self,
+        window: &Arc<Window>,
+        #[cfg(not(target_arch = "wasm32"))] compiling: &mut Option<Compiling>,
+        #[cfg(not(target_arch = "wasm32"))] warming: &mut Option<EagerWarmup>,
+    ) -> Result<Option<Box<Renderer>>, Error> {
+        let Self {
+            surface,
+            runtime,
+            confirmed,
+            stage_a,
+            #[cfg(not(target_arch = "wasm32"))]
+            startup,
+            ..
+        } = self;
+        let stage_a = *stage_a;
+        surface.gpu.health.check()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let compiled = if warming.is_some() {
+            None
+        } else if let Some(mut job) = compiling.take() {
+            if let Some((setup, renderer)) = job.poll(std::time::Instant::now)? {
+                *runtime.setup_for_startup() = setup;
+                Some((job.since, renderer))
+            } else {
+                *compiling = Some(job);
+                return Ok(None);
+            }
+        } else if !stage_a && Compiling::supported(surface) {
+            let job = Compiling::start(
+                surface,
+                crate::render::Warmup::Now,
+                || std::mem::take(runtime.setup_for_startup()),
+                confirmed,
+            )?;
+            if !surface.playing() {
+                surface.startup_placeholder(window)?;
+            }
+            *compiling = Some(job);
+            return Ok(None);
+        } else {
+            None
+        };
+        // A resize between the two halves found no live game to tell.
+        surface.resize(display::drawable_size(window), window);
+        let collector = crate::render::pipeline_stats::PipelineCollector::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let renderer_started = warming
+            .as_ref()
+            .map(|warm| warm.since)
+            .or_else(|| compiled.as_ref().map(|(since, _)| *since))
+            .unwrap_or_else(std::time::Instant::now);
+        let renderer = if stage_a {
+            Box::new(Renderer::ui_only(
+                &surface.gpu,
+                surface.format(),
+                runtime.render_setup(),
+                collector,
+            ))
+        } else {
+            let build = || {
+                boxed_renderer(
+                    &surface.gpu,
+                    surface.format(),
+                    runtime.render_setup(),
+                    confirmed,
+                    collector,
+                )
+            };
+            #[cfg(target_arch = "wasm32")]
+            let mut renderer = {
+                super::memory::reserve(super::memory::SCENE);
+                build()?
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let renderer = {
+                let mut warm = if let Some(warm) = warming.take() {
+                    warm
+                } else {
+                    let mut renderer = match compiled {
+                        Some((_, renderer)) => Box::new(renderer),
+                        None => {
+                            let mut renderer = build()?;
+                            renderer.prepare_eager_startup(&surface.gpu, runtime.render_setup());
+                            renderer
+                        }
+                    };
+                    runtime.prewarm_renderer_models(&surface.gpu, &mut renderer)?;
+                    EagerWarmup {
+                        since: renderer_started,
+                        renderer,
+                        batches: MenuWarmup::default(),
+                    }
+                };
+                if !warm
+                    .batches
+                    .step(surface, runtime, &mut warm.renderer, None)?
+                {
+                    *warming = Some(warm);
+                    return Ok(None);
+                }
+                warm.renderer
+            };
+            #[cfg(target_arch = "wasm32")]
+            {
+                runtime.prepare_renderer(&surface.gpu, &mut renderer)?;
+                super::marks::mark("amper:renderer");
+            }
+            renderer
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if stage_a {
+                startup
+                    .status()
+                    .set_pipelines(renderer.pipeline_collector());
+            } else {
+                mark_renderer(&renderer, confirmed, renderer_started);
+            }
+        }
+        Ok(Some(renderer))
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct StartupDeadline {
     last: std::time::Instant,
@@ -1679,234 +1816,116 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
     }
 
     fn activate(&mut self, window: &Arc<Window>) -> Result<(), Error> {
-        let started = self.started.take();
-        let Started {
-            mut surface,
-            mut runtime,
-            startup,
-            confirmed,
-            stage_a,
-        } = match started {
-            Some(started) => started,
-            None => {
-                let Some(ready) = self.pending.borrow_mut().take() else {
-                    return Ok(());
-                };
-                let mut surface = ready?;
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let fallback = self.start_mark.borrow().fallback();
-                    if let (Some(fallback), Some(settings)) = (fallback, &mut self.settings) {
-                        fallback.apply(&mut settings.display);
-                    }
-                    self.hold_stored_quality();
+        if self.started.is_none() {
+            let Some(ready) = self.pending.borrow_mut().take() else {
+                return Ok(());
+            };
+            let mut surface = ready?;
+            #[cfg(target_arch = "wasm32")]
+            {
+                let fallback = self.start_mark.borrow().fallback();
+                if let (Some(fallback), Some(settings)) = (fallback, &mut self.settings) {
+                    fallback.apply(&mut settings.display);
                 }
-                self.health = Some(surface.gpu.health.clone());
-                #[cfg(target_arch = "wasm32")]
-                {
-                    if let Some(loss) = &self.context_loss {
-                        loss.state.set_device(&surface.gpu.health);
-                    }
-                    surface.gpu.health.check()?;
-                }
-                surface.resize(display::drawable_size(window), window);
-                #[cfg(not(target_arch = "wasm32"))]
-                let mut first = None;
-                if self.config.intro == crate::Intro::Amperhall && !surface.playing() {
-                    #[cfg(target_arch = "wasm32")]
-                    super::status::set_window_status(window, "intro");
-                    let since = self.pending_intro.get_or_insert_with(Instant::now);
-                    let attempt =
-                        crate::intro::guard(|| surface.prepare_intro(window, self.intro_area));
-                    let failure = match attempt {
-                        Ok(None) if since.elapsed().as_secs_f32() < 2.0 => {
-                            *self.pending.borrow_mut() = Some(Ok(surface));
-                            window.request_redraw();
-                            return Ok(());
-                        }
-                        Ok(None) => Some(Error::from("initial intro acquisition timed out")),
-                        Err(error) => Some(error),
-                        Ok(Some(frame)) => {
-                            #[cfg(not(target_arch = "wasm32"))]
-                            {
-                                first = Some(frame);
-                                None
-                            }
-                            #[cfg(target_arch = "wasm32")]
-                            match surface.intro_frame(window, frame) {
-                                Ok(()) => {
-                                    *self.pending.borrow_mut() = Some(Ok(surface));
-                                    window.request_redraw();
-                                    return Ok(());
-                                }
-                                Err(error) => Some(error),
-                            }
-                        }
-                    };
-                    if let Some(error) = failure {
-                        surface.abandon_intro(&error);
-                        self.config.intro = crate::Intro::None;
-                    }
-                }
-                let started = self.start_game(
-                    surface,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    window,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    first,
-                )?;
-                // The browser builds the renderer on the next frame: each is seconds of work
-                // on a slow machine, and the page draws and answers input in between.
-                #[cfg(target_arch = "wasm32")]
-                {
-                    self.started = Some(started);
-                    window.request_redraw();
-                    return Ok(());
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                started
+                self.hold_stored_quality();
             }
-        };
+            self.health = Some(surface.gpu.health.clone());
+            #[cfg(target_arch = "wasm32")]
+            {
+                if let Some(loss) = &self.context_loss {
+                    loss.state.set_device(&surface.gpu.health);
+                }
+                surface.gpu.health.check()?;
+            }
+            surface.resize(display::drawable_size(window), window);
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut first = None;
+            if self.config.intro == crate::Intro::Amperhall && !surface.playing() {
+                #[cfg(target_arch = "wasm32")]
+                super::status::set_window_status(window, "intro");
+                let since = self.pending_intro.get_or_insert_with(Instant::now);
+                let attempt =
+                    crate::intro::guard(|| surface.prepare_intro(window, self.intro_area));
+                let failure = match attempt {
+                    Ok(None) if since.elapsed().as_secs_f32() < 2.0 => {
+                        *self.pending.borrow_mut() = Some(Ok(surface));
+                        window.request_redraw();
+                        return Ok(());
+                    }
+                    Ok(None) => Some(Error::from("initial intro acquisition timed out")),
+                    Err(error) => Some(error),
+                    Ok(Some(frame)) => {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            first = Some(frame);
+                            None
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        match surface.intro_frame(window, frame) {
+                            Ok(()) => {
+                                *self.pending.borrow_mut() = Some(Ok(surface));
+                                window.request_redraw();
+                                return Ok(());
+                            }
+                            Err(error) => Some(error),
+                        }
+                    }
+                };
+                if let Some(error) = failure {
+                    surface.abandon_intro(&error);
+                    self.config.intro = crate::Intro::None;
+                }
+            }
+            let started = self.start_game(
+                surface,
+                #[cfg(not(target_arch = "wasm32"))]
+                window,
+                #[cfg(not(target_arch = "wasm32"))]
+                first,
+            )?;
+            self.started = Some(started);
+            // The browser builds the renderer on the next frame: each is seconds of work
+            // on a slow machine, and the page draws and answers input in between.
+            #[cfg(target_arch = "wasm32")]
+            {
+                window.request_redraw();
+                return Ok(());
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        let menu = stage_a.then(|| {
+        let started = self.started.as_ref().expect("initialized game");
+        #[cfg(not(target_arch = "wasm32"))]
+        let menu = started.stage_a.then(|| {
             FirstSceneDeadline::new(
                 !self.occluded
                     && !self.window_status.minimized
-                    && !surface.size.contains(&0)
+                    && !started.surface.size.contains(&0)
                     && window.is_visible() != Some(false),
             )
         });
-        #[cfg(not(target_arch = "wasm32"))]
-        surface.gpu.health.check()?;
-        #[cfg(not(target_arch = "wasm32"))]
-        let compiled = if self.warming.is_some() {
-            None
-        } else if let Some(mut job) = self.compiling.take() {
-            if let Some((setup, renderer)) = job.poll(std::time::Instant::now)? {
-                *runtime.setup_for_startup() = setup;
-                Some((job.since, renderer))
-            } else {
-                self.compiling = Some(job);
-                self.started = Some(Started {
-                    surface,
-                    runtime,
-                    startup,
-                    confirmed,
-                    stage_a,
-                });
-                return Ok(());
-            }
-        } else if !stage_a && Compiling::supported(&surface) {
-            let job = Compiling::start(
-                &surface,
-                crate::render::Warmup::Now,
-                || std::mem::take(runtime.setup_for_startup()),
-                &confirmed,
-            )?;
-            if !surface.playing() {
-                surface.startup_placeholder(window)?;
-            }
-            self.compiling = Some(job);
-            self.started = Some(Started {
-                surface,
-                runtime,
-                startup,
-                confirmed,
-                stage_a,
-            });
-
+        let Some((started, renderer)) = prepare_start(&mut self.started, |game| {
+            game.prepare_renderer(
+                window,
+                #[cfg(not(target_arch = "wasm32"))]
+                &mut self.compiling,
+                #[cfg(not(target_arch = "wasm32"))]
+                &mut self.warming,
+            )
+        })?
+        else {
             return Ok(());
-        } else {
-            None
         };
-        // The context can go between the two halves as well.
-        #[cfg(target_arch = "wasm32")]
-        surface.gpu.health.check()?;
-        // A resize between the two halves found no live game to tell.
-        surface.resize(display::drawable_size(window), window);
-        let collector = crate::render::pipeline_stats::PipelineCollector::default();
-        #[cfg(not(target_arch = "wasm32"))]
-        let renderer_started = self
-            .warming
-            .as_ref()
-            .map(|warm| warm.since)
-            .or_else(|| compiled.as_ref().map(|(since, _)| *since))
-            .unwrap_or_else(std::time::Instant::now);
-        let renderer = if stage_a {
-            Box::new(Renderer::ui_only(
-                &surface.gpu,
-                surface.format(),
-                runtime.render_setup(),
-                collector,
-            ))
-        } else {
-            let build = || {
-                boxed_renderer(
-                    &surface.gpu,
-                    surface.format(),
-                    runtime.render_setup(),
-                    &confirmed,
-                    collector,
-                )
-            };
+        let Started {
+            surface,
+            mut runtime,
+            startup,
+            confirmed,
             #[cfg(target_arch = "wasm32")]
-            let mut renderer = {
-                super::memory::reserve(super::memory::SCENE);
-                build()?
-            };
-            #[cfg(not(target_arch = "wasm32"))]
-            let renderer = {
-                let mut warm = if let Some(warm) = self.warming.take() {
-                    warm
-                } else {
-                    let mut renderer = match compiled {
-                        Some((_, renderer)) => Box::new(renderer),
-                        None => {
-                            let mut renderer = build()?;
-                            renderer.prepare_eager_startup(&surface.gpu, runtime.render_setup());
-                            renderer
-                        }
-                    };
-                    runtime.prewarm_renderer_models(&surface.gpu, &mut renderer)?;
-                    EagerWarmup {
-                        since: renderer_started,
-                        renderer,
-                        batches: MenuWarmup::default(),
-                    }
-                };
-                if !warm
-                    .batches
-                    .step(&surface, &mut runtime, &mut warm.renderer, None)?
-                {
-                    self.warming = Some(warm);
-                    self.started = Some(Started {
-                        surface,
-                        runtime,
-                        startup,
-                        confirmed,
-                        stage_a,
-                    });
-                    return Ok(());
-                }
-                warm.renderer
-            };
-            #[cfg(target_arch = "wasm32")]
-            {
-                runtime.prepare_renderer(&surface.gpu, &mut renderer)?;
-                super::marks::mark("amper:renderer");
-            }
-            renderer
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if stage_a {
-                startup
-                    .status()
-                    .set_pipelines(renderer.pipeline_collector());
-            } else {
-                mark_renderer(&renderer, &confirmed, renderer_started);
-            }
-        }
+            stage_a,
+            ..
+        } = started;
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+        let mut surface = surface;
         #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         if surface.playing() {
             if !self.skip_intro {
@@ -4419,6 +4438,24 @@ mod tests {
         if dir.exists() {
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn a_renderer_error_after_init_still_allows_a_background_save() {
+        suspending("failed-start", |runtime, suspend| {
+            runtime.game.save = true;
+            let mut started = Some(runtime);
+            // An unfinished batch, then a lost device before the next batch.
+            assert!(
+                prepare_start(&mut started, |_| Ok(None::<()>))
+                    .unwrap()
+                    .is_none()
+            );
+            let result = prepare_start::<_, ()>(&mut started, |_| Err("device lost".into()));
+            assert!(result.is_err());
+            let game = started.expect("the suspend hook needs the initialized game");
+            assert_eq!(suspend(game).unwrap().game["put_away"], 1);
+        });
     }
 
     #[test]

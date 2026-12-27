@@ -185,8 +185,9 @@ the Apple SDK on a Mac.
 Call `amper_client::app::run(config, make)` from Rust's `fn main()` on the
 main thread, as in `crates/amper_client/examples/hello_window.rs`. Winit
 enters UIApplicationMain and creates the window when UIKit activates the
-app. The shell selects Metal, releases the surface and pauses audio on
-suspend, then recreates the surface and resumes the game on activation.
+app. On suspend the shell stops drawing and pauses audio. It keeps the
+Metal surface for activation. Once game initialization succeeds, the game
+can still save on suspend if renderer setup fails before the first frame.
 Use the game's suspend hook to save progress. `cx.shell.save_settings = true` saves the
 settings before the hook's caller returns to iOS, which may end a suspended app without
 another event.
