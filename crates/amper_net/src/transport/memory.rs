@@ -163,6 +163,7 @@ impl Inbox {
         }
         if let Some((due, close)) = self.close
             && due <= now
+            && self.pending.is_empty()
         {
             self.close = None;
             sink((due, u64::MAX), Received::Closed(close))?;
@@ -346,7 +347,7 @@ impl Link {
         let now = self.now;
         let mut replies = Vec::new();
         let drained = self.to_server.drain(now, |(arrival, sequence), event| {
-            let mut elapsed = arrival - self.open_time;
+            let elapsed = arrival - self.open_time;
             if !matches!(event, Received::Closed(_)) && self.control.expired(elapsed) {
                 return Err(PROTOCOL_ERROR);
             }
@@ -359,11 +360,11 @@ impl Link {
                     self.server.datagrams_dropped_inbound += 1;
                     return Ok(None);
                 }
-                Received::Frame(Channel::Control, bytes) => loop {
+                Received::Frame(Channel::Control, bytes) => {
                     match self.control.receive(elapsed, bytes, || Ok(()))? {
                         Control::Deliver => {
                             self.server.received(bytes.len(), false);
-                            break ServerEvent::Frame(Channel::Control, bytes);
+                            ServerEvent::Frame(Channel::Control, bytes)
                         }
                         Control::Consumed => return Ok(None),
                         Control::Wait(ready) => {
@@ -371,12 +372,9 @@ impl Link {
                                 self.delayed = Some(sequence);
                                 self.server.control_frames_delayed_inbound += 1;
                             }
-                            let due = self.open_time + ready;
-                            if due > now {
-                                return Ok(Some(due));
-                            }
-                            // Its budget freed before this poll: it was read then.
-                            elapsed = ready;
+                            // Even if the wait ended before this poll, every control
+                            // frame behind this one must observe the same delay.
+                            return Ok(Some(self.open_time + ready));
                         }
                         outcome => {
                             self.server.control_frames_dropped_inbound += 1;
@@ -386,7 +384,7 @@ impl Link {
                             return Ok(None);
                         }
                     }
-                },
+                }
                 Received::Frame(Channel::Keyframe, _) => return Err(PROTOCOL_ERROR),
                 Received::Closed(close) => ServerEvent::Closed(close),
             };
@@ -871,6 +869,50 @@ mod tests {
         // Only the frame at the head of the queue met a spent budget.
         assert_eq!(stats.control_frames_delayed_inbound, 1);
         client.poll(&mut |event| panic!("unexpected client event: {event:?}"));
+    }
+
+    #[test]
+    fn a_late_poll_keeps_control_budgets_in_stream_order() {
+        const DOWNLOAD: u8 = 40;
+        static BUDGETS: [(u8, ControlBudget); 1] = [(DOWNLOAD, ControlBudget::per_second(1))];
+        for poll_early in [true, false] {
+            let policy = test_policy(&[])
+                .with_budget(ControlBudget::per_second(1))
+                .with_kind_budgets(&BUDGETS);
+            let mut server = MemServer::new(policy);
+            let (_, mut client) = server.connect();
+            for (index, kind) in [1, 12, DOWNLOAD, DOWNLOAD].into_iter().enumerate() {
+                client
+                    .send_frame(Channel::Control, &[1, kind, index as u8])
+                    .unwrap();
+            }
+            let mut seen = Vec::new();
+            if poll_early {
+                seen.extend(control_at(&mut server, Duration::ZERO));
+            }
+            // The action waits a second after Join. Only then can the first download start.
+            seen.extend(control_at(&mut server, Duration::from_secs(1)));
+            assert_eq!(seen, [0, 1, 2]);
+            assert_eq!(control_at(&mut server, Duration::from_secs(2)), [3]);
+        }
+    }
+
+    #[test]
+    fn closing_waits_for_control_frames_delayed_by_the_budget() {
+        let mut server = MemServer::new(test_policy(&[]).with_budget(ControlBudget::per_second(1)));
+        let (_, mut client) = server.connect();
+        client.send_frame(Channel::Control, &[1, 1, 0]).unwrap();
+        client.send_frame(Channel::Control, &[1, 12, 1]).unwrap();
+        client.close(0, "");
+        assert_eq!(control_at(&mut server, Duration::ZERO), [0]);
+        server.advance_to(Duration::from_secs(1));
+        let mut events = Vec::new();
+        server.poll(&mut |_, event| match event {
+            ServerEvent::Frame(Channel::Control, body) => events.push(Some(body[2])),
+            ServerEvent::Closed(_) => events.push(None),
+            other => panic!("unexpected server event: {other:?}"),
+        });
+        assert_eq!(events, [Some(1), None]);
     }
 
     #[test]
