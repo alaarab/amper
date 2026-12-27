@@ -41,9 +41,10 @@ pub fn model(vertices: Vec<Vertex>, indices: Vec<u16>) -> Model {
     indexed(vertices, Indices::U16(indices))
 }
 
-/// As [`model`], with indices of 32 bits where the vertices need them.
+/// As [`model`], with indices of 32 bits where the vertices need them. Index 65,535 needs them too:
+/// WebGL 2 always takes it in 16 bits as the end of a strip.
 fn wide_model(vertices: Vec<Vertex>, indices: Vec<u32>) -> Model {
-    let indices = if vertices.len() <= 1 << 16 {
+    let indices = if vertices.len() < 1 << 16 {
         Indices::U16(indices.into_iter().map(|index| index as u16).collect())
     } else {
         Indices::U32(indices)
@@ -479,8 +480,9 @@ mod tests {
 
     #[test]
     fn meshes_with_more_vertices_than_16_bits_count_keep_their_triangles() {
-        // A 16-bit index reaches 65,536 vertices.
+        // 16 bits hold every index up to 65,534; WebGL 2 keeps 65,535 for itself.
         for (model, last) in [
+            (sphere(254, 255), 65_279),
             (sphere(255, 255), 65_535),
             (sphere(256, 256), 66_048),
             (capsule(0.5, 0.5, 256, 128), 66_047),
@@ -491,7 +493,7 @@ mod tests {
             assert_eq!(part.vertices.len(), last as usize + 1);
             assert_eq!(part.indices.iter().max(), Some(last));
             let short = matches!(part.indices, Indices::U16(_));
-            assert_eq!(short, last <= 65_535, "{last}");
+            assert_eq!(short, last < 65_535, "{last}");
         }
     }
 

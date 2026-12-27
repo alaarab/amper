@@ -22,9 +22,9 @@ change a JSON key.
 - A model that is only drawn, or a large one that was published again half way, no longer waits for ever while other
   uploads fill every frame.
 - A mesh built in code that names a vertex it does not have no longer panics with an outline or in real-time lighting.
-  That triangle is left out.
+  Both leave that triangle out. The mesh itself is still drawn with it, so mend the mesh.
 - `sphere`, `capsule`, `disc`, `lathe` and the other built-in shapes work above 65,536 vertices. They panicked in debug
-  builds and had wrong triangles in release builds.
+  builds and had wrong triangles in release builds. With exactly 65,536 they could lack triangles in a browser.
 - A frame with more instances than the device can hold in one buffer loses the last ones, with a line in the log. It
   used to end in a validation error.
 - A model whose released pixels cannot be loaded again leaves the upload queue after three attempts, so a still menu can
