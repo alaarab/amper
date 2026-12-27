@@ -16,6 +16,8 @@ change a JSON key.
 
 - On Android the pipeline cache is no longer part of the player's backup. A large cache could push an app past the
   25 MB that Android backs up, and its saves were then left out as well.
+- A phone game that is put away while its renderer still warms up goes silent, hears `Game::suspended`, and has what it
+  asks to save written. It heard nothing and its music could play on.
 
 ## [0.3.29] - 2026-12-26
 

@@ -2926,6 +2926,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             if let Err(error) = started.surface.restore(window) {
                 self.fail(event_loop, error);
             } else {
+                started.runtime.set_audio_suspended(false);
+                started.runtime.game_resumed();
                 window.request_redraw();
             }
             return;
@@ -3061,7 +3063,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 self.window = None;
             }
         } else {
-            // Startup has not built the game yet. A native platform that takes the window away
+            // The game does not draw yet. A native platform that takes the window away
             // never lets the half-made surface be used, so drop the request and make it again
             // for the window that comes back. The browser's canvas survives, so its pending
             // surface is left alone.
@@ -3069,6 +3071,16 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             {
                 if let Some(started) = &mut self.started {
                     started.surface.stop_presenting(!cfg!(target_os = "ios"));
+                    // The game runs since its init, so it hears of this, but once.
+                    if self.surface_requested {
+                        started.runtime.set_audio_suspended(true);
+                        started.runtime.game_suspended();
+                        save_if_asked(
+                            &mut started.runtime,
+                            &started.confirmed,
+                            self.config.settings_key,
+                        );
+                    }
                 }
                 #[cfg(not(target_os = "ios"))]
                 {
@@ -3392,7 +3404,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         }
         self.remember_place(false);
         #[cfg(all(test, target_os = "linux"))]
-        if self.live.is_some() && !event_loop.exiting() {
+        if (self.live.is_some() || menu_tests::starting()) && !event_loop.exiting() {
             menu_tests::drive(self, event_loop);
         }
     }
