@@ -90,7 +90,7 @@ impl EventWire for u32 {
 }
 
 #[derive(Default)]
-struct World(Tick);
+pub(crate) struct World(Tick);
 
 impl Rules for World {
     type Config = ();
@@ -145,7 +145,7 @@ impl Predicted for World {
     }
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     end: Option<Tick>,
     interval: u8,
     disorder: bool,
@@ -292,7 +292,7 @@ fn tick_key(event: u32) -> Option<u64> {
     (event < 1000).then_some(u64::from(event))
 }
 
-const CONFIG: SessionConfig = SessionConfig::new(
+pub(crate) const CONFIG: SessionConfig = SessionConfig::new(
     Protocol {
         version: 1,
         generation: 0,
@@ -306,7 +306,7 @@ const CONFIG: SessionConfig = SessionConfig::new(
 type Authority = ServerMatch<World, Fixture, 32, 4>;
 type Session = ClientSession<World, Fixture, 32, 4>;
 
-fn authority(interval: u8, disorder: bool, crowd: bool) -> Authority {
+pub(crate) fn authority(interval: u8, disorder: bool, crowd: bool) -> Authority {
     authority_with_seats(interval, disorder, crowd, 1)
 }
 
