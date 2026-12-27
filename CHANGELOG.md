@@ -25,12 +25,14 @@ change a JSON key.
   gave it all its tries back, so it could fetch the start of a file again and again.
 - `Assets::release_file` ends a download in the browser that is under way. It ran on unseen, so more than two secondary
   downloads could compete at once.
-- `Assets::release_file` frees the bytes inside the path of a file from `defer_file` that has not started. They stayed in
-  memory until its pack opened.
+- `Assets::release_file` frees the bytes inside the path of a file from `defer_file` that has not started. They stayed
+  in memory until its pack opened.
 - In the browser, a pack or a `.glb` may have a query in its address, such as `level.zpak?v=7`. The pack was read as a
   `.glb` and failed.
-- A window that gets no picture for two seconds while the graphics card has nothing to do is set up again once. It stayed
-  frozen until it was resized or minimized. A hidden window and a slow graphics card are left alone.
+- A window that gets no picture for two seconds while the graphics card has nothing to do is set up again once. It
+  stayed frozen until it was resized or minimized. A hidden window and a slow graphics card are left alone.
+- Terrain and `Tuning` files in the browser are no longer cut off after ten seconds on a slow connection. As with other
+  downloads, only a minute without any byte counts.
 
 ## [0.3.29] - 2026-12-26
 

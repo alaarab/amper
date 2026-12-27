@@ -7,7 +7,8 @@ use js_sys::{Array, Promise, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    AbortSignal, ReadableStreamDefaultReader, RequestCache, RequestInit, Response, Window,
+    AbortController, AbortSignal, ReadableStreamDefaultReader, RequestCache, RequestInit, Response,
+    Window,
 };
 
 use crate::io::{
@@ -15,7 +16,7 @@ use crate::io::{
 };
 
 thread_local! {
-    /// The chunks all downloads have received.
+    /// The chunks and answers all downloads have received.
     static ARRIVALS: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -66,7 +67,7 @@ pub(super) struct Download {
     window: Window,
     url: String,
     signal: Option<AbortSignal>,
-    timeout: Option<u32>,
+    answer_expected: bool,
     retries: Retries,
     /// Set after a failure. The browser may have kept an error page, so ask the server.
     skip_cache: bool,
@@ -84,7 +85,7 @@ impl Download {
             window: window.clone(),
             url: url.to_owned(),
             signal: None,
-            timeout: None,
+            answer_expected: false,
             retries: Retries::default(),
             skip_cache: false,
         }
@@ -96,9 +97,10 @@ impl Download {
         self
     }
 
-    /// Gives each try this many milliseconds.
-    pub(super) fn timeout(mut self, ms: u32) -> Self {
-        self.timeout = Some(ms);
+    /// Treats a server that sends no answer like a response that stops, see [Stall]. Other downloads
+    /// leave that wait to the browser. Not together with [Self::cancelled_by].
+    pub(super) fn answer_expected(mut self) -> Self {
+        self.answer_expected = true;
         self
     }
 
@@ -140,16 +142,22 @@ impl Download {
         if self.skip_cache {
             init.set_cache(RequestCache::Reload);
         }
-        if let Some(ms) = self.timeout {
-            init.set_signal(Some(&AbortSignal::timeout_with_u32(ms)));
-        } else {
+        if !self.answer_expected {
             init.set_signal(self.signal.as_ref());
+            return JsFuture::from(self.window.fetch_with_str_and_init(&self.url, &init))
+                .await
+                .map_err(js_error)?
+                .dyn_into()
+                .map_err(js_error);
         }
-        JsFuture::from(self.window.fetch_with_str_and_init(&self.url, &init))
-            .await
-            .map_err(js_error)?
-            .dyn_into()
-            .map_err(js_error)
+        let request = AbortController::new().map_err(js_error)?;
+        init.set_signal(Some(&request.signal()));
+        let answer = self.window.fetch_with_str_and_init(&self.url, &init);
+        let Some(response) = unless_stalled(&self.window, &answer).await? else {
+            request.abort();
+            return Err(stalled());
+        };
+        response.dyn_into().map_err(js_error)
     }
 
     /// Waits before the next try. Returns `error` when none is left or the load was cancelled.
@@ -258,8 +266,11 @@ impl Body {
     async fn read_chunk(&mut self) -> Result<Option<Uint8Array>, Error> {
         #[cfg(feature = "load-profile")]
         let _timer = crate::load_profile::Stage::Fetch.time();
-        let result = self.read_or_stall().await?;
-        ARRIVALS.set(ARRIVALS.get() + 1);
+        let window = web_sys::window().ok_or("fetch requires a browser window")?;
+        let Some(result) = unless_stalled(&window, &self.reader.read()).await? else {
+            cancel(&self.reader);
+            return Err(stalled());
+        };
         if Reflect::get(&result, &"done".into())
             .map_err(js_error)?
             .as_bool()
@@ -270,40 +281,42 @@ impl Body {
         let data = Reflect::get(&result, &"value".into()).map_err(js_error)?;
         Ok(Some(data.dyn_into().map_err(js_error)?))
     }
-
-    /// The reader's next result, or an error when the response has stopped without an end.
-    async fn read_or_stall(&self) -> Result<JsValue, Error> {
-        let window = web_sys::window().ok_or("fetch requires a browser window")?;
-        let read = self.reader.read();
-        let mut stall = Stall::new(ARRIVALS.get());
-        loop {
-            let mut timer = None;
-            let step = Promise::new(&mut |resolve, _| {
-                timer = window
-                    .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, Stall::STEP)
-                    .ok();
-            });
-            let result = JsFuture::from(Promise::race(&Array::of2(&read, &step))).await;
-            if let Some(timer) = timer {
-                window.clear_timeout_with_handle(timer);
-            }
-            let result = result.map_err(js_error)?;
-            // The timer resolves with nothing, a read always with an object.
-            if !result.is_undefined() {
-                return Ok(result);
-            }
-            if stall.waited(ARRIVALS.get()) {
-                cancel(&self.reader);
-                return Err(format!("no data for {} s", STALL_AFTER / 1000).into());
-            }
-        }
-    }
 }
 
 impl Drop for Body {
     fn drop(&mut self) {
         cancel(&self.reader);
     }
+}
+
+/// The object `arrival` resolves with, or None when the connection has stalled.
+async fn unless_stalled(window: &Window, arrival: &Promise) -> Result<Option<JsValue>, Error> {
+    let mut stall = Stall::new(ARRIVALS.get());
+    loop {
+        let mut timer = None;
+        let step = Promise::new(&mut |resolve, _| {
+            timer = window
+                .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, Stall::STEP)
+                .ok();
+        });
+        let result = JsFuture::from(Promise::race(&Array::of2(arrival, &step))).await;
+        if let Some(timer) = timer {
+            window.clear_timeout_with_handle(timer);
+        }
+        let result = result.map_err(js_error)?;
+        // The timer resolves with nothing.
+        if !result.is_undefined() {
+            ARRIVALS.set(ARRIVALS.get() + 1);
+            return Ok(Some(result));
+        }
+        if stall.waited(ARRIVALS.get()) {
+            return Ok(None);
+        }
+    }
+}
+
+fn stalled() -> Error {
+    format!("no data for {} s", STALL_AFTER / 1000).into()
 }
 
 fn read(response: &Response) -> Result<(ReadableStreamDefaultReader, Version), Error> {

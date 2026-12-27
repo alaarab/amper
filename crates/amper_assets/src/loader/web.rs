@@ -605,7 +605,7 @@ fn check_cancelled(signal: &AbortSignal) -> Result<(), Error> {
 pub(crate) async fn terrain_bytes(url: &str, limit: u64) -> std::io::Result<Vec<u8>> {
     let window = web_sys::window().ok_or_else(|| std::io::Error::other("no window"))?;
     let opened = Download::new(&window, url)
-        .timeout(10_000)
+        .answer_expected()
         .open(false)
         .await
         .map_err(|e| std::io::Error::other(format!("{url}: {e}")))?
