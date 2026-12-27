@@ -199,6 +199,8 @@ where
         live: None,
         health: None,
         focused: true,
+        #[cfg(not(target_arch = "wasm32"))]
+        missed_focus: None,
         occluded: false,
         #[cfg(not(target_arch = "wasm32"))]
         window_status: WindowStatus::default(),
@@ -1370,6 +1372,9 @@ struct App<G, F> {
     /// Outlives a start that fails and drops its surface.
     health: Option<super::gpu::DeviceHealth>,
     focused: bool,
+    /// The focus that changed while the live game was in the background. The resume tells it.
+    #[cfg(not(target_arch = "wasm32"))]
+    missed_focus: Option<bool>,
     occluded: bool,
     #[cfg(not(target_arch = "wasm32"))]
     window_status: WindowStatus,
@@ -1936,6 +1941,16 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             live.runtime
                 .intro_audio_focus(focused, live.surface.playing());
             live.runtime.shell_event(ShellEvent::Focused(focused));
+        }
+    }
+
+    /// Takes a focus change that comes while the app is away, on Android even without a window.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn focus_while_away(&mut self, focused: bool) {
+        if self.lifecycle.is_suspended() {
+            self.missed_focus = Some(focused);
+        } else {
+            self.set_focused(focused);
         }
     }
 
@@ -2822,8 +2837,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         let resumed = {
             let live = self.live.as_mut().expect("live");
             live.window = Arc::clone(&window);
-            #[cfg(target_os = "ios")]
-            live.runtime.window_event(&WindowEvent::Focused(true));
+            #[cfg(not(target_arch = "wasm32"))]
+            live.runtime.window_event(&WindowEvent::Focused(
+                self.missed_focus.unwrap_or(self.focused),
+            ));
             self.lifecycle.resume(live)
         };
         #[cfg(target_os = "ios")]
@@ -2833,6 +2850,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         }
         match resumed {
             Ok(_) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(focused) = self.missed_focus.take()
+                    && focused != self.focused
+                {
+                    self.set_focused(focused);
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(live) = &mut self.live {
                     live.menu_visibility(self.occluded || self.window_status.minimized);
@@ -3125,6 +3148,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
     ) {
         if self.lifecycle.is_stopped() {
             return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let WindowEvent::Focused(focused) = event
+            && (self.lifecycle.is_suspended() || self.window.is_none())
+        {
+            self.focus_while_away(focused);
         }
         let Some(window) = self
             .window

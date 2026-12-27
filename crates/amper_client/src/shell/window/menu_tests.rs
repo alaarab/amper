@@ -37,6 +37,7 @@ enum Case {
     Minimize,
     SuspendSave,
     SuspendStart,
+    SuspendFocus,
 }
 
 thread_local! {
@@ -57,6 +58,7 @@ thread_local! {
     static SAVE: Cell<bool> = const { Cell::new(false) };
     static SUSPENDS: Cell<u64> = const { Cell::new(0) };
     static RESUMES: Cell<u64> = const { Cell::new(0) };
+    static TOLD: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 pub(super) fn hidden_until_present() -> bool {
@@ -127,6 +129,9 @@ impl Game for Probe {
         }
     }
     fn shell_event(&mut self, event: &ShellEvent, cx: &mut crate::app::ShellCx<'_>) {
+        if let ShellEvent::Focused(focused) = event {
+            TOLD.set(Some(*focused));
+        }
         if matches!(
             CASE.get(),
             Some(Case::FifoPreset | Case::EncodeDeadline | Case::EncodeLoss)
@@ -196,6 +201,13 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         app.suspended(events);
         app.suspended(events);
         assert!(silent(app), "music from init plays on in the background");
+        // Android has no window here, and can say so before the next one comes.
+        let held = app.window.take();
+        event(app, WindowEvent::Focused(false));
+        assert!(!app.focused);
+        event(app, WindowEvent::Focused(true));
+        assert!(app.focused);
+        app.window = held;
         assert_eq!((SUSPENDS.get(), RESUMES.get()), (1, 0));
         let saved = crate::settings::Settings::load("amper_menu_surface_test").unwrap();
         assert_eq!(saved.game["suspends"], 1);
@@ -203,6 +215,32 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         app.resumed(events);
         assert!(!silent(app));
         assert_eq!((SUSPENDS.get(), RESUMES.get()), (1, 1));
+        EXERCISED.set(true);
+        events.exit();
+        return;
+    }
+    if case == Case::SuspendFocus {
+        let touches = |app: &mut App<G, F>, id| {
+            let input = &mut app.live.as_mut().unwrap().runtime.input;
+            input.queue_touch(id, crate::input::TouchPhase::Started, glam::Vec2::splat(9.));
+            input.touches().count()
+        };
+        event(app, WindowEvent::Focused(false));
+        app.suspended(events);
+        let held = app.window.take();
+        event(app, WindowEvent::Focused(true));
+        app.window = held;
+        app.resumed(events);
+        assert!(app.focused, "input and sound stay off");
+        assert_eq!(TOLD.get(), Some(true));
+        assert_eq!(touches(app, 1), 1);
+
+        app.suspended(events);
+        event(app, WindowEvent::Focused(false));
+        app.resumed(events);
+        assert!(!app.focused);
+        assert_eq!(TOLD.get(), Some(false));
+        assert_eq!(touches(app, 2), 0, "input without the focus");
         EXERCISED.set(true);
         events.exit();
         return;
@@ -694,6 +732,7 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         | Case::VfxDeadline
         | Case::SuspendSave
         | Case::SuspendStart
+        | Case::SuspendFocus
         | Case::VfxClose => unreachable!(),
         Case::CloseA | Case::CloseB => {
             event(app, WindowEvent::CloseRequested);
@@ -1013,6 +1052,10 @@ fn a_suspend_saves_before_it_returns() {
 #[test]
 fn a_suspend_while_the_renderer_builds_silences_the_game() {
     run_case(Case::SuspendStart);
+}
+#[test]
+fn a_focus_change_in_the_background_holds_after_the_resume() {
+    run_case(Case::SuspendFocus);
 }
 #[test]
 fn stage_a_close_veto_then_allow() {

@@ -21,13 +21,16 @@ change a JSON key.
 
 - A game server whose name has several addresses is reached when the first of them does not answer, for example over an
   IPv6 connection that leads nowhere. Matches and downloads over WebTransport tried the first address only, and those
-  over TCP waited on it until their time was up.
+  over TCP waited on it until their time was up. The search goes on when an address takes a TCP connection and then
+  stays silent, it reaches the last of many addresses in time, and a certificate that is refused ends it at once.
 - `transport::fetch`, `fetch_status`, `https_get` and `webtransport_get` work when they are called from inside a Tokio
   runtime. They panicked. They still block the thread that calls them.
 - On Android the pipeline cache is no longer part of the player's backup. A large cache could push an app past the
   25 MB that Android backs up, and its saves were then left out as well.
 - A phone game that is put away while its renderer still warms up goes silent, hears `Game::suspended`, and has what it
   asks to save written. It heard nothing and its music could play on.
+- A phone game that loses or gets the focus while it is in the background follows it when the player comes back. When it
+  got the focus back there, touches and sound stayed off for as long as the game ran.
 - A finger or key held while the app goes to the background no longer stays held after the player comes back.
 - On an iPhone or iPad with "Prefer Cross-Fade Transitions", or with a floating iPad keyboard, closing or moving the
   keyboard no longer makes the whole screen count as covered.
