@@ -12,7 +12,7 @@
 //! Everything here runs under one lock file that is never renamed or deleted ([lock]).
 
 use crate::{
-    LOCAL_MANIFEST, Manifest, NEW_SUFFIX, OLD_SUFFIX, Plan, STAGING_DIR, hash_file,
+    FileEntry, LOCAL_MANIFEST, Manifest, NEW_SUFFIX, OLD_SUFFIX, Plan, STAGING_DIR, hash_file,
     manifest::{hex, invalid},
     relaunch, safe_path, updates_off,
 };
@@ -144,7 +144,11 @@ impl Swap {
         step: Step,
     ) -> io::Result<Self> {
         let is_program = |path: &str| program.is_some_and(|p| path.eq_ignore_ascii_case(p));
-        if plan.removed.iter().any(|path| is_program(path)) {
+        let renamed = match program {
+            Some(program) => program_renamed(dir, release, program)?,
+            None => false,
+        };
+        if renamed || plan.removed.iter().any(|path| is_program(path)) {
             return Err(invalid(
                 "the release does not contain the program that is running",
             ));
@@ -888,6 +892,39 @@ fn holds(path: &Path, sha256: &str) -> io::Result<bool> {
         }
         Err(error) => Err(error),
     }
+}
+
+/// The manifest of the release in place, when there is a readable one.
+pub(crate) fn applied(dir: &Path) -> Option<Manifest> {
+    Manifest::parse(&fs::read(dir.join(LOCAL_MANIFEST)).ok()?).ok()
+}
+
+/// Whether `release` seems to have the running program under a new name. An applied manifest
+/// says so by itself. Without one, as in a copied install, the program is not in the release,
+/// files of the release are here, and the only ones like the program (in its directory, with its
+/// extension) are missing. A launcher that is no part of the release has the game's program
+/// beside it, or nothing of the game yet.
+fn program_renamed(dir: &Path, release: &Manifest, program: &str) -> io::Result<bool> {
+    let listed = |file: &FileEntry| file.path.eq_ignore_ascii_case(program);
+    if release.files.iter().any(listed) || applied(dir).is_some() {
+        return Ok(false);
+    }
+    let like = |path: &str| {
+        let (path, program) = (Path::new(path), Path::new(program));
+        path.parent() == program.parent() && path.extension() == program.extension()
+    };
+    let (mut installed, mut new) = (false, false);
+    for file in &release.files {
+        let here = exists(&target(dir, &file.path)?)?;
+        if like(&file.path) {
+            if here {
+                return Ok(false);
+            }
+            new = true;
+        }
+        installed |= here;
+    }
+    Ok(installed && new)
 }
 
 fn manifest_hash(dir: &Path) -> io::Result<Option<String>> {

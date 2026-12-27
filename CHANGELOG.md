@@ -19,6 +19,8 @@ change a JSON key.
 
 - With two copies of a game open on Windows, the second one no longer cancels an update that the first one applied and
   that waits for the game to close. `apply` returns an error there and leaves the update alone.
+- An update that gives the game's program another name is now refused also in an install without an applied manifest,
+  such as one copied from an archive. It used to go through, and the old program then ran with the new files.
 
 ## [0.3.29] - 2026-12-26
 

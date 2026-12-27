@@ -3,9 +3,9 @@ use crate::{
     manifest::{hex, invalid},
     safe_path,
     swap::{
-        BRIEF_TRIES, JOURNAL_TEMP, LOCK_TRIES, Recovered, Swap, away_paths, can_wait, check_staged,
-        hand_over_failed, interrupted, lock, new_path, old_path, refused, repair_unless_waiting,
-        running_program, undo_waiting, unprotected, waits_for,
+        BRIEF_TRIES, JOURNAL_TEMP, LOCK_TRIES, Recovered, Swap, applied, away_paths, can_wait,
+        check_staged, hand_over_failed, interrupted, lock, new_path, old_path, refused,
+        repair_unless_waiting, running_program, undo_waiting, unprotected, waits_for,
     },
     updates_off,
 };
@@ -63,9 +63,7 @@ pub fn plan(dir: &Path, remote: &Manifest) -> io::Result<Plan> {
             removed: Vec::new(),
         });
     }
-    let local = fs::read(dir.join(LOCAL_MANIFEST))
-        .ok()
-        .and_then(|bytes| Manifest::parse(&bytes).ok());
+    let local = applied(dir);
     let mut files = Vec::new();
     for entry in &remote.files {
         let target = dir.join(safe_path(&entry.path).ok_or_else(|| invalid("unsafe path"))?);
@@ -402,10 +400,7 @@ pub fn cleanup(dir: &Path) {
     }
     let _ = fs::remove_dir_all(dir.join(STAGING_DIR));
     let _ = fs::remove_file(dir.join(JOURNAL_TEMP));
-    let Some(local) = fs::read(dir.join(LOCAL_MANIFEST))
-        .ok()
-        .and_then(|bytes| Manifest::parse(&bytes).ok())
-    else {
+    let Some(local) = applied(dir) else {
         return;
     };
     for entry in &local.files {

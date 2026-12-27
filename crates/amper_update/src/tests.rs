@@ -331,6 +331,35 @@ fn a_release_without_the_running_program_changes_nothing() {
     assert!(begin(None).is_ok());
 }
 
+/// A build copied from an archive has no applied manifest, so nothing lists its old program.
+#[test]
+fn a_copied_install_does_not_run_its_old_program_on_the_files_of_a_renamed_one() {
+    let (v2, _) = release(&[("a.pak", "a2"), ("new-game", "exe v2")], "v2");
+    let remote = Release::new(&v2.0).manifest().unwrap();
+    let begin = |files: &[(&str, &str)], program: &str| {
+        let install = Dir::new();
+        for (path, contents) in files {
+            install.write(path, contents);
+        }
+        let plan = plan(&install.0, &remote).unwrap();
+        let begun = Swap::begin(
+            &install.0,
+            &remote,
+            &plan,
+            Some(program),
+            false,
+            &mut || Ok(()),
+        );
+        assert_eq!(begun.is_ok(), install.0.join(JOURNAL).exists());
+        begun.is_ok()
+    };
+    assert!(!begin(&[("a.pak", "a1"), ("game", "exe v1")], "game"));
+    // A launcher beside the game is not part of the release, before and after it installed it.
+    assert!(begin(&[("launcher", "l")], "launcher"));
+    let installed = [("a.pak", "a1"), ("launcher", "l"), ("new-game", "exe v1")];
+    assert!(begin(&installed, "launcher"));
+}
+
 #[test]
 fn a_release_cannot_list_the_updaters_own_files() {
     for name in [
