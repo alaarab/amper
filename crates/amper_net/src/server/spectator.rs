@@ -144,6 +144,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Slot<R, P, NU,
         filler: &mut dyn Spectate<R, P>,
         source: &mut Source<R, P>,
         due: bool,
+        terminal: bool,
         shadow: Option<&mut Decoded<R, P, NU, NX>>,
     ) {
         let Some(peer) = &self.connection.peer else {
@@ -174,7 +175,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Slot<R, P, NU,
                 source,
                 now,
                 shadow,
-                false,
+                terminal,
             );
         }
     }
@@ -186,15 +187,23 @@ pub(super) enum Audience<'a, R: Rules, P: Replicate<R>> {
 }
 
 impl<R: Rules, P: Replicate<R>> Audience<'_, R, P> {
+    /// What the game says about this snapshot, for a seat or for a spectator.
+    pub fn flags(&self, world: &R) -> SnapshotFlags {
+        match self {
+            Self::Seat(replicator, seat) => replicator.flags(world, *seat),
+            Self::Spectator(filler, recipient) => filler.flags(world, *recipient),
+        }
+    }
+
     pub fn fill(
         &mut self,
         world: &R,
         input_acks: InputAcks,
         out: &mut Source<R, P>,
     ) -> SnapshotFlags {
+        let flags = self.flags(world);
         match self {
             Self::Seat(replicator, seat) => {
-                let flags = replicator.flags(world, *seat);
                 replicator.fill(
                     world,
                     Recipient {
@@ -204,15 +213,13 @@ impl<R: Rules, P: Replicate<R>> Audience<'_, R, P> {
                     },
                     out,
                 );
-                flags
             }
             Self::Spectator(filler, recipient) => {
-                let flags = filler.flags(world, *recipient);
                 filler.fill(world, *recipient, out);
                 out.focus = recipient.focus;
-                flags
             }
         }
+        flags
     }
 
     pub fn despawn(&self, world: &R, effect: bool, id: NetId) -> Despawn {

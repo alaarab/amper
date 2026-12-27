@@ -17,6 +17,27 @@ change a JSON key.
 
 ### Fixed
 
+- A guest account is no longer lost after a failed connection. `AccountService::guest` and the stock account menu made a
+  new guest and overwrote the only key to the old one if the game had started without a connection. Now they go on with
+  the guest that the device has. "Create account" claims that guest too, and signing in to another account keeps it for
+  the next `guest` call.
+- Two running copies of a game share one guest, and neither deletes or overwrites a session of the other. A damaged
+  session file is moved aside. A sign-in with a password and a resume work without a working disk; the session then lasts
+  as long as the game runs.
+- `AccountService::guest` returns `Storage` and does not sign in a new guest that it could not store. The next call tries
+  to store the same guest. It also stores the guest again if its file was damaged or deleted while the game ran.
+- A player learns that the match finished even if the last datagram is lost, comes late or was never sent, and also after
+  a reconnect. For this the server sends 8 datagrams of 8 bytes to each client, at least 100 ms apart, once the client
+  has acknowledged the final view, if the game sets the `finished` flag. Older clients ignore them.
+- The final view arrives whole if a host calls `finish` right after a snapshot, also with acknowledgements or keyframes
+  that come late. If it differs from that snapshot, the server sends its keyframe at least four times.
+- `finished` stays set until a rejoin, and the predicted world of a finished match goes back to the server's last state.
+- Spectators receive the final view and all reliable events of a match, also when the last datagram is lost. This costs
+  one keyframe for each spectator at the end.
+- The final view of a match shows a unit or effect that came on the last step into a full table.
+- An entity that the server deferred in 32 snapshots in a row no longer vanishes until its next update.
+- The steps a bot plays count toward the six for which the server repeats a seat's last input. A seat that a bot hands
+  back after longer than that starts neutral.
 - With two copies of a game open on Windows, the second one no longer cancels an update that the first one applied and
   that waits for the game to close. `apply` returns an error there and leaves the update alone.
 - An update that gives the game's only program another name is now refused also in an install without an applied
@@ -26,7 +47,8 @@ change a JSON key.
 - When a release puts a file in the place of a directory, files of the player's own in that directory are now kept in
   `<name>.update-kept` (`amper_update::KEPT_SUFFIX`), and the old release's files in it are deleted. All of them used to
   stay in a hidden backup, and after a few such changes the update failed.
-- An update deletes the files that a release dropped only after it has recorded that release. With a full disk it could
+- An update deletes the files that a release dropped only after it has recorded that release, except those of a
+  directory that a file replaces. With a full disk it could
   delete them again at a later start, and with them a file the player had made under such a name meanwhile.
 - A crash report whose trace cannot be deleted stays in the review. The trace used to stay behind unseen.
 - The review of crash reports goes on when a report is no longer there, because another copy of the game decided it. It

@@ -5,7 +5,7 @@ use crate::{
     client::input::InputPacket,
     event_ring::{EVENT_BUDGET, EventRing, Sequenced, write_overflow},
     frame::{Cue, Entity, read_keyframe_into, read_snapshot_into, write_keyframe},
-    header::{Echo, KEYFRAME_REPLACE, SnapshotHeader, SpectatorFeedback, newer},
+    header::{Echo, KEYFRAME_REPLACE, SnapshotFlags, SnapshotHeader, SpectatorFeedback, newer},
     priority::{MAX_PENDING_CUES, Priority, SnapshotFull, SnapshotWork},
     replicate::{Decoded, Replicate, ReplicatedEvent, SessionConfig, Source, View},
     slots::{Assignment, QPos, normalize},
@@ -20,6 +20,15 @@ use amper_core::{
 use std::{io::Write, time::Duration};
 
 const ACK_TIMEOUT: Duration = Duration::from_secs(1);
+/// How often a client that has the final view is told that the match finished. Nothing it sends
+/// back shows that it knows, so this is a fixed number, against lost datagrams. They are at least
+/// the interval apart; a spectator's come on its snapshot ticks.
+const FINISHED_NOTICES: u8 = 8;
+const FINISHED_NOTICE_INTERVAL: Duration = Duration::from_millis(100);
+/// How often a final keyframe goes out at least if it completes a view sent under the same
+/// sequence. An acknowledgement can be for either, and a client that is not polling can drop a
+/// keyframe.
+const COMPLETING_SENDS: u8 = 4;
 
 /// Why the match closed a connection it was serving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +176,15 @@ struct Keyframe {
     first: Duration,
     last: Duration,
     len: usize,
+    acknowledged: bool,
+    /// Sends still to come before an acknowledgement counts.
+    sends: u8,
+}
+
+impl Keyframe {
+    fn delivered(&self) -> bool {
+        self.acknowledged && self.sends == 0
+    }
 }
 
 pub(super) struct Peer {
@@ -178,6 +196,10 @@ pub(super) struct Peer {
     input_seen: u64,
     pub released: bool,
     pub terminal: bool,
+    /// The final view went out, or waits in `keyframe`.
+    final_view: bool,
+    finished_notices: u8,
+    last_finished_notice: Option<Duration>,
     pub camera: Option<QPos>,
     camera_seq: Option<u16>,
     last_ack_progress: Option<Duration>,
@@ -267,6 +289,9 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             input_seen: 0,
             released: false,
             terminal: false,
+            final_view: false,
+            finished_notices: 0,
+            last_finished_notice: None,
             camera,
             camera_seq: None,
             last_ack_progress: None,
@@ -365,12 +390,12 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
                 self.events.acknowledge(last);
             }
             peer.last_ack_progress = Some(now);
-            if peer
-                .keyframe
-                .is_some_and(|pending| pending.seq == baseline.seq)
+            if let Some(pending) = &mut peer.keyframe
+                && pending.seq == baseline.seq
             {
-                peer.keyframe = None;
+                pending.acknowledged = true;
             }
+            peer.keyframe = peer.keyframe.filter(|pending| !pending.delivered());
         });
         Ok(())
     }
@@ -440,7 +465,8 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         terminal: bool,
     ) {
         let Some(peer) = &mut self.peer else { return };
-        if terminal && !peer.terminal {
+        let ending = terminal && !peer.terminal;
+        if ending {
             // No later snapshot can carry an unacknowledged event. Supersede
             // any earlier join keyframe, even if its ack is still in flight.
             if self
@@ -455,7 +481,9 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             if self.baselines.newest_tick() == Some(world.tick()) {
                 // An explicit finish followed a send for this very tick.
                 // A second sequence for the same tick would be malformed.
-                if peer.keyframe.is_some() {
+                if peer.keyframe.is_some() && !self.units.waits() && !self.effects.waits() {
+                    // The keyframe under way already is the final view.
+                    peer.final_view = true;
                     return;
                 }
                 peer.next = peer.next.wrapping_sub(1);
@@ -463,6 +491,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             }
             peer.keyframe = None;
         } else if terminal && peer.keyframe.is_none() {
+            self.finished_notice(transport, now, audience.flags(world));
             return;
         }
         let stats = transport.stats(peer.conn);
@@ -472,7 +501,8 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             self.inputs.take_feedback()
         };
         let tick = world.tick();
-        let stationary = (peer.camera.is_some() || terminal && peer.keyframe.is_some())
+        let stationary = !ending
+            && (peer.camera.is_some() || terminal && peer.keyframe.is_some())
             && self
                 .baselines
                 .newest_tick()
@@ -499,8 +529,10 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
                     if sent || terminal {
                         peer.keyframe = Some(Keyframe {
                             last: now,
+                            sends: keyframe.sends.saturating_sub(sent.into()),
                             ..keyframe
-                        });
+                        })
+                        .filter(|pending| !pending.delivered());
                     }
                     if sent {
                         self.counters.keyframes += 1;
@@ -524,10 +556,19 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         self.counters.duplicate_view_ids += (normalize(&mut source.units, Entity::net_id)
             + normalize(&mut source.effects, Entity::net_id))
             as u64;
+        let (units, effects) = (&source.units, &source.effects);
         let mut current = View::<R, P, NU, NX> {
             fixed: source.fixed.clone(),
-            units: self.units.sync(seq, &source.units, Entity::net_id),
-            effects: self.effects.sync(seq, &source.effects, Entity::net_id),
+            units: if terminal {
+                self.units.sync_last(seq, units, Entity::net_id)
+            } else {
+                self.units.sync(seq, units, Entity::net_id)
+            },
+            effects: if terminal {
+                self.effects.sync_last(seq, effects, Entity::net_id)
+            } else {
+                self.effects.sync(seq, effects, Entity::net_id)
+            },
         };
         let answers = peer
             .last_ack_progress
@@ -655,6 +696,48 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         self.send_keyframe(transport, now, tick, current, shadow);
     }
 
+    /// The final keyframe has no room for flags, and the datagram that has them can be lost or
+    /// not sent at all. The client holds the final view by now, so it reads no more than the flags
+    /// of a datagram with that view's sequence.
+    fn finished_notice(
+        &mut self,
+        transport: &mut impl ServerTransport,
+        now: Duration,
+        flags: SnapshotFlags,
+    ) {
+        let Some(peer) = &mut self.peer else { return };
+        if !flags.finished
+            || !peer.final_view
+            || peer.finished_notices == FINISHED_NOTICES
+            || peer
+                .last_finished_notice
+                .is_some_and(|last| now.saturating_sub(last) < FINISHED_NOTICE_INTERVAL)
+        {
+            return;
+        }
+        let seq = peer.next.wrapping_sub(1);
+        let header = SnapshotHeader {
+            seq,
+            base: seq.wrapping_sub(1),
+            flags,
+            // Not read, and the match can end at tick zero, which no snapshot can name.
+            tick: 1,
+            margin: 0,
+            substituted: 0,
+            echo: None,
+        };
+        let mut bytes = [0; 16];
+        let mut w = BitWriter::new(&mut bytes);
+        if header.write(&mut w, peer.config.protocol, 0).is_ok() {
+            peer.last_finished_notice = Some(now);
+            if transport.send_datagram(peer.conn, w.finish()).is_ok() {
+                peer.finished_notices += 1;
+            } else {
+                self.counters.send_dropped += 1;
+            }
+        }
+    }
+
     fn send_keyframe(
         &mut self,
         transport: &mut impl ServerTransport,
@@ -703,6 +786,10 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             self.drop_peer(transport, Dropped::KeyframeSendFailed);
             return;
         }
+        let completes = self
+            .baselines
+            .get(seq)
+            .is_some_and(|sent| !sent.view.same(&view));
         // A final keyframe that failed to go out waits for the next resend.
         self.baselines.clear();
         self.baselines.insert(Baseline {
@@ -714,11 +801,18 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         });
         self.priority.clear();
         peer.next = seq.wrapping_add(1);
+        peer.final_view = peer.terminal;
         peer.keyframe = Some(Keyframe {
             seq,
             first: now,
             last: now,
             len,
+            acknowledged: false,
+            sends: if completes {
+                COMPLETING_SENDS - u8::from(sent)
+            } else {
+                0
+            },
         });
         if sent {
             self.counters.keyframes += 1;

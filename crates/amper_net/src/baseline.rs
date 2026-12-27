@@ -166,9 +166,17 @@ impl<F: Clone, U: Clone, X: Clone, const NU: usize, const NX: usize> SentViews<F
 
     /// The newest acknowledged view the snapshot `next` can build on.
     pub fn for_snapshot(&self, next: u16) -> Option<Baseline<Frame<F, U, X, NU, NX>>> {
-        let sent = self.sent.for_snapshot(next)?;
+        self.sent.for_snapshot(next).map(|sent| self.whole(sent))
+    }
+
+    /// The view that went out last under `seq`.
+    pub fn get(&self, seq: u16) -> Option<Baseline<Frame<F, U, X, NU, NX>>> {
+        self.sent.get(seq).map(|sent| self.whole(sent))
+    }
+
+    fn whole(&self, sent: &Baseline<F>) -> Baseline<Frame<F, U, X, NU, NX>> {
         let place = usize::from(sent.seq) % BASELINES;
-        Some(Baseline {
+        Baseline {
             seq: sent.seq,
             tick: sent.tick,
             view: Frame {
@@ -178,6 +186,6 @@ impl<F: Clone, U: Clone, X: Clone, const NU: usize, const NX: usize> SentViews<F
             },
             last_event: sent.last_event,
             acknowledged: sent.acknowledged,
-        })
+        }
     }
 }

@@ -363,7 +363,8 @@ pub trait Entity: Delta {
 - **Slot assignment is per connection and lives in `amper_net`.** The game hands over its entities as a list sorted by
   `NetId`; the session keeps each net id in the slot it had and gives new ones the lowest free slot. A freed slot is
   not reused until the client has acknowledged a snapshot in which it was empty, so an older baseline can never
-  confuse two entities.
+  confuse two entities. The final view of a match cannot wait for that. In it a new entity takes the slot of one that
+  left, because the view goes out as a keyframe and the client drops its older baselines for it.
 - **Records.** Each record is `slot` (7 bits), `op` (2 bits), payload:
 
 | `op` | Meaning | Payload |
@@ -550,7 +551,9 @@ estimate and derives three clocks from it.
 - **Sampling.** Each decoded view is complete, so the client interpolates each entity between the two decoded views
   around `R(t)`: positions linearly, angles along the short arc, everything discrete from the older view.
 - **Stale entities.** An entity deferred in the newer view has no sample there; the client treats it as missing at
-  that tick and interpolates or extrapolates from its last known samples.
+  that tick and interpolates or extrapolates from its last known samples. An entity deferred
+  in all of the client's views is held where it was last shown, also if those views build on one from before its
+  spawn. One that is not shown waits for a fresh sample.
 - **Extrapolation.** Past the newest sample: units continue linearly from their last two samples for at most 6 ticks
    (100 ms), then hold. The game can use additional motion fields to extrapolate and clamp to world bounds.
 - **Lower floor.** With the interval floor and 60 Hz snapshots, `m2-gate` runs without holds and `bad` holds no
@@ -727,13 +730,25 @@ loop:
   matches passes one raw clock to every call. Between steps the host may change the world (`world_mut`) to queue
   commands the next step applies. After each step the journal record is made from the world (`set_journal`), and a
   delayed spectator replica is handed the same view (`SpectatorReplica::follow`). When the match ends
-  (`finish`, or `Replicate::ended`) the world and seat inputs stop. Player connections receive the final
+  (`finish`, or `Replicate::ended`) the world and seat inputs stop. Every connection receives the final
   view on the keyframe stream and outstanding reliable events on the control stream. This happens on
-  the ending step for `Replicate::ended` and the next scheduled step for an explicit `finish`. A complete
+  the ending step for `Replicate::ended` and the next scheduled step for an explicit `finish`. A
+  spectator gets it on its first snapshot tick on which its source shows the last tick of the match. A complete
   final datagram can arrive first with the same sequence. Tail steps retry an unacknowledged or failed
   final frame without dropping the player,
   and serve any newly admitted connection the final view with a fresh event sequence. The schedule tick
   keeps counting and spectator sources are still served, so a delayed replica plays out its tail. `next_snapshot_tick` is the snapshot phase.
+- **The end reaches every client.** A keyframe has no flags. If the game set `finished`, tail steps therefore repeat
+  the flags once the client has acknowledged the final view: eight 8-byte datagrams, at least 100 ms apart (133 ms for
+  a spectator with four ticks between snapshots), with the sequence of that view. There are none if the final view is
+  larger than a keyframe can be. The first datagram with `finished` whose view a client already holds as its newest
+  gives it the flags of that view. An older client counts a duplicate and ignores it. Once a client knows that the match
+  finished, that stays until a rejoin, and its predicted world goes back to the final checkpoint.
+- **A finish right after a snapshot.** An explicit `finish` can follow a snapshot of the same tick. The final keyframe
+  then has that snapshot's sequence and tick. The client takes it if its view differs from the snapshot it holds. If it
+  holds a keyframe with that sequence, it takes only one with more entities, because the two can arrive in either order.
+  An acknowledgement can be for either view, so the server sends a keyframe that differs at least four times, at the
+  resend interval.
 - **Stalled frames are not silence.** The client session leaves its transport a keepalive (`set_keepalive`): an
   input packet with the newest ack, one neutral held input at a tick the server has already stepped, no presses
   or requests. The transport sends it once the game has sent no datagram for 250 ms and every 250 ms after, so a

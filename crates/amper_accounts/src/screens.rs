@@ -35,7 +35,14 @@ impl Action {
             Self::Resume => client.resume().await?,
             Self::Guest => client.guest().await?,
             Self::Login(u, p) => client.sign_in(u, p).await?,
-            Self::Create(u, p) => client.create(u, p).await?,
+            // After a resume that failed, the menu doesn't know that this device holds a guest.
+            Self::Create(u, p) => {
+                if client.restore_guest().await? {
+                    client.claim(u, p).await?
+                } else {
+                    client.create(u, p).await?
+                }
+            }
             Self::Claim(u, p) => client.claim(u, p).await?,
             Self::SignOut => {
                 client.sign_out().await?;

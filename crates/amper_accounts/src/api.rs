@@ -14,7 +14,7 @@ pub struct Change {
     pub current: Password,
     pub replacement: Password,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     pub player: Player,
     pub token: Token,

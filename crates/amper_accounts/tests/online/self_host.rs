@@ -2,7 +2,7 @@ use super::*;
 use amper_accounts::{Password, client::AccountService};
 use amper_lobby::authenticated::{Lobby, PROTOCOL};
 use amper_net::{
-    client::{Join, JoinError},
+    client::{Join, JoinError, JoinState},
     lobby::{Action, Update},
     transport::*,
 };
@@ -540,7 +540,7 @@ impl RelayFixture {
         }
     }
 
-    fn join(&mut self, account: i64, shared: bool) -> Box<dyn Transport> {
+    fn dial(&mut self, account: i64) -> Join {
         #[allow(clippy::disallowed_methods)]
         // wall-clock: epoch shared with the running ticket verifier
         let now = SystemTime::now()
@@ -560,10 +560,25 @@ impl RelayFixture {
             )
             .unwrap();
         self.last_ticket = ticket.clone();
-        let mut join = Join::new(connect(&self.config), PROTOCOL).with_ticket(ticket);
+        Join::new(connect(&self.config), PROTOCOL).with_ticket(ticket)
+    }
+
+    /// Joins as this account. The lobby refuses it until it has seen its last link close, which
+    /// happens on another thread, so a refused join dials again.
+    fn join(&mut self, account: i64, shared: bool) -> Box<dyn Transport> {
+        let mut join = self.dial(account);
         for _ in 0..2000 {
             self.lobby.poll();
-            if let amper_net::client::JoinState::Seat(_) = join.poll().unwrap() {
+            let state = join.poll();
+            if let Ok(JoinState::Closed(close)) | Err(JoinError::Closed(close)) = state {
+                assert_eq!(
+                    (close.reason, close.is_full()),
+                    (CloseReason::Refused, false)
+                );
+                join = self.dial(account);
+                continue;
+            }
+            if let JoinState::Seat(_) = state.unwrap() {
                 let mut socket = join.ready().unwrap();
                 let ready = exchange(&mut self.lobby, &mut *socket, None);
                 assert_eq!(amper_net::lobby::shared_friends(&ready), shared);

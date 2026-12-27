@@ -163,5 +163,8 @@ pub mod ticket;
 pub mod api;
 #[cfg(feature = "client")]
 pub mod client;
+#[cfg(feature = "client")]
+#[cfg_attr(target_arch = "wasm32", path = "device_web.rs")]
+mod device;
 #[cfg(feature = "screens")]
 pub mod screens;
