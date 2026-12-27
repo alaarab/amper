@@ -134,6 +134,8 @@ pub(super) struct Start {
     drawn: Vec<Profile>,
     failed: Vec<Profile>,
     tried: Vec<Profile>,
+    /// What was tried before a new quality took the mark back.
+    withdrawn: Vec<Profile>,
     mark: Option<store::Mark>,
     foreground: bool,
     /// The start drew its picture, was ended or failed. Nothing changes the mark after that.
@@ -151,6 +153,7 @@ impl Start {
             drawn: Vec::new(),
             failed: Vec::new(),
             tried: Vec::new(),
+            withdrawn: Vec::new(),
             mark: None,
             foreground: true,
             over: false,
@@ -302,8 +305,17 @@ impl Start {
     /// Takes the mark back for a new quality right after the first picture. That one is saved
     /// only once it drew, so the next start does not use it anyway.
     pub fn changing(&mut self) {
-        if self.proof.is_some() {
-            self.trying(Vec::new());
+        if self.proof.is_some() && !self.over && !self.tried.is_empty() {
+            self.withdrawn = std::mem::take(&mut self.tried);
+            self.write();
+        }
+    }
+
+    /// Whether the new quality was applied. If not, the start goes on with the one it had.
+    pub fn changed(&mut self, changed: bool) {
+        let before = std::mem::take(&mut self.withdrawn);
+        if !changed && !before.is_empty() {
+            self.trying(before);
         }
     }
 

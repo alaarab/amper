@@ -2735,7 +2735,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             self.config.keep_model_pixels,
         );
 
-        if Profile::of(live.runtime.requested_display()) != applied {
+        let changing = Profile::of(live.runtime.requested_display()) != applied;
+        if changing {
             self.start_mark.borrow_mut().changing();
         }
         let quit = live.apply_requests(
@@ -2743,6 +2744,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             &mut self.traces.borrow_mut(),
             self.config.settings_key,
         );
+        if changing {
+            let changed = Profile::of(live.confirm.applied()) != applied;
+            self.start_mark.borrow_mut().changed(changed);
+        }
         if quit {
             event_loop.exit();
             return Ok(());
