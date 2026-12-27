@@ -12,6 +12,8 @@ change a JSON key.
 - A quality that was kept but not drawn yet is no longer taken back after 15 seconds in which the window was minimized
   or hidden.
 - A change of lights, scale or VSync between applying a kept quality and its first picture no longer loses the choice.
+- A quality that a game changes and confirms in its very first frame is saved once a picture was drawn with it, as at any
+  other time, and no longer at once.
 
 ## [0.3.29] - 2026-12-26
 

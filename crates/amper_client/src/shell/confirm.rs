@@ -562,8 +562,11 @@ impl DisplayConfirm {
                 || display.same_renderer(&self.applied)
                 || now.saturating_duration_since(since) >= host.rebuild_settle();
             if warm && still {
-                let waited =
-                    game && !reverting && had_waited && !display.same_renderer(&self.applied);
+                // The very first change does not wait, but its Keep needs a picture too.
+                let waited = game
+                    && !reverting
+                    && (had_waited || confirm)
+                    && !display.same_renderer(&self.applied);
                 let kept = confirm || kept_early.as_ref() == Some(&display);
                 let undrawn = (self.kept_trial.take())
                     .filter(|_| !reverting && display.same_renderer(&self.applied));
@@ -1719,6 +1722,22 @@ mod tests {
         assert!(!confirm.step(&mut host, false, false, applying + DISPLAY_CONFIRMATION));
         assert_eq!(confirm.applied(), &old);
         assert_eq!(confirm.confirmed(), &old);
+    }
+
+    #[test]
+    fn a_quality_kept_in_the_first_frame_counts_after_a_picture() {
+        let (mut confirm, mut host, now) = start(true);
+        let old = host.requested.clone();
+        host.requested.quality.shadow_size = 1000;
+        let new = host.requested.clone();
+        host.drew = false;
+        assert!(!confirm.step(&mut host, true, false, now));
+        assert_eq!(confirm.applied(), &new);
+        assert_eq!(confirm.confirmed(), &old);
+        host.drew = true;
+        assert!(confirm.step(&mut host, false, false, now + FRAME));
+        assert_eq!(confirm.confirmed(), &new);
+        assert_eq!(confirm.remaining(now + FRAME), None);
     }
 
     /// A quality that was kept and applied, but not drawn yet, with the time it was applied.

@@ -303,16 +303,21 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         }
         assert!(live.runtime.menu_display.is_none());
         assert!(!live.startup.has_display());
-        assert_eq!(live.confirm.applied(), live.confirm.confirmed());
         assert_eq!(Some(live.confirm.applied().preset), REQUESTED.get());
         assert_eq!(live.confirm.applied().frame_cap, Some(73));
-        assert_eq!(
-            crate::settings::Settings::load("amper_menu_surface_test")
-                .unwrap()
-                .display,
-            *live.confirm.confirmed()
-        );
         assert!(live.confirm.remaining(menu_now()).is_none());
+        let saved = crate::settings::Settings::load("amper_menu_surface_test")
+            .unwrap()
+            .display;
+        if live.confirm.applied() != live.confirm.confirmed() {
+            // Kept with the first frame. It counts and is saved once a picture was drawn.
+            assert_ne!(Some(live.confirm.confirmed().preset), REQUESTED.get());
+            assert_ne!(saved.frame_cap, Some(73));
+            REQUESTS.set(REQUESTS.get() + 1);
+            assert!(REQUESTS.get() < 20, "the kept preset was never saved");
+            return;
+        }
+        assert_eq!(saved, *live.confirm.confirmed());
         EXERCISED.set(true);
         events.exit();
         return;
