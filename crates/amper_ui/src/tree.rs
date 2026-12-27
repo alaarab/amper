@@ -2160,13 +2160,24 @@ impl Ui {
             .as_deref()
             .and_then(|name| screen.named(name, class))
             .map(|i| screen.dom.instances[i].id);
-        // A press on the old screen ends here: the new one may have another widget in its place.
-        if let Some(pressed) = self.pressed
-            && let Some(held) = self.held
-            && self.screens.get_index_of(&name) == Some(held.screen.0 as usize)
-        {
-            self.held = None;
-            self.widget_input(held, pressed, &UiInput::PointerLeft);
+        // A press on the old screen ends here: the new one may have another widget in its place,
+        // and after a live reload under the same id.
+        let old = self.screens.get_index_of(&name);
+        let on_old = |node: NodeRef| {
+            old.and_then(|index| self.screens.get_index(index))
+                .is_some_and(|(_, old)| old.dom.instances.iter().any(|i| i.id == node))
+        };
+        let held_on_old = self.held.is_some_and(|p| old == Some(p.screen.0 as usize));
+        let pressed = self.pressed.filter(|&node| held_on_old || on_old(node));
+        if self.scroll_drag.is_some_and(|drag| on_old(drag.node)) {
+            self.scroll_drag = None;
+        }
+        if let Some(pressed) = pressed {
+            self.pressed = None;
+            self.focus_on_lift = false;
+            if let Some(held) = self.held.take() {
+                self.widget_input(held, pressed, &UiInput::PointerLeft);
+            }
         }
         let (index, _) = self.screens.insert_full(name, screen);
         let id = ScreenId(index as u32);

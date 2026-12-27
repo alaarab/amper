@@ -19,7 +19,8 @@ change a JSON key.
 ### Fixed
 
 - A custom widget that is held while its screen is loaded again gets `UiInput::PointerLeft`. Before, the widget that
-  took its place in the new screen got it, and the held one went on dragging.
+  took its place in the new screen got it, and the held one went on dragging. The press ends there, also after a live
+  reload, so letting go activates nothing in the new screen.
 - Return no longer submits the wrong text field. When the player pressed Return in one field and tapped another within
   the same frame, the tapped field was submitted. Nothing is submitted now.
 - A finger that scrolls a list and comes back to where it started within one slow frame no longer presses the button
