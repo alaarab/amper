@@ -1439,6 +1439,31 @@ mod tests {
     }
 
     #[test]
+    fn a_long_list_of_wrapped_buttons_costs_the_browser_tree_linear_work() {
+        let looked_at = |rows: usize| {
+            let row = r#"{"box":{"style":{"size":[400,60],"shrink":0},"children":[{"button":{"style":{"size":[400,60]}}}]}}"#;
+            let doc = format!(
+                r#"{{"screen":"rows","layer":"menu","root":{{"scroll":{{"style":{{"size":[400,600]}},"children":[{}]}}}}}}"#,
+                vec![row; rows].join(",")
+            );
+            let mut ui = Ui::default();
+            let screen = ui
+                .load_screen(&DataPath::from_bytes("rows.json", doc.into_bytes(), 0))
+                .unwrap();
+            ui.push(screen);
+            ui.layout([1280, 720]);
+            ui.placed_looked_at.set(0);
+            assert!(ui.browser_inputs().is_some());
+            let work = ui.placed_looked_at.take();
+            assert!(work > 0);
+            work
+        };
+        let [small, large] = [512, 1024].map(looked_at);
+        println!("placements looked at: {small} for 512 rows, {large} for 1024");
+        assert!(large < small * 3, "{small} for 512 rows, {large} for 1024");
+    }
+
+    #[test]
     fn only_a_pointer_press_leaves_the_browser_focus_on_the_canvas() {
         let mut ui = dialog();
         let focus = |ui: &Ui| ui.accessibility_tree().focus;

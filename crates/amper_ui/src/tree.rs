@@ -1659,6 +1659,9 @@ struct Placed {
     mask: Option<Mask>,
     /// How many of the elements that follow are inside this one.
     inside: usize,
+    /// The nearest scroll container around it: its instance, and its place among all elements as
+    /// they were laid out. That place is wrong once a screen before it is gone.
+    scroll: Option<(usize, usize)>,
 }
 
 /// Something a finger can land on, copied out of the layout for a browser event that comes
@@ -1829,6 +1832,7 @@ impl Placement<'_> {
                 .or_else(|| spec.visual.explicit_colour.then_some(spec.visual.colour))
                 .or(parent.foreground),
             inside: 0,
+            scroll: parent.scroll,
         };
         let slot = self.out.len();
         // Keep the high-water capacity across frames, including newly expanded rows.
@@ -1848,6 +1852,7 @@ impl Placement<'_> {
                 .clamp(0.0, (content - layout.size.height).max(0.0));
             offset.y = -scroll * scale;
             child.clip = child.clip.intersect(child.rotation.bounds(rect));
+            child.scroll = Some((i, slot));
         }
         for place in instance.children.clone() {
             self.walk(screen, screen.dom.children[place], child, offset);
@@ -1917,6 +1922,8 @@ pub struct Ui {
     #[cfg(feature = "dev")]
     previews: Vec<crate::draw::Instance>,
     placed: Vec<Placed>,
+    #[cfg(test)]
+    pub(crate) placed_looked_at: std::cell::Cell<usize>,
     /// Scrollbars waiting for their content to be painted, each with the place in its screen
     /// where that content ends.
     scrollbars: Vec<(usize, Placed)>,
@@ -1996,6 +2003,8 @@ impl Default for Ui {
             #[cfg(feature = "dev")]
             previews: Vec::new(),
             placed: Vec::with_capacity(8192),
+            #[cfg(test)]
+            placed_looked_at: Default::default(),
             scrollbars: Vec::new(),
             renderer: None,
             target: wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -3114,6 +3123,7 @@ impl Ui {
                 foreground: None,
                 mask: None,
                 inside: 0,
+                scroll: None,
             };
             let focus = screen.focus;
             let entering = screen.playback.is_some_and(|play| !play.exit);
@@ -3960,7 +3970,11 @@ impl Ui {
 
     /// Where instance `i` of a screen was placed.
     fn placed_instance(&self, screen: ScreenId, i: usize) -> Option<&Placed> {
-        self.placed.iter().find(|p| p.screen == screen && p.i == i)
+        self.placed.iter().find(|p| {
+            #[cfg(test)]
+            self.placed_looked_at.update(|count| count + 1);
+            p.screen == screen && p.i == i
+        })
     }
 
     fn instance(&self, p: Placed) -> &Instance {
@@ -3989,13 +4003,18 @@ impl Ui {
 
     /// Placed scroll containers around `p`, nearest first.
     fn scroll_ancestors(&self, p: Placed) -> impl Iterator<Item = Placed> + '_ {
-        let instances = &self.screen(p.screen).unwrap().dom.instances;
-        std::iter::successors(instances[p.i].parent, |&i| instances[i].parent).filter_map(
-            move |i| {
-                let ancestor = *self.placed_instance(p.screen, i)?;
-                self.spec(ancestor).kind.scrolls().then_some(ancestor)
-            },
-        )
+        let around = |p: &Placed| {
+            let (i, place) = p.scroll?;
+            // Every control of a long list asks, so look at its place first.
+            #[cfg(test)]
+            self.placed_looked_at.update(|count| count + 1);
+            self.placed
+                .get(place)
+                .filter(|at| at.screen == p.screen && at.i == i)
+                .or_else(|| self.placed_instance(p.screen, i))
+                .copied()
+        };
+        std::iter::successors(around(&p), around)
     }
 
     /// The nearest list still coasting visibly, `p` itself or one around it.

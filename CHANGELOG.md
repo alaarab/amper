@@ -31,6 +31,8 @@ change a JSON key.
 - A frame that lays out the UI but draws none, as with `Gpu::None`, no longer keeps the quads and rich text of
   `Ui::immediate` and `Ui::rich_text`. They piled up for as long as the run lasted. A test that reads
   `ui.immediate().quads` after such a frame now finds it empty.
+- The accessibility tree of a long list costs work in proportion to its length. Before, every button that was scrolled
+  out of view searched the whole screen, in a browser in each frame.
 
 ## [0.3.29] - 2026-12-26
 
