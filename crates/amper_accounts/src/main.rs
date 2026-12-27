@@ -212,8 +212,8 @@ async fn dispatch(
             .as_secs() as i64;
         // The panic is on the log. Its transaction rolls back, and the lock stays usable for the
         // next request.
-        let mut handle = || service.handle(addr.ip(), uri.path(), method, bearer, body, now);
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut handle))
+        let handle = || service.handle(addr.ip(), uri.path(), method, bearer, body, now);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(handle))
             .unwrap_or(Err(Error::Unavailable))
     })
     .await
