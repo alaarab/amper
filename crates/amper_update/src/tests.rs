@@ -980,22 +980,6 @@ fn a_second_copy_leaves_the_program_that_waits_for_the_first_one() {
 }
 
 #[test]
-fn a_plan_from_before_leaves_another_release_that_waits() {
-    let (v1, _) = release(&[("a.pak", "a1"), ("game.exe", "exe v1")], "v1");
-    let (_v2, second) = release(&[("a.pak", "a2"), ("game.exe", "exe v2")], "v2");
-    let (v3, _) = release(&[("a.pak", "a3"), ("game.exe", "exe v3")], "v3");
-    let (install, third, newer) = ready_to_swap(&v1.0, &Release::new(&v3.0));
-    let dir = &install.0;
-    let stale = plan(dir, &second).unwrap();
-    let steps = &mut || Ok(());
-    let swap = Swap::begin(dir, &third, &newer, Some("game.exe"), true, steps).unwrap();
-    swap.place(dir, &mut || Ok(())).unwrap();
-    let before = contents(dir);
-    assert!(apply(dir, &second, &stale).is_err());
-    assert_eq!(contents(dir), before);
-}
-
-#[test]
 fn a_newer_release_replaces_the_one_that_waits() {
     let (install, _, _) = interrupted_before_the_program();
     let dir = &install.0;

@@ -63,7 +63,7 @@ impl Review {
     ) -> std::io::Result<Self> {
         let mut reports = Vec::new();
         for path in inbox.pending()? {
-            let look = || {
+            let look = || -> std::io::Result<_> {
                 let size = path.metadata()?.len();
                 let digest = if size <= crate::LIMIT {
                     Some(crate::queue::fingerprint(&std::fs::read(&path)?))

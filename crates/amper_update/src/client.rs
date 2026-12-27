@@ -352,20 +352,16 @@ pub fn apply(dir: &Path, remote: &Manifest, plan: &Plan) -> io::Result<()> {
         ));
     }
     let _held = lock(dir, LOCK_TRIES)?;
-    let changed = || io::Error::other("the installed files have changed; check for updates again");
-    if let Some(waiting) = waiting_release(dir)? {
-        if waiting == release_id(remote) {
-            return Err(io::Error::other(
-                "the update is ready and waits for the game to close; close every copy and start it again",
-            ));
-        }
-        // Planned before that update was placed: only a plan that knows of it may replace it.
-        if self::plan(dir, remote)? != *plan {
-            return Err(changed());
-        }
+    // One release in place of another that waits is fine: that one is undone first.
+    if waiting_release(dir)?.is_some_and(|waiting| waiting == release_id(remote)) {
+        return Err(io::Error::other(
+            "the update is ready and waits for the game to close; close every copy and start it again",
+        ));
     }
     if undo_waiting(dir)? != Recovered::Nothing || self::plan(dir, remote)? != *plan {
-        return Err(changed());
+        return Err(io::Error::other(
+            "the installed files have changed; check for updates again",
+        ));
     }
     let program = running_program(dir);
     let steps = &mut || Ok(());

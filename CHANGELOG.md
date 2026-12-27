@@ -18,8 +18,7 @@ change a JSON key.
 ### Fixed
 
 - With two copies of a game open on Windows, the second one no longer cancels an update that the first one applied and
-  that waits for the game to close. `apply` returns an error there and leaves the update alone, also for an older plan
-  of another release.
+  that waits for the game to close. `apply` returns an error there and leaves the update alone.
 - An update that gives the game's only program another name is now refused also in an install without an applied
   manifest, such as one copied from an archive. It used to go through, and the old program then ran with the new files.
 - On Linux and macOS a program or script that an update adds, or brings back, can be started. Only one that replaced an

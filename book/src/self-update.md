@@ -96,7 +96,7 @@ Windows cannot replace a program that runs. There `apply` leaves the new one bes
 2. `recover` in the new program waits up to a minute for the old one to close, takes its name and starts it with the same arguments.
 3. If that fails, for example because a second copy of the game stays open, the old release comes back and starts. `apply` then refuses in that run, so a game that relaunches by itself does not go round in circles. A new program that never gets that far is tried once more at the next start, and then the old release comes back. `plan` then finds nothing to do for that release for a day, so the player keeps playing the old one. A newer release is offered as usual.
 
-If a second copy of the game calls `apply` for a release that already waits, or with a plan from before that update was placed, it gets an error and the update stays ready. Ask the player to close every copy and start the game again.
+If a second copy of the game calls `apply` for a release that already waits, it gets an error and the update stays ready. Ask the player to close every copy and start the game again.
 
 **Every game that updates itself has to make this call.** `plan` logs a warning once when the program that runs is part of the install and never called `recover`.
 
