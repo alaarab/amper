@@ -132,8 +132,20 @@ pub(crate) async fn requested_sidecar<S>(
 }
 
 pub(crate) fn is_pack(path: &Path) -> bool {
+    let path = without_query(path, cfg!(target_arch = "wasm32"));
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("zpak") || e.eq_ignore_ascii_case("apak"))
+}
+
+/// The part of a source that names the file: a `url` may go on with a query or a fragment.
+pub(crate) fn without_query(path: &Path, url: bool) -> &Path {
+    path.to_str()
+        .filter(|_| url)
+        .and_then(|text| text.split_once(['?', '#']))
+        .map(|(name, _)| Path::new(name))
+        // Embedded bytes may have any name, such as "set#1/level.zpak".
+        .filter(|name| name.extension().is_some())
+        .unwrap_or(path)
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -191,6 +203,21 @@ mod tests {
         }
         let later = version(None, Some("Wed, 02 Dec 2026 10:00:00 GMT"));
         assert!(!version(None, date).can_continue(&later, 512));
+    }
+
+    #[test]
+    fn a_url_query_is_no_part_of_the_file_name() {
+        let name = |path: &'static str, url| without_query(Path::new(path), url).to_str().unwrap();
+        assert_eq!(name("level.zpak?v=7", true), "level.zpak");
+        assert_eq!(
+            name("a/level.ZPAK?from=x/hero.glb#top", true),
+            "a/level.ZPAK"
+        );
+        assert_eq!(name("hero.glb#level.zpak", true), "hero.glb");
+        // Names of embedded bytes may hold the same characters.
+        assert_eq!(name("set#1/level.zpak", true), "set#1/level.zpak");
+        // On disk they are ordinary characters.
+        assert_eq!(name("a.set#1/level.zpak", false), "a.set#1/level.zpak");
     }
 
     #[test]

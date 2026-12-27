@@ -43,7 +43,7 @@ pub enum FileState<'a> {
 }
 
 fn is_model_source(path: &DataPath) -> bool {
-    let path = path.as_path();
+    let path = crate::io::without_query(path.as_path(), cfg!(target_arch = "wasm32"));
     crate::io::is_pack(path)
         || path
             .extension()
