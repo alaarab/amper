@@ -19,12 +19,10 @@ change a JSON key.
 
 - With two copies of a game open on Windows, the second one no longer cancels an update that the first one applied and
   that waits for the game to close. `apply` returns an error there and leaves the update alone.
-- An update that gives the game's program another name is now refused also in an install without an applied manifest,
-  such as one copied from an archive. It used to go through, and the old program then ran with the new files.
+- An update that gives the game's only program another name is now refused also in an install without an applied
+  manifest, such as one copied from an archive. It used to go through, and the old program then ran with the new files.
 - On Linux and macOS a program or script that an update adds, or brings back, can be started. Only one that replaced an
   existing program could.
-- A file that a release dropped and that could not be deleted, for example because another copy of the game used it, no
-  longer stays for ever. `cleanup` tries again at the next start, and so does the next update.
 - When a release puts a file in the place of a directory, files of the player's own in that directory are now kept in
   `<name>.update-kept` (`amper_update::KEPT_SUFFIX`), and the old release's files in it are deleted. All of them used to
   stay in a hidden backup, and after a few such changes the update failed.
@@ -32,8 +30,6 @@ change a JSON key.
   used to return an error for every later choice.
 - A saved dead zone out of range, as after an edit of the settings file by the player, no longer resets all bindings.
   Only the dead zones go back to the defaults.
-- A save's menu copy that was damaged and still readable no longer shows a wrong title or time. The menu then reads the
-  save itself. Saves and menu copies of older versions work as before.
 
 ## [0.3.29] - 2026-12-26
 

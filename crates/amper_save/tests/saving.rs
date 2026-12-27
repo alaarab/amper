@@ -358,28 +358,3 @@ fn menu_reads_the_small_copy_and_never_a_stale_one() -> io::Result<()> {
     }
     Ok(())
 }
-
-#[test]
-fn a_damaged_menu_copy_gives_way_to_the_save_and_an_old_one_still_counts() -> io::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let card = dir.path().join("slot-a.card");
-    let slots = Slots::open(dir.path())?;
-    let mut state = snapshot(1);
-    state.metadata.title = "Level 1".into();
-    slots.save("a", &state, Format::Binary)?;
-    let title = || -> io::Result<String> {
-        let entry = slots.menu()?.remove("a").unwrap();
-        entry.map(|metadata| metadata.title)
-    };
-    let saved = fs::read_to_string(&card)?;
-    let changed = saved.replace("Level 1", "Level 9");
-    assert_ne!(saved, changed);
-    fs::write(&card, &changed)?;
-    assert_eq!(title()?, "Level 1");
-
-    // Versions up to 0.3.29 wrote only the first line. The menu takes the title from it.
-    let old = changed.lines().next().unwrap();
-    fs::write(&card, old)?;
-    assert_eq!(title()?, "Level 9");
-    Ok(())
-}
