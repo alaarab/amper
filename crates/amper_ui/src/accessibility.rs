@@ -1492,7 +1492,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_list_of_wrapped_buttons_costs_the_browser_tree_linear_work() {
+    fn a_long_list_of_wrapped_buttons_finds_its_scroll_container_without_a_search() {
         let looked_at = |rows: usize| {
             let row = r#"{"box":{"style":{"size":[400,60],"shrink":0},"children":[{"button":{"style":{"size":[400,60]}}}]}}"#;
             let doc = format!(

@@ -32,8 +32,8 @@ change a JSON key.
 - A frame that lays out the UI but draws none, as with `Gpu::None`, no longer keeps the quads and rich text of
   `Ui::immediate` and `Ui::rich_text`. They piled up for as long as the run lasted. A test that reads
   `ui.immediate().quads` after such a frame now finds it empty.
-- The accessibility tree of a long list costs work in proportion to its length. Before, every button that was scrolled
-  out of view searched the whole screen, in a browser in each frame.
+- After a layout, a control that is scrolled out of view finds the list around it at once. Before, it searched the whole
+  screen, which made the accessibility tree of a long list slow, in a browser in each frame.
 - A list with `momentum` also coasts when the finger or mouse button lifts one frame after its last move.
 
 ## [0.3.29] - 2026-12-26
