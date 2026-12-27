@@ -13,16 +13,19 @@ change a JSON key.
   new guest and overwrote the only key to the old one if the game had started without a connection. Now they go on with
   the guest that the device has. "Create account" claims that guest too, and signing in to another account keeps it for
   the next `guest` call.
-- Two running copies of a game share one guest, and a copy with an ended session no longer deletes the newer session of
-  the other. A full or read-only disk no longer fails a resume.
+- Two running copies of a game share one guest, and neither deletes or overwrites a session of the other. A damaged
+  session file is moved aside. A sign-in with a password and a resume work without a working disk; the session then lasts
+  as long as the game runs.
 - A player learns that the match finished even if the last datagram is lost, comes late or was never sent, and also after
-  a reconnect. For this the server sends 8 datagrams of 8 bytes to each client in the first second after the end, if the
-  game sets the `finished` flag. Older clients ignore them.
+  a reconnect. For this the server sends 8 datagrams of 8 bytes to each client, at least 100 ms apart, once the client
+  has acknowledged the final view, if the game sets the `finished` flag. Older clients ignore them.
+- `finished` stays set until a rejoin, and the predicted world of a finished match goes back to the server's last state.
 - Spectators receive the final view and all reliable events of a match, also when the last datagram is lost. This costs
   one keyframe for each spectator at the end.
 - The final view of a match shows a unit or effect that came on the last step into a full table.
 - An entity that the server deferred in 32 snapshots in a row no longer vanishes until its next update.
-- A seat that a bot hands back no longer repeats the player's input from before the bot.
+- The steps a bot plays count toward the six for which the server repeats a seat's last input. A seat that a bot hands
+  back after longer than that starts neutral.
 
 ## [0.3.29] - 2026-12-26
 

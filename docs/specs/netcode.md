@@ -552,7 +552,7 @@ estimate and derives three clocks from it.
   around `R(t)`: positions linearly, angles along the short arc, everything discrete from the older view.
 - **Stale entities.** An entity deferred in the newer view has no sample there; the client treats it as missing at
   that tick and interpolates or extrapolates from its last known samples. An entity deferred
-  in all of the client's views is held where it was last shown.
+  in all of the client's views is held where it was last shown. One that is not shown waits for a fresh sample.
 - **Extrapolation.** Past the newest sample: units continue linearly from their last two samples for at most 6 ticks
    (100 ms), then hold. The game can use additional motion fields to extrapolate and clamp to world bounds.
 - **Lower floor.** With the interval floor and 60 Hz snapshots, `m2-gate` runs without holds and `bad` holds no
@@ -738,9 +738,12 @@ loop:
   and serve any newly admitted connection the final view with a fresh event sequence. The schedule tick
   keeps counting and spectator sources are still served, so a delayed replica plays out its tail. `next_snapshot_tick` is the snapshot phase.
 - **The end reaches every client.** A keyframe has no flags. If the game set `finished`, tail steps therefore repeat
-  the flags once the client has acknowledged the final view: eight 8-byte datagrams, 100 ms apart, with the sequence of
-  that view. A client takes the flags from a datagram whose view it already holds as its newest. An older client counts
-  a duplicate and ignores it.
+  the flags once the client has acknowledged the final view: eight 8-byte datagrams, at least 100 ms apart (133 ms for
+  a spectator with four ticks between snapshots), with the sequence of that view. A client takes only `finished` from a
+  datagram whose view it already holds as its newest. An older client counts a duplicate and ignores it. Once a client
+  knows that the match finished, that stays until a rejoin, and its predicted world goes back to the final checkpoint.
+- **A finish right after a snapshot.** An explicit `finish` can follow a snapshot of the same tick. The final keyframe
+  then has that snapshot's sequence and tick. The client takes it if its view differs from the one it holds.
 - **Stalled frames are not silence.** The client session leaves its transport a keepalive (`set_keepalive`): an
   input packet with the newest ack, one neutral held input at a tick the server has already stepped, no presses
   or requests. The transport sends it once the game has sent no datagram for 250 ms and every 250 ms after, so a
