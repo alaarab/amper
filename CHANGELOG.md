@@ -14,6 +14,22 @@ change a JSON key.
   older copy is refused. The answer tells a new file, an unchanged one, a missing one, an unreachable host and a refused
   file apart. See "Publish a small file beside the release" on the self-update page. Nothing changes for a game that
   does not use it.
+- `RenderStatus::upload_error` says why a loaded model could not be uploaded, so a game can show something in its place.
+  `Renderer::take_failed_uploads` is the same for a host with its own shell. Such a failure was only in the log.
+
+### Fixed
+
+- A model that is only drawn, or a large one that was published again half way, no longer waits for ever while other
+  uploads fill every frame.
+- A mesh built in code that names a vertex it does not have no longer panics with an outline or in real-time lighting.
+  That triangle is left out.
+- `sphere`, `capsule`, `disc`, `lathe` and the other built-in shapes work above 65,536 vertices. They panicked in debug
+  builds and had wrong triangles in release builds.
+- A frame with more instances than the device can hold in one buffer loses the last ones, with a line in the log. It
+  used to end in a validation error.
+- A model whose released pixels cannot be loaded again leaves the upload queue after three attempts, so a still menu can
+  save power.
+- A full test `Recorder` prints a line when it starts to drop calls.
 
 ## [0.3.29] - 2026-12-26
 
