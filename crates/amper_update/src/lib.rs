@@ -79,7 +79,7 @@ pub use client::{Plan, apply, cleanup, download, download_resumable, plan, relau
 pub use manifest::{FileEntry, Manifest, hash_file, safe_path};
 pub use regions::{MAX_REGIONS, Region, check_regions, parse_regions, regions_json};
 pub use release::{Release, Releases, Response};
-pub use side::{MAX_SIDE_FILE, SideAnswer, SideCopy, SideFile, SideMark, SideRefusal};
+pub use side::{MAX_SIDE_FILE, SideAnswer, SideCopy, SideFile, SideRefusal};
 pub use swap::{Recovered, recover};
 
 /// Where the server answers with the manifest.

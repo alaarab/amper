@@ -43,7 +43,7 @@ fn a_file_is_good_for_any_listed_key_and_keeps_its_content() {
         let both = [Manifest::public_key(&[1; 32]), keys()[0]];
         let copy = new(servers().check(&signed, &both, None));
         assert_eq!(copy.content, content);
-        assert_eq!(copy.mark.counter, 5);
+        assert_eq!(copy.counter, 5);
         for wrong in [&both[..1], &[]] {
             assert_eq!(
                 refused(servers().check(&signed, wrong, None)),
@@ -127,8 +127,8 @@ fn a_release_signature_and_a_side_file_signature_never_stand_in_for_each_other()
 #[test]
 fn an_older_file_never_replaces_a_newer_one() {
     let sign = |counter, content: &[u8]| servers().sign(counter, content, &SEED).unwrap();
-    let mark = new(servers().check(&sign(5, b"five"), &keys(), None)).mark;
-    let ask = |bytes: &[u8]| servers().check(bytes, &keys(), Some(&mark));
+    let five = new(servers().check(&sign(5, b"five"), &keys(), None));
+    let ask = |bytes: &[u8]| servers().check(bytes, &keys(), Some(&five));
 
     for counter in [0, 4] {
         for content in [&b"five"[..], b"four"] {
@@ -148,15 +148,28 @@ fn an_older_file_never_replaces_a_newer_one() {
     let SideAnswer::Unchanged(copy) = ask(&sign(5, b"five")) else {
         panic!("the same file is unchanged");
     };
-    assert_eq!((copy.content.as_slice(), &copy.mark), (&b"five"[..], &mark));
+    assert_eq!(copy, five);
 
-    // The same content under a higher counter moves the mark on.
-    assert_eq!(new(ask(&sign(6, b"five"))).mark.counter, 6);
-    assert_eq!(new(ask(&sign(u64::MAX, b"x"))).mark.counter, u64::MAX);
+    // The same content under a higher counter is a new file.
+    assert_eq!(new(ask(&sign(6, b"five"))).counter, 6);
+    assert_eq!(new(ask(&sign(u64::MAX, b"x"))).counter, u64::MAX);
+}
 
-    // The mark comes back from storage as it was.
-    let stored = serde_json::to_vec(&mark).unwrap();
-    assert_eq!(serde_json::from_slice::<SideMark>(&stored).unwrap(), mark);
+#[test]
+fn a_stored_copy_keeps_its_counter() {
+    let sign = |counter, content: &[u8]| servers().sign(counter, content, &SEED).unwrap();
+    let first = new(servers().check(&sign(5, b"five"), &keys(), None));
+    let ten = new(servers().check(&sign(10, b"ten"), &keys(), Some(&first)));
+    // Only the signed bytes are stored, so whatever is on the disk after a stop is one whole copy.
+    let stored = new(servers().check(&ten.signed, &keys(), None));
+    assert_eq!(stored, ten);
+    assert_eq!(
+        refused(servers().check(&sign(7, b"seven"), &keys(), Some(&stored))),
+        SideRefusal::Older {
+            offered: 7,
+            accepted: 10
+        }
+    );
 }
 
 #[test]

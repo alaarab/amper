@@ -11,7 +11,7 @@
 //! a large file is not fetched again from the start.
 
 use crate::{
-    FileEntry, MAX_MANIFEST, Manifest, PLATFORM, SideAnswer, SideFile, SideMark, manifest::invalid,
+    FileEntry, MAX_MANIFEST, Manifest, PLATFORM, SideAnswer, SideCopy, SideFile, manifest::invalid,
 };
 use std::{
     io::{self, Read, Write},
@@ -76,16 +76,19 @@ impl HttpSource {
     /// Fetches the release's side file `<base>/side/<name>` and checks it ([SideFile::fetch]).
     /// HTTP 404 and 410 are [SideAnswer::Missing]; any other status than 200 is
     /// [SideAnswer::Unreachable], also the 403 with which some storage hosts answer for a file
-    /// they do not have. It waits for the host, so call it off the game's main thread.
+    /// they do not have. A redirect is not followed and counts as [SideAnswer::Unreachable]. It
+    /// waits for the host, so call it off the game's main thread.
     pub fn side_file(
         &self,
         file: &SideFile,
         keys: &[[u8; 32]],
-        accepted: Option<&SideMark>,
+        accepted: Option<&SideCopy>,
     ) -> SideAnswer {
         file.fetch(keys, accepted, &mut |path, out| {
             let url = format!("{}/{path}", self.base);
-            let response = self.agent.get(&url).call().map_err(io::Error::other)?;
+            // The body of a redirect would be read to its end, past the bound of a side file.
+            let request = self.agent.get(&url).config().max_redirects(0).build();
+            let response = request.call().map_err(io::Error::other)?;
             match response.status().as_u16() {
                 200 => {}
                 404 | 410 => return Err(io::ErrorKind::NotFound.into()),
@@ -333,21 +336,61 @@ mod tests {
         assert_eq!(rest, body[250_001..]);
     }
 
-    /// Answers one request with exactly these bytes and closes. Returns the base URL and the
-    /// request line.
-    fn answer(raw: Vec<u8>) -> (String, std::thread::JoinHandle<String>) {
+    /// Answers one request with exactly these bytes. Returns the base URL and the request line.
+    /// With `hold` the connection stays open until the client closes it.
+    fn answer(raw: Vec<u8>, hold: bool) -> (String, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/game/linux/", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
         let served = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut tries = 0;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => panic!("{error}"),
+                }
+                tries += 1;
+                assert!(tries < 10_000, "nobody asked");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
             let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
             let request = lines.next().unwrap().unwrap();
             while !lines.next().unwrap().unwrap().is_empty() {}
             // The client may hang up before it has read everything.
             let _ = stream.write_all(&raw);
+            if hold {
+                match stream.read(&mut [0]) {
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        panic!("the client went on reading")
+                    }
+                    // Closed or reset.
+                    _ => {}
+                }
+            }
             request
         });
         (base, served)
+    }
+
+    /// A source that asks the test's own server also where the environment names a proxy.
+    fn direct(base: &str) -> HttpSource {
+        let mut source = HttpSource::new(base);
+        source.agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        source
     }
 
     #[test]
@@ -357,22 +400,20 @@ mod tests {
         let keys = [Manifest::public_key(&seed)];
         let file = SideFile::new("game/linux", "servers.json").unwrap();
         let signed = file.sign(3, b"[1]", &seed).unwrap();
-        let ask = |head: &str, body: &[u8]| {
-            let (base, served) = answer([head.as_bytes(), b"\r\n\r\n", body].concat());
-            let result = HttpSource::new(&base).side_file(&file, &keys, None);
+        let ask_held = |head: &str, body: &[u8], hold| {
+            let (base, served) = answer([head.as_bytes(), b"\r\n\r\n", body].concat(), hold);
+            let result = direct(&base).side_file(&file, &keys, None);
             let request = served.join().unwrap();
             assert_eq!(request, "GET /game/linux/side/servers.json HTTP/1.1");
             result
         };
+        let ask = |head: &str, body: &[u8]| ask_held(head, body, false);
         let length = |n: usize| format!("HTTP/1.1 200 OK\r\nContent-Length: {n}");
 
         let SideAnswer::New(copy) = ask(&length(signed.len()), &signed) else {
             panic!("a good file is new");
         };
-        assert_eq!(
-            (copy.content.as_slice(), copy.mark.counter),
-            (&b"[1]"[..], 3)
-        );
+        assert_eq!((copy.content.as_slice(), copy.counter), (&b"[1]"[..], 3));
 
         // The body of an answer without 200 is never taken for the file.
         for status in ["404 Not Found", "410 Gone"] {
@@ -391,17 +432,23 @@ mod tests {
         let cut = ask(&length(signed.len()), &signed[..signed.len() - 1]);
         assert!(matches!(cut, SideAnswer::Unreachable(_)), "{cut:?}");
 
-        // Without a length the body could go on for ever: reading stops at the bound.
-        let endless = ask("HTTP/1.1 200 OK\r\nConnection: close", &vec![b'x'; 8 << 20]);
+        // Without a length the body could go on for ever: the client hangs up just past the bound.
+        let past = vec![b'x'; crate::MAX_SIDE_FILE as usize + 1];
+        let endless = ask_held("HTTP/1.1 200 OK\r\nConnection: close", &past, true);
         assert!(matches!(
             endless,
             SideAnswer::Refused(SideRefusal::TooLarge)
         ));
 
+        // Nor is the body of a redirect read, or its target asked.
+        let moved = "HTTP/1.1 302 Found\r\nLocation: /gone\r\nContent-Length: 9000000";
+        let moved = ask_held(moved, b"x", true);
+        assert!(matches!(moved, SideAnswer::Unreachable(_)), "{moved:?}");
+
         let closed = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", closed.local_addr().unwrap());
         drop(closed);
-        let gone = HttpSource::new(&base).side_file(&file, &keys, None);
+        let gone = direct(&base).side_file(&file, &keys, None);
         assert!(matches!(gone, SideAnswer::Unreachable(_)), "{gone:?}");
     }
 

@@ -279,7 +279,8 @@ the caller's, so an update fits into the game's own loading screen. Manifests ar
 clients check them with `Manifest::parse_signed` ([Ship signed updates](self-update.md)).
 `SideFile` signs and checks a small file beside the release that changes more often than the build.
 
-Use it directly in a launcher or a dedicated update binary. It has no features.
+Use it directly in a launcher or a dedicated update binary. The feature `http` adds `http::HttpSource`, which downloads
+from an HTTPS host. It is off by default.
 
 ### `amper_accounts`
 

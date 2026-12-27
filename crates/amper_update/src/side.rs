@@ -7,7 +7,6 @@
 //! in the file: the program that asks says what it expects.
 
 use crate::manifest::{hex, invalid, is_sha256, reserved, safe_path, signed_by, unhex};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fmt,
@@ -35,16 +34,19 @@ const PURPOSE: &str = "amper-update-side-file-v1";
 /// let published = servers.sign(12, br#"["eu.example.com:4434"]"#, &seed)?;
 /// assert_eq!(servers.path(), "side/servers.json"); // in the release directory
 ///
-/// // The program, with the key it has built in and the mark it stored last time.
+/// // The program, with the key it has built in. It has stored no copy yet.
 /// # let keys = [Manifest::public_key(&seed)];
 /// let answer = servers.check(&published, &keys, None);
 /// let SideAnswer::New(copy) = answer else { panic!("{answer:?}") };
 /// assert_eq!(copy.content, br#"["eu.example.com:4434"]"#);
-/// assert_eq!(copy.mark.counter, 12);
+/// assert_eq!(copy.counter, 12);
+/// // Store copy.signed. The next start checks it like any other and has the copy back.
+/// let SideAnswer::New(stored) = servers.check(&copy.signed, &keys, None) else { panic!() };
+/// assert_eq!(stored, copy);
 ///
 /// // An older copy is refused from now on.
 /// let older = servers.sign(11, b"[]", &seed)?;
-/// let answer = servers.check(&older, &keys, Some(&copy.mark));
+/// let answer = servers.check(&older, &keys, Some(&stored));
 /// assert!(matches!(answer, SideAnswer::Refused(_)));
 /// # Ok::<(), std::io::Error>(())
 /// ```
@@ -54,40 +56,34 @@ pub struct SideFile {
     name: String,
 }
 
-/// The newest side file a program accepted. The program stores it, one for each [SideFile], and
-/// passes it to the next check.
-///
-/// Store the content first and the mark after it: a stop between the two then only means that the
-/// same file counts as new once more. Without a stored mark any file signed for this name is
-/// accepted, also an old one. To avoid that on the first start, ship a signed copy with the build
-/// and take the mark from [SideFile::check] on it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SideMark {
-    /// The counter the file was signed with.
-    pub counter: u64,
-    /// Lowercase hex SHA-256 of the content.
-    pub sha256: String,
-}
-
 /// A side file whose signature and counter are good.
+///
+/// Store [signed](Self::signed) and nothing else: write it to a temporary file and rename that
+/// over the old one. At the next start [SideFile::check] on those bytes, without an accepted
+/// copy, gives the content and the counter back, so the two can never come apart.
+///
+/// A program that stored nothing yet accepts any file signed for this name, also an old one. To
+/// avoid that on the first start, ship a signed copy with the build and start from it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SideCopy {
+    /// The counter the file was signed with.
+    pub counter: u64,
     /// The content as it was signed.
     pub content: Vec<u8>,
-    /// What to store and pass to the next check.
-    pub mark: SideMark,
+    /// The whole file as it was published, to store.
+    pub signed: Vec<u8>,
 }
 
 /// What came of asking for a side file. Only the first two carry content; after any other answer
 /// the program goes on with the copy it has.
 #[derive(Debug)]
 pub enum SideAnswer {
-    /// Newer than the mark, or the first one: store the content, then its mark.
+    /// Newer than the accepted copy, or the first one: store it.
     New(
         /// The checked file.
         SideCopy,
     ),
-    /// The file the mark names. It is here for a program that lost its copy.
+    /// The accepted copy again.
     Unchanged(
         /// The checked file.
         SideCopy,
@@ -119,10 +115,10 @@ pub enum SideRefusal {
     Older {
         /// The counter of the file that arrived.
         offered: u64,
-        /// The counter of the mark.
+        /// The counter of the accepted copy.
         accepted: u64,
     },
-    /// Signed with the counter of the mark, but with other content: a publish forgot to raise it.
+    /// Signed with the counter of the accepted copy, but with other content: a publish forgot to raise it.
     SameCounter {
         /// The counter of both files.
         counter: u64,
@@ -206,9 +202,9 @@ impl SideFile {
         Ok(out)
     }
 
-    /// Checks bytes the program already has, such as a copy shipped with the build. `keys` are
-    /// the game's release keys, current first, and `accepted` is the mark of the newest file
-    /// accepted so far ([SideMark]). The answer is never [SideAnswer::Missing] or
+    /// Checks bytes the program already has, such as the copy it stored or one shipped with the
+    /// build. `keys` are the game's release keys, current first, and `accepted` is the newest
+    /// copy accepted so far. The answer is never [SideAnswer::Missing] or
     /// [SideAnswer::Unreachable].
     ///
     /// A program with its own transport should prefer [fetch](Self::fetch), which stops reading
@@ -217,7 +213,7 @@ impl SideFile {
         &self,
         bytes: &[u8],
         keys: &[[u8; 32]],
-        accepted: Option<&SideMark>,
+        accepted: Option<&SideCopy>,
     ) -> SideAnswer {
         if bytes.len() as u64 > MAX_SIDE_FILE {
             return SideAnswer::Refused(SideRefusal::TooLarge);
@@ -225,8 +221,11 @@ impl SideFile {
         let Some((counter, signature, content)) = split(bytes) else {
             return SideAnswer::Refused(SideRefusal::Malformed);
         };
-        let sha256 = sha256(content);
-        if !signed_by(keys, &self.signed_bytes(counter, &sha256), &signature) {
+        if !signed_by(
+            keys,
+            &self.signed_bytes(counter, &sha256(content)),
+            &signature,
+        ) {
             return SideAnswer::Refused(SideRefusal::BadSignature);
         }
         let mut new = true;
@@ -238,13 +237,14 @@ impl SideFile {
                 });
             }
             new = counter > accepted.counter;
-            if !new && sha256 != accepted.sha256 {
+            if !new && content != accepted.content {
                 return SideAnswer::Refused(SideRefusal::SameCounter { counter });
             }
         }
         let copy = SideCopy {
+            counter,
             content: content.to_vec(),
-            mark: SideMark { counter, sha256 },
+            signed: bytes.to_vec(),
         };
         if new {
             SideAnswer::New(copy)
@@ -262,7 +262,7 @@ impl SideFile {
     pub fn fetch(
         &self,
         keys: &[[u8; 32]],
-        accepted: Option<&SideMark>,
+        accepted: Option<&SideCopy>,
         get: &mut dyn FnMut(&str, &mut dyn Write) -> io::Result<()>,
     ) -> SideAnswer {
         let mut body = Bounded::default();
