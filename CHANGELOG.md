@@ -19,8 +19,9 @@ change a JSON key.
 
 - A game no longer crashes at the start when it was saved in windowed mode on a chosen monitor and the system lists no
   monitor at that moment. The window opens where the system puts it, and the choice stays saved.
-- A download in the browser that stops without an end is asked for again after a minute in which no download received a
-  byte. The asset loaded for ever. A slow connection is never cut off.
+  That place is not remembered as the player's own unless they move the window.
+- A download in the browser that gets no answer, or stops without an end, is made again after a minute in which no
+  download received a byte. The asset loaded for ever. A slow connection is left alone while bytes keep coming.
 - A download in the browser whose tries bring almost nothing new gives up and shows the reload message. One new byte
   gave it all its tries back, so it could fetch the start of a file again and again.
 - `Assets::release_file` ends a download in the browser that is under way. It ran on unseen, so more than two secondary
@@ -32,7 +33,7 @@ change a JSON key.
 - A window that gets no picture for two seconds while the graphics card has nothing to do is set up again once. It
   stayed frozen until it was resized or minimized. A hidden window and a slow graphics card are left alone.
 - Terrain and `Tuning` files in the browser are no longer cut off after ten seconds on a slow connection. As with other
-  downloads, only a minute without any byte counts.
+  downloads, only a minute without any byte gives a try up.
 
 ## [0.3.29] - 2026-12-26
 

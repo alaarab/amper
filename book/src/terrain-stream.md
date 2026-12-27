@@ -47,7 +47,8 @@
    path. Call `cache.clear(&mut assets)` when leaving the world.
    High, Medium and Mobile keep full detail within three, two and one
    chunk widths. WebGL2 uses Mobile distances. Browser streams fetch up to four regions at a time.
-   A request is made again once no download has received a byte for a minute. A slow connection is not cut off.
+   A request is made again once no download has received a byte for a minute. A slow connection
+   may take longer than that while bytes keep coming.
    Keep drawing after a page error. Other pages keep loading. While the
    page stays in range, `update` retries after one second and doubles the
    delay on each failure up to thirty seconds. It reports the first error
