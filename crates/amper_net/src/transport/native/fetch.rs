@@ -166,7 +166,8 @@ fn wait(
 ) -> Result<u64, FetchError> {
     let (parts, body) = mpsc::sync_channel(0);
     let (replies, written) = mpsc::channel();
-    thread::scope(|scope| {
+    // The scope owns both ends here: a `sink` that panics drops them, and the request ends.
+    thread::scope(move |scope| {
         let worker = thread::Builder::new()
             .name("amper-net-fetch".into())
             .spawn_scoped(scope, move || {

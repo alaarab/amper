@@ -617,6 +617,38 @@ async fn a_file_can_be_fetched_from_inside_a_runtime() {
     }
 }
 
+/// The request's thread waits for the writer's answer, which never comes from one that panics.
+#[test]
+fn a_writer_that_panics_ends_the_download() {
+    struct Broken;
+    impl io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            panic!("the writer is broken")
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut settings = config(CertificateConfig::dev());
+    settings.files = Some(FileRoutes::new(|_| {
+        Some(FileReply::Bytes {
+            body: b"hi".to_vec(),
+            content_type: "text/plain",
+        })
+    }));
+    let server = QuicServer::bind(settings).unwrap();
+    let authority = server.local_addr().to_string();
+    let pin = server.cert_hash().unwrap();
+    let (done, ended) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let get = || https_get(&authority, pin, "/hello", 16, &mut Broken);
+        let _ = done.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(get)).is_err());
+    });
+    // wall-clock: hang guard
+    let panicked = ended.recv_timeout(Duration::from_secs(20));
+    assert_eq!(panicked, Ok(true), "the download hangs");
+}
+
 /// The IO thread sends the game's keepalive on both transports while the game
 /// thread sends nothing and does not poll. When it is due is pinned on a
 /// virtual clock by `the_keepalive_is_due_only_while_the_game_is_silent_and_polling`.
