@@ -13,7 +13,9 @@
    Ship the matching `amper-monitor` binary and keep the guard alive.
    The helper uses minidumper and crash-handler (MIT or Apache-2.0).
    Use it on Linux, Windows and macOS. Android needs permission to run a
-   separate helper. Keep panic capture if startup fails. iOS has panic
+   separate helper. On Windows it catches crashes and aborts of C and C++
+   code, but Windows ends a program at `std::process::abort` without asking
+   it. Keep panic capture if startup fails. iOS has panic
    capture only. Browser games use `install_browser_hook` with a local
    storage callback and supply their own persistence and transport.
    A caught panic can also generate a report.

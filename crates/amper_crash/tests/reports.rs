@@ -30,6 +30,21 @@ fn forced_crash() {
     assert!(report.contains("reports::forced_failure"), "{report}");
     fs::remove_dir_all(dir).unwrap();
 }
+/// Windows ends a program that calls Rust's own abort at once, without asking a handler. An abort
+/// in C or C++ code goes through one, as Rust's does elsewhere.
+fn native_code_aborts() -> ! {
+    #[cfg(windows)]
+    #[allow(unsafe_code, reason = "the C library's abort")]
+    {
+        unsafe extern "C" {
+            fn abort() -> !;
+        }
+        // SAFETY: it takes nothing and never returns.
+        unsafe { abort() }
+    }
+    #[cfg(not(windows))]
+    std::process::abort()
+}
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 #[test]
 fn native_abort() {
@@ -38,7 +53,7 @@ fn native_abort() {
         let _guard =
             amper_crash::native::attach(&inbox, env!("CARGO_BIN_EXE_amper-monitor").as_ref())
                 .unwrap();
-        std::process::abort();
+        native_code_aborts();
     }
     let (dir, inbox) = setup("abort");
     let result = Command::new(std::env::current_exe().unwrap())
@@ -192,6 +207,24 @@ fn a_review_goes_on_when_a_report_was_decided_elsewhere() {
         let _ = ctx.run(input, |ctx| done = review.show(ctx, &inbox).unwrap());
     }
     assert!(done);
-    assert_eq!(inbox.pending().unwrap(), [report(1)]);
+    // As files, because Windows has several names for one folder.
+    let left = inbox.pending().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].file_name(), report(1).file_name());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_report_is_found_by_another_name_of_its_folder() {
+    let (dir, inbox) = setup("names");
+    let name = format!("{}-1-2-3.panic", "a".repeat(64));
+    fs::write(dir.join(&name), "trace").unwrap();
+    fs::create_dir(dir.join("other")).unwrap();
+    let elsewhere = dir.join("other").join(&name);
+    fs::write(&elsewhere, "trace").unwrap();
+    assert!(inbox.decide(&elsewhere, Choice::Delete, None).is_err());
+    let around = dir.join("other").join("..").join(&name);
+    inbox.decide(&around, Choice::Delete, None).unwrap();
+    assert!(inbox.pending().unwrap().is_empty() && elsewhere.exists());
     fs::remove_dir_all(dir).unwrap();
 }

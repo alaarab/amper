@@ -28,6 +28,8 @@ change a JSON key.
   stay in a hidden backup, and after a few such changes the update failed.
 - The review of crash reports goes on when a report is no longer there, because another copy of the game decided it. It
   used to return an error for every later choice.
+- `Inbox::decide` finds a report when the caller names its folder another way than the inbox does. On Windows it refused
+  every path that did not come from `pending`.
 - A saved dead zone out of range, as after an edit of the settings file by the player, no longer resets all bindings.
   Only the dead zones go back to the defaults.
 

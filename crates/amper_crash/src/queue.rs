@@ -173,7 +173,15 @@ impl Inbox {
         destination: Option<&Destination>,
         expected: Option<&str>,
     ) -> io::Result<()> {
-        if !self.pending()?.contains(&path.to_owned()) {
+        // One folder can have several names: Windows has a short and a long one.
+        let same = |found: &PathBuf| {
+            found.file_name() == path.file_name()
+                && path
+                    .parent()
+                    .and_then(|dir| dir.canonicalize().ok())
+                    .is_some_and(|dir| dir == self.root)
+        };
+        if !self.pending()?.iter().any(same) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         match choice {
