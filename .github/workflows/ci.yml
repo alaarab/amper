@@ -59,6 +59,9 @@ jobs:
       # Software Vulkan handles portable tests. Exact captures need the pinned Mesa image, and gi::tests::gameplay
       # asserts frame-time budgets that a shared 4-core runner can't hold; the gitboy heavy pipeline runs all three.
       - run: cargo test --workspace --no-fail-fast -- --skip lavapipe_ --skip cosmetic_variants_golden --skip debug_views --skip gi::tests::gameplay
+      # Off by default, so the lines above neither build the account service nor test it.
+      - run: cargo test --locked --no-fail-fast -p amper_accounts --features service,screens
+      - run: cargo clippy --locked -p amper_accounts --features service,screens --all-targets -- -D warnings
       # The WebGPU build uses SIMD. Release code is where the compiler vectorises, so the rules run in that profile.
       - name: Check that SIMD keeps the rules' bits
         env:
