@@ -28,8 +28,17 @@ struct Card<M> {
     /// Snapshot format, so that an unreadable save is not offered.
     format: u32,
     bytes: u64,
-    head: [u8; 32],
+    checksum: [u8; 32],
     metadata: M,
+}
+
+// Bind the cached metadata to the save header. Older cards only checked the
+// header, so a valid-looking change to a title could survive a menu refresh.
+fn card_checksum(head: &[u8], metadata: &Metadata) -> io::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    hash.update(head);
+    hash.update(serde_json::to_vec(metadata)?);
+    Ok(hash.finalize().into())
 }
 
 impl Slots {
@@ -113,7 +122,10 @@ impl Slots {
         let bytes = file.metadata()?.len();
         let mut head = Vec::new();
         file.take(HEAD).read_to_end(&mut head)?;
-        if card.format != 1 || card.bytes != bytes || card.head[..] != Sha256::digest(&head)[..] {
+        if card.format != 1
+            || card.bytes != bytes
+            || card.checksum != card_checksum(&head, &card.metadata)?
+        {
             return Err(invalid("the menu copy belongs to another save"));
         }
         Ok(card.metadata)
@@ -124,7 +136,7 @@ impl Slots {
         let card = serde_json::to_vec(&Card {
             format: state.format,
             bytes: data.len() as u64,
-            head: Sha256::digest(head).into(),
+            checksum: card_checksum(head, &state.metadata)?,
             metadata: &state.metadata,
         })?;
         let mut file = tempfile::NamedTempFile::new_in(&self.0)?;
