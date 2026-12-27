@@ -350,7 +350,7 @@ impl Swap {
         Ok(Recovered::Finished)
     }
 
-    /// Deletes the files the new release dropped, records it and closes the journal.
+    /// Records the new release, deletes the files it dropped and closes the journal.
     pub(crate) fn finish(self, dir: &Path, step: Step) -> io::Result<()> {
         for parent in self.journal.replaced_parents(dir)? {
             step()?;
@@ -374,16 +374,18 @@ impl Swap {
                 keep_directory(&old, &target);
             }
         }
-        for path in &self.journal.removed {
-            step()?;
-            delete_dropped(dir, path);
-        }
         let temp = dir.join(LOCAL_TEMP);
         step()?;
         write_synced(&temp, &self.journal.release.to_json())?;
         step()?;
         put(&temp, &dir.join(LOCAL_MANIFEST))?;
         sync_dir(dir);
+        // Only now: a full disk can stop the lines above at every start, and the game runs
+        // meanwhile. A file the player made under a dropped name would be deleted by the next try.
+        for path in &self.journal.removed {
+            step()?;
+            delete_dropped(dir, path);
+        }
         step()?;
         close(dir)
     }

@@ -366,11 +366,21 @@ fn a_release_cannot_list_the_updaters_own_files() {
         "update-manifest.json.tmp",
         "Update-Manifest.JSON.pending",
         "a.pak.UPDATE-NEW",
+        "maps.update-kept/custom.map",
+        "mods/maps.1.Update-Kept/deep/custom.map",
     ] {
         let dir = Dir::new();
         dir.write(name, "x");
         let manifest = Manifest::scan(&dir.0, "1", |_| false).unwrap();
         assert!(manifest.files.is_empty(), "{name}");
+        // Nor can a manifest that something else wrote.
+        let mut listed = manifest;
+        listed.files.push(FileEntry {
+            path: name.into(),
+            size: 1,
+            sha256: "0".repeat(64),
+        });
+        assert!(Manifest::parse(&listed.to_json()).is_err(), "{name}");
     }
 }
 
@@ -623,6 +633,31 @@ fn an_update_stopped_at_any_step_is_repaired_at_the_next_start() {
                 .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1))
         });
         assert!(undone > 0 && finished > 0);
+    }
+}
+
+#[test]
+fn dropped_files_go_only_once_the_release_is_recorded() {
+    let (v1, _) = release(&[("a.pak", "a1"), ("gone.map", "dropped")], "v1");
+    let (v2, _) = release(&[("a.pak", "a2")], "v2");
+    let v2 = Release::new(&v2.0);
+    for stop in 0.. {
+        let (install, remote, plan) = ready_to_swap(&v1.0, &v2);
+        let dir = &install.0;
+        let mut step = stop_after(stop);
+        let swap = Swap::begin(dir, &remote, &plan, None, false, &mut || Ok(())).unwrap();
+        swap.place(dir, &mut || Ok(())).unwrap();
+        let whole = swap.finish(dir, &mut step).is_ok();
+        // The game runs after a stop here, and the next start tries again.
+        let recorded = crate::swap::applied(dir).is_some_and(|local| local.version == "v2");
+        assert!(
+            recorded || dir.join("gone.map").exists(),
+            "deleted before the record, stopped at {stop}"
+        );
+        if whole {
+            assert!(!dir.join("gone.map").exists());
+            break;
+        }
     }
 }
 

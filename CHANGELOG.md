@@ -26,6 +26,9 @@ change a JSON key.
 - When a release puts a file in the place of a directory, files of the player's own in that directory are now kept in
   `<name>.update-kept` (`amper_update::KEPT_SUFFIX`), and the old release's files in it are deleted. All of them used to
   stay in a hidden backup, and after a few such changes the update failed.
+- An update deletes the files that a release dropped only after it has recorded that release. With a full disk it could
+  delete them again at a later start, and with them a file the player had made under such a name meanwhile.
+- A crash report whose trace cannot be deleted stays in the review. The trace used to stay behind unseen.
 - The review of crash reports goes on when a report is no longer there, because another copy of the game decided it. It
   used to return an error for every later choice.
 - `Inbox::decide` finds a report when the caller names its folder another way than the inbox does. On Windows it refused
