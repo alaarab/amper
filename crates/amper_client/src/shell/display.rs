@@ -385,7 +385,8 @@ struct Drought {
     /// The first and the latest of the timeouts in a row.
     timeouts: Option<(crate::clock::Instant, crate::clock::Instant)>,
     /// Set by a new configuration, and moved on by every timeout after it. A window that nobody
-    /// sees can time out for good, so another one waits until images have come for the limit.
+    /// sees can time out for good, so another one waits until images have come for the limit or the
+    /// surface is a new one. Nothing resizes a hidden window again and again.
     renewed: Option<crate::clock::Instant>,
 }
 
@@ -417,7 +418,7 @@ impl Drought {
             .take_if(|since| now.saturating_duration_since(*since) >= NO_IMAGE_LIMIT);
     }
 
-    /// The window cannot get an image now, or its surface is new.
+    /// The window cannot get an image now, or its surface was configured.
     fn restart(&mut self) {
         self.timeouts = None;
     }
@@ -1255,6 +1256,7 @@ impl SurfaceGpu {
         self.image_dropped = false;
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.drought = Drought::default();
             if let Some(start) = self.paused_at.take() {
                 let pause = start.elapsed();
                 if let Some(intro) = &mut self.intro {
@@ -1329,6 +1331,10 @@ impl SurfaceGpu {
     pub fn resize(&mut self, size: [u32; 2], window: &Window) {
         if self.size != size {
             self.size = size;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.drought = Drought::default();
+            }
             self.configure(window);
         }
     }
@@ -1438,6 +1444,10 @@ impl SurfaceGpu {
                 #[cfg(target_os = "ios")]
                 amper_platform::ios::fit_layers(window);
                 self.surface = Some(surface);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.drought = Drought::default();
+                }
                 #[cfg(target_arch = "wasm32")]
                 self.check.recreate();
                 self.configure(window);
@@ -2065,17 +2075,29 @@ fn a_lost_image_does_not_freeze_the_window(surface: &mut SurfaceGpu, window: &Ar
     surface.intro = Some(Player::new(&surface.gpu, surface.format(), SafeArea::ZERO).unwrap());
 
     // Images are lost where nothing notices it.
-    leave_one_image(surface, window);
-    drop(surface.acquire(window).unwrap().unwrap());
-    // wall-clock: each acquire without an image waits a second
-    let lost = std::time::Instant::now();
-    let image = loop {
-        assert!(lost.elapsed() < Duration::from_secs(20), "frozen for good");
-        if let Some(image) = surface.acquire(window).unwrap() {
-            break image;
-        }
+    let lose_images = |surface: &mut SurfaceGpu| {
+        leave_one_image(surface, window);
+        drop(surface.acquire(window).unwrap().unwrap());
     };
-    surface.discard(Some(image));
+    let recovers = |surface: &mut SurfaceGpu| {
+        // wall-clock: each acquire without an image waits a second
+        let lost = std::time::Instant::now();
+        while lost.elapsed() < Duration::from_secs(8) {
+            if let Some(image) = surface.acquire(window).unwrap() {
+                surface.discard(Some(image));
+                return true;
+            }
+        }
+        false
+    };
+    lose_images(surface);
+    assert!(recovers(surface), "frozen for good");
+    // Another size makes the surface a new one, so losing its images at once is no hidden window.
+    let size = surface.size;
+    surface.resize([480, 270], window);
+    surface.resize(size, window);
+    lose_images(surface);
+    assert!(recovers(surface), "frozen after a resize");
 }
 
 #[cfg(all(test, target_os = "linux"))]
