@@ -33,6 +33,7 @@ change a JSON key.
   `ui.immediate().quads` after such a frame now finds it empty.
 - The accessibility tree of a long list costs work in proportion to its length. Before, every button that was scrolled
   out of view searched the whole screen, in a browser in each frame.
+- A list with `momentum` also coasts when the finger or mouse button lifts one frame after its last move.
 
 ## [0.3.29] - 2026-12-26
 

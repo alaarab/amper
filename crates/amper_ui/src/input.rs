@@ -149,11 +149,14 @@ impl MenuActions {
                 }
             }
             ui.set_finger(event.touch.as_ref());
-            consumed |= ui.input(
-                event
-                    .position
-                    .map_or(UiInput::PointerLeft, UiInput::Pointer),
-            );
+            let at = event
+                .position
+                .map_or(UiInput::PointerLeft, UiInput::Pointer);
+            consumed |= if event.button == Some((self.pointer, false)) {
+                ui.input_at_lift(at)
+            } else {
+                ui.input(at)
+            };
             if let Some((id, down)) = event.button
                 && id == self.pointer
             {
@@ -1939,6 +1942,33 @@ mod tests {
             }
             assert!(wrong.is_empty(), "bought with a swipe: {wrong:?}");
         }
+    }
+
+    #[test]
+    fn a_list_coasts_when_the_lift_comes_a_frame_after_the_last_move() {
+        use TouchPhase::{Ended, Moved, Started};
+        // How far the list goes on after the lift, with `rest` frames in which the finger stays.
+        let coasts = |rest: usize| {
+            let mut phone = Phone::new(
+                r#"{"scroll":{"momentum":true,"style":{"size":["100%","100%"]},"children":[
+                {"box":{"id":"long","style":{"size":["100%",9000],"shrink":0}}}]}}"#,
+            );
+            let at = |y| Vec2::new(50., y);
+            phone.frame(&[(1, Started, at(400.))]);
+            phone.frame(&[(1, Moved, at(370.))]);
+            phone.frame(&[(1, Moved, at(340.))]);
+            for _ in 0..rest {
+                phone.frame(&[]);
+            }
+            phone.frame(&[(1, Ended, at(340.))]);
+            let lifted = phone.at("long").y;
+            for _ in 0..10 {
+                phone.frame(&[]);
+            }
+            lifted - phone.at("long").y
+        };
+        assert_eq!(coasts(1), 0., "a finger that rests stops the list");
+        assert!(coasts(0) > 5., "the list stopped with the lift");
     }
 
     #[test]

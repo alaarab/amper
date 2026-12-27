@@ -4811,6 +4811,24 @@ impl Ui {
         }
     }
 
+    /// Moves the pointer to where it lifts. That is where its last move was, unless the lift shares
+    /// a frame with that move, and a list goes on with the speed the move gave it. A pointer
+    /// that has rested for a frame has stopped the list before.
+    pub(crate) fn input_at_lift(&mut self, event: UiInput) -> bool {
+        let dragged = self
+            .scroll_drag
+            .filter(|drag| {
+                drag.finger != Some(false) && self.pointer.map(UiInput::Pointer) == Some(event)
+            })
+            .and_then(|drag| self.placed_node(drag.node))
+            .map(|list| (list, self.instance(list).velocity));
+        let consumed = self.input(event);
+        if let Some((list, velocity)) = dragged {
+            self.screen_mut(list.screen).dom.instances[list.i].velocity = velocity;
+        }
+        consumed
+    }
+
     fn fling(&mut self, p: Placed, pixels: f32, speed: f32) {
         self.scroll_by(p, pixels);
         if self.spec(p).momentum && !self.reduce_motion {
