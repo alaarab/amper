@@ -3353,6 +3353,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 | WindowEvent::Occluded(_)
         ) {
             self.window_status.update(&window);
+            if let WindowEvent::Occluded(occluded) = event {
+                self.occluded = occluded;
+            }
+            // Players end a window they do not see for reasons of their own.
+            let shows = !self.occluded && !self.window_status.minimized;
+            self.start_mark.borrow_mut().set_foreground(shows);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {

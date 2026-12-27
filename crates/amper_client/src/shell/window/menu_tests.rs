@@ -37,6 +37,7 @@ enum Case {
     Minimize,
     SuspendSave,
     Fallback,
+    OtherCopy,
 }
 
 thread_local! {
@@ -70,6 +71,16 @@ pub(super) fn acquire_in_frame() -> bool {
 
 struct Probe(crate::render::ModelId);
 impl Game for Probe {
+    fn migrate_settings(_: &serde_json::Value, _: &mut Settings) {
+        if CASE.get() == Some(Case::OtherCopy) {
+            // Another copy saves while this one reads its settings.
+            let mut other = Settings::default();
+            other
+                .display
+                .set_preset(crate::settings::QualityPreset::Medium);
+            other.save("amper_menu_surface_test").unwrap();
+        }
+    }
     fn simulate(&mut self, _: &mut SimCx<'_>) {}
     fn present(&mut self, cx: &mut PresentCx<'_>) {
         if CASE.get() == Some(Case::LiveLights) {
@@ -327,7 +338,7 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         events.exit();
         return;
     }
-    if case == Case::Fallback {
+    if matches!(case, Case::Fallback | Case::OtherCopy) {
         fall_back(app, events);
         return;
     }
@@ -673,6 +684,7 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         | Case::VfxDeadline
         | Case::SuspendSave
         | Case::Fallback
+        | Case::OtherCopy
         | Case::VfxClose => unreachable!(),
         Case::CloseA | Case::CloseB => {
             event(app, WindowEvent::CloseRequested);
@@ -811,7 +823,44 @@ fn fall_back<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static>(
     assert_eq!(live.runtime.settings_mut().display.preset, Low);
     let told = live.runtime.display().error.as_deref();
     assert!(told.is_some_and(|text| text.contains("no picture")));
+    if app.start_mark.borrow().unproven().is_none() && CASE.get() == Some(Case::OtherCopy) {
+        // Its choice is newer than the one that failed here.
+        assert_eq!(stored().preset, crate::settings::QualityPreset::Medium);
+        EXERCISED.set(true);
+        events.exit();
+        return;
+    }
+    if CASE.get() == Some(Case::OtherCopy) {
+        return;
+    }
     if !live.first_scene_marked {
+        if STARTED.get() {
+            // Hiding the window in each frame would drop every image.
+            return;
+        }
+        // A killed window that nobody sees is no failure of the quality.
+        let marked = || {
+            let dir = crate::settings::TEST_CONFIG.with_borrow(|dir| dir.clone().unwrap());
+            std::fs::read_dir(dir.join("local/amper_menu_surface_test/start"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|kind| kind == "mark"))
+                .all(|path| std::fs::read_to_string(path).unwrap().lines().count() == 2)
+        };
+        let id = app.window.as_ref().unwrap().id();
+        assert!(marked());
+        app.window_event(events, id, WindowEvent::Occluded(true));
+        assert!(!marked());
+        app.window_event(events, id, WindowEvent::Occluded(false));
+        assert!(marked());
+        // A system that takes the window back during the start gives the app a new session.
+        let live = app.live.as_ref().unwrap();
+        let shown = live.confirm.confirmed().clone();
+        app.window_session = None;
+        let session = WindowSession::open("amper_menu_surface_test", &shown, &shown);
+        app.window_session = Some(session);
+        app.hold_stored_quality();
+        let live = app.live.as_mut().unwrap();
         // A save of the game before the picture keeps the player's quality.
         live.runtime.settings_mut().audio.music = 0.25;
         live.runtime
@@ -918,7 +967,7 @@ fn run_case(case: Case) {
         settings.display.resolution = Some(Default::default());
         settings.save("amper_menu_surface_test").unwrap();
     }
-    if case == Case::Fallback {
+    if matches!(case, Case::Fallback | Case::OtherCopy) {
         let mut settings = Settings::default();
         settings
             .display
@@ -1049,6 +1098,10 @@ fn a_suspend_saves_before_it_returns() {
 #[test]
 fn a_start_after_a_crash_draws_with_low_quality_and_then_saves_it() {
     run_case(Case::Fallback)
+}
+#[test]
+fn a_quality_another_copy_saves_during_the_start_is_not_replaced_by_the_fallback() {
+    run_case(Case::OtherCopy)
 }
 #[test]
 fn stage_a_close_veto_then_allow() {

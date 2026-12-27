@@ -208,11 +208,15 @@ sets a quality of its own there, that one is used.
 These ends are not failures: closing the window, quitting, `SIGTERM`, `SIGINT` or `SIGHUP`,
 `std::process::exit` on Linux and macOS, the end of a Windows session, closing a browser tab,
 and errors that have nothing to do with the device, such as missing data. An app in the
-background and a hidden browser tab can be killed without one. On Windows, end the game with
+background, a hidden browser tab, and a desktop window that is minimized or that the system
+reports as covered can be killed without one. On Windows, end the game with
 `cx.shell.quit` while it loads; `std::process::exit` there looks like a crash. A window that does not
-answer because the program or the driver is busy, and is then killed, also counts as a crash.
+answer because the program or the driver is busy, and is then killed, also counts as a crash. So
+can a power cut or a hard reboot before the first picture: a driver that stops the whole computer
+ends the same way.
 
-Each running copy has its own mark. The marks and the qualities that worked are in the folder `start`
+Each running copy has its own mark. A start waits up to a quarter of a second to be sure that
+the mark of another copy, which is loading at that moment, is not a dead one. The marks and the qualities that worked are in the folder `start`
 of the game's local data, so a settings file from another computer does not bring them along.
 A browser keeps them in local storage and needs Web Locks for them, which only pages with a
 secure origin have. On other pages no start is marked. A folder that cannot be written
