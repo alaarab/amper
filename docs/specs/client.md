@@ -1814,7 +1814,8 @@ the CPU texture pixels unless the game sets the flag. With `gpu: None` nothing u
 The **recorder** (`amper_client::testing::Recorder`) wraps the present-phase subsystems and logs every call (VFX spawn
 with recipe and anchor, sound, clip play with alignment, hit-stop, camera kick, world UI). Presenter tests assert on
 the log ("a contact event on a rig spawns the contact recipe at the victim's chest, holds the victim's timeline
-50 ms, kicks the camera"), with no renderer. The API stubs (10.3) ship the recorder first.
+50 ms, kicks the camera"), with no renderer. The API stubs (10.3) ship the recorder first. It holds 4096 calls. Then it
+prints a line and drops every later one until `clear`, and `dropped` counts them.
 
 A scene call records what the instance draws with as well as the look the caller passed:
 `SceneCall::Mesh(model, xf, look, payload)`, `SceneCall::Skinned(model, lod, rig, look, payload)` and

@@ -437,7 +437,8 @@ impl MotionInputs {
     fn transforms(d: &Device, count: usize) -> Buffer {
         d.create_buffer(&BufferDescriptor {
             label: Some("motion transforms"),
-            size: (count.next_power_of_two() * size_of::<Transform>()) as u64,
+            size: ((count.next_power_of_two() * size_of::<Transform>()) as u64)
+                .min(d.limits().max_buffer_size / 4 * 4),
             usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
@@ -805,6 +806,7 @@ impl Lens {
                     .collect();
                 pairs.insert((key, rig), pair_draws(&old, &new, rigid));
             }
+            let most = gpu.device.limits().max_buffer_size as usize / size_of::<Transform>();
             for (j, identity) in motion_draws(&r.jobs) {
                 let (root, base) = j.instance.motion_transform();
                 let (id, slot) = f
@@ -839,6 +841,8 @@ impl Lens {
                     || rigid != (old.base == u32::MAX)
                     || vertices.size() != old.vertices.size()
                     || (rigid && root == old.root && *vertices == old.vertices)
+                    // What the device cannot hold stays sharp.
+                    || matrices.len() == most
                 {
                     continue;
                 }

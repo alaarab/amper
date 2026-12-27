@@ -319,6 +319,7 @@ pub struct Renderer {
     gi: [Option<crate::gi::Gi>; 2],
     /// Whether a refused volume and refused boxes were logged.
     gi_warned: [bool; 2],
+    warned_instances: bool,
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     live_textures: Vec<(std::path::PathBuf, crate::TextureSource, TextureView)>,
     format: GeometryFormat,
@@ -369,6 +370,8 @@ pub struct Renderer {
     variant_bindings: BTreeMap<(u32, MaterialVariantId), VariantBindings>,
     asset_unload_epoch: u64,
     failed_models: BTreeMap<u32, u64>,
+    /// Failures the host has not taken yet.
+    failed_uploads: Vec<(ModelId, u64, String)>,
     /// Released revisions this renderer asked to reload, cleared when the reload ends.
     requested_reloads: BTreeMap<u32, u64>,
     /// Failed reload attempts per model, so a broken asset stops being retried.
@@ -396,8 +399,9 @@ pub struct Renderer {
     /// Models published again before all of the last version was uploaded. Until they are
     /// unloaded they go in one piece: one that changes in every frame would never be complete.
     restarted: Vec<ModelId>,
-    /// The front of the queue of [`upload_ahead`](Self::upload_ahead), which had no room in the
-    /// last frame. It goes first in the next one, so other uploads cannot take its room for good.
+    /// The first model that had no room in the last frame: one the scene draws, or the front of
+    /// the queue of [`upload_ahead`](Self::upload_ahead). It goes first in the next frame, so
+    /// other uploads cannot take its room for good.
     put_off: Option<ModelId>,
     /// Textures whose pixels the uploads in steps no longer need, and whether real-time lighting
     /// reads them.
@@ -1802,6 +1806,7 @@ impl Renderer {
             layouts,
             gi: [None, None],
             gi_warned: [false; 2],
+            warned_instances: false,
             uniforms,
             bake_atlases: Vec::new(),
             frame_groups,
@@ -1852,6 +1857,7 @@ impl Renderer {
             variant_bindings: BTreeMap::new(),
             asset_unload_epoch: 0,
             failed_models: BTreeMap::new(),
+            failed_uploads: Vec::new(),
             requested_reloads: BTreeMap::new(),
             reload_attempts: BTreeMap::new(),
             reload_requests: Vec::new(),
@@ -2537,10 +2543,17 @@ impl Renderer {
             Err(error) => {
                 log::warn!("model {} revision {revision}: {error}", id.0);
                 self.failed_models.insert(id.0, revision);
+                self.note_failed_upload(id, revision, error.to_string());
                 self.models.edit().remove(&id.0);
                 false
             }
         }
+    }
+
+    /// Keeps only the last failure of a model, for a host that never takes them.
+    fn note_failed_upload(&mut self, id: ModelId, revision: u64, error: String) {
+        self.failed_uploads.retain(|(other, ..)| *other != id);
+        self.failed_uploads.push((id, revision, error));
     }
 
     /// Whether this model is uploaded over several frames: it is above the budget, or began so.
@@ -2669,7 +2682,10 @@ impl Renderer {
             let revision = assets.revision(id);
             if self.models.current(assets, id, revision).is_some()
                 || assets.requested_revision(id).is_none()
-                || revision.is_some_and(|revision| self.failed_models.get(&id.0) == Some(&revision))
+                || revision.is_some_and(|revision| {
+                    self.failed_models.get(&id.0) == Some(&revision)
+                        || self.gave_up(assets, id, revision)
+                })
                 || (revision.is_none() && assets.error(id).is_some())
             {
                 continue;
@@ -2687,7 +2703,7 @@ impl Renderer {
                     break;
                 }
             } else if self.over_upload_budget(model, budget) {
-                self.put_off = Some(id);
+                self.put_off.get_or_insert(id);
                 queue.push_front(id);
                 break;
             }
@@ -2732,10 +2748,16 @@ impl Renderer {
         if self.goes_in_steps(assets, id, budget) {
             return !self.upload_in_steps(gpu, assets, id, budget);
         }
-        !assets.pixels_released(id)
+        // One that failed gets no turn: it would hold up those that can upload.
+        let waits = !assets.pixels_released(id)
+            && assets.revision(id).as_ref() != self.failed_models.get(&id.0)
             && assets
                 .model(id)
-                .is_some_and(|model| self.over_upload_budget(model, budget))
+                .is_some_and(|model| self.over_upload_budget(model, budget));
+        if waits {
+            self.put_off.get_or_insert(id);
+        }
+        waits
     }
 
     /// Updates material layers on every primitive of a resident model, ignoring unknown IDs.
@@ -3125,6 +3147,7 @@ impl Renderer {
             .append(&mut previous.requested_reloads);
         self.reload_attempts.append(&mut previous.reload_attempts);
         self.uploads.append(&mut previous.uploads);
+        self.failed_uploads.append(&mut previous.failed_uploads);
         self.texture_uploads.append(&mut previous.texture_uploads);
         if self.half_model.is_none() {
             self.half_model = previous.half_model.take();
@@ -3239,21 +3262,31 @@ impl Renderer {
         Ok(Some(id))
     }
 
+    /// Whether the released pixels of this revision could not be loaded again, however often
+    /// they were asked for.
+    fn gave_up(&self, assets: &Assets, id: ModelId, revision: u64) -> bool {
+        assets.pixels_released(id)
+            && self.reload_attempts.get(&id.0) == Some(&(revision, MAX_RELOAD_ATTEMPTS))
+            && !self.requested_reloads.contains_key(&id.0)
+            && !self.stream_queued(id, revision)
+    }
+
     /// Clears a reload request that failed so the released model is asked for again.
     /// After a few failures the model stays hidden instead of reloading forever.
     pub fn reload_failed(&mut self, id: ModelId) {
-        if self.requested_reloads.remove(&id.0).is_none() {
+        let Some(revision) = self.requested_reloads.remove(&id.0) else {
             return;
-        }
+        };
         if self
             .reload_attempts
             .get(&id.0)
             .is_some_and(|(_, attempts)| *attempts >= MAX_RELOAD_ATTEMPTS)
         {
-            log::warn!(
-                "model {}: released texture pixels could not be restored after {MAX_RELOAD_ATTEMPTS} attempts",
-                id.0
+            let error = format!(
+                "released texture pixels could not be restored after {MAX_RELOAD_ATTEMPTS} attempts"
             );
+            log::warn!("model {}: {error}", id.0);
+            self.note_failed_upload(id, revision, error);
         }
     }
 
@@ -3261,6 +3294,12 @@ impl Renderer {
     /// Drained in place so the queue keeps its capacity between frames.
     pub fn take_uploads(&mut self) -> std::vec::Drain<'_, (ModelId, u64)> {
         self.uploads.drain(..)
+    }
+
+    /// Models whose upload failed since the last call, with their revisions and the reasons.
+    /// Such a model is not drawn until it is published again.
+    pub fn take_failed_uploads(&mut self) -> std::vec::Drain<'_, (ModelId, u64, String)> {
+        self.failed_uploads.drain(..)
     }
 
     /// Textures, by model, revision and index, that an upload over several frames has completed
@@ -3596,6 +3635,7 @@ impl Renderer {
         );
         target.swap_streams(self);
         prepared?;
+        self.cut_instances(gpu.device);
         stats.record_uploads(FrameUploads {
             uniform_bytes: target.uniforms.uploaded,
             instance_bytes: upload_instances(gpu, &mut target.instances, &self.instance_data),
@@ -4080,6 +4120,7 @@ impl Renderer {
                 crate::sky::copy_cube(encoder, cube, self.defaults.sky());
             }
         }
+        self.cut_instances(gpu.device);
         let gi_view = self.write_uniforms(gpu.queue, frame, size, stats)?;
         stats.record_uploads(FrameUploads {
             uniform_bytes: self.uniforms.uploaded,
@@ -6251,6 +6292,14 @@ impl Renderer {
                     }
                 }
             }
+            // Before the sort: the orders of what is left have to run without a gap.
+            let limit = instance_limit(gpu.device);
+            if kept.jobs.len() > limit {
+                kept.jobs.truncate(limit);
+                if !std::mem::replace(&mut self.warned_instances, true) {
+                    log::warn!("{}", too_many_instances(limit));
+                }
+            }
             // Neighbours lie together where the order cannot show, so that the instances a view
             // sees form few runs. Copies in one place keep the order they were built in.
             let place = placer(&kept.jobs);
@@ -6614,6 +6663,19 @@ impl Renderer {
         !self.nears_far_plane && opaque.all(|draw| self.programs[draw.program].hides_sky)
     }
 
+    /// A frame with more instances than the device can hold in a buffer loses the last ones,
+    /// not the device.
+    fn cut_instances(&mut self, device: &Device) {
+        let limit = instance_limit(device);
+        if self.instance_data.len() > limit {
+            if !std::mem::replace(&mut self.warned_instances, true) {
+                log::warn!("{}", too_many_instances(limit));
+            }
+            self.instance_data.truncate(limit);
+            fit_instances(&mut self.draws, limit);
+        }
+    }
+
     fn draw_view(
         &self,
         pass: &mut FramePass<'_, '_>,
@@ -6652,6 +6714,9 @@ impl Renderer {
         } else {
             instances
         };
+        if draw.count == 0 {
+            return false;
+        }
         let (model, mesh, primitive, variant, level, mirrored) = draw.key;
         let part = &self.models[&model].1.meshes[mesh].primitives[primitive];
         let program = &self.programs[part.program];
@@ -9072,13 +9137,39 @@ fn batch_filtered(
     Some((first, end - first))
 }
 
+/// How many instances one buffer of this device can hold.
+fn instance_limit(device: &Device) -> usize {
+    (device.limits().max_buffer_size / size_of::<Instance>() as u64) as usize
+}
+
+fn too_many_instances(limit: usize) -> String {
+    format!(
+        "a frame needs more than the {limit} instances this device can hold: the rest is not drawn"
+    )
+}
+
+/// Cuts the draws of a frame down to the first `limit` instances. A cut draw may draw nothing.
+fn fit_instances(draws: &mut [Draw], limit: usize) {
+    let limit = u32::try_from(limit).unwrap_or(u32::MAX);
+    for draw in draws {
+        if draw.scatter.is_none() && !draw.static_instance {
+            draw.count = draw.count.min(limit.saturating_sub(draw.instance));
+            if draw.count == 0 {
+                draw.instance = 0;
+            }
+        }
+    }
+}
+
+/// Writes the instances, of which those past the limit of the device are left out.
 fn upload_instances(gpu: &GpuCx<'_>, instances: &mut Buffer, data: &[Instance]) -> usize {
-    let bytes = bytemuck::cast_slice(data);
+    let limit = gpu.device.limits().max_buffer_size;
+    let bytes = bytemuck::cast_slice(&data[..data.len().min(instance_limit(gpu.device))]);
     if bytes.len() as u64 > instances.size() {
         *instances = buffer(
             gpu.device,
             "instances",
-            (bytes.len() as u64).next_power_of_two(),
+            (bytes.len() as u64).next_power_of_two().min(limit),
             BufferUsages::VERTEX,
         );
     }
@@ -9703,6 +9794,10 @@ pub(crate) mod shared_texture_tests {
     };
 
     pub(crate) fn device() -> Result<(wgpu::Device, wgpu::Queue), Error> {
+        device_with(wgpu::Limits::downlevel_defaults())
+    }
+
+    fn device_with(required_limits: wgpu::Limits) -> Result<(wgpu::Device, wgpu::Queue), Error> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         descriptor.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(descriptor);
@@ -9712,7 +9807,7 @@ pub(crate) mod shared_texture_tests {
         }))?;
         Ok(pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
-                required_limits: wgpu::Limits::downlevel_defaults(),
+                required_limits,
                 ..Default::default()
             },
         ))?)
@@ -9928,6 +10023,154 @@ pub(crate) mod shared_texture_tests {
             assert_eq!(renderer.frame_stats().static_resolved, expected, "{ms} ms");
         }
         Ok(())
+    }
+
+    #[test]
+    fn instances_past_the_device_limit_are_left_out() -> Result<(), Error> {
+        let limit = 256 << 10;
+        let (device, queue) = device_with(wgpu::Limits {
+            max_buffer_size: limit,
+            ..wgpu::Limits::downlevel_defaults()
+        })?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut instances = buffer(&device, "small", 1024, BufferUsages::VERTEX);
+        let instance = Instance::new(
+            Mat4::IDENTITY,
+            None,
+            crate::Look::default().payload(),
+            [0; 3],
+        );
+        let count = limit as usize / size_of::<Instance>() + 1;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let uploaded = upload_instances(&gpu, &mut instances, &vec![instance; count]);
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(uploaded, (count - 1) * size_of::<Instance>());
+        Ok(())
+    }
+
+    /// Large enough for the renderer's own buffers.
+    const SMALL_BUFFER: u64 = 1 << 20;
+
+    #[test]
+    fn a_static_world_past_the_device_limit_keeps_its_first_instances() -> Result<(), Error> {
+        let (device, queue) = device_with(wgpu::Limits {
+            max_buffer_size: SMALL_BUFFER,
+            ..wgpu::Limits::downlevel_defaults()
+        })?;
+        let gpu = GpuCx::new(&device, &queue);
+        let limit = instance_limit(&device);
+        // The last one is drawn first, because its model has the smaller number.
+        let [last, many] = [ModelId(0x5000), ModelId(0x5001)];
+        let mut setup = RenderSetup::default();
+        setup.register_model(last, quad());
+        setup.register_model(many, quad());
+        let desc = StaticWorldDesc {
+            meshes: (0..=limit)
+                .map(|i| {
+                    let id = if i + 1 < limit { many } else { last };
+                    (id, glam::Affine3A::IDENTITY, crate::Look::default())
+                })
+                .collect(),
+        };
+        let mut scene = Scene::default();
+        scene.set_world(setup.build_static_world(&desc));
+        let mut renderer = Renderer::new(&gpu, TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        // Its detail is remembered by the place it was submitted in.
+        let part = &mut renderer.models.map.get_mut(&last.0).unwrap().1.meshes[0].primitives[0];
+        part.levels = vec![crate::lod::Level {
+            indices: 0..part.count,
+            error: 0.,
+        }];
+        draw_test_view(&gpu, &mut renderer, &scene)?;
+        let mut orders: Vec<_> = (renderer.world_jobs.jobs.iter())
+            .map(|job| job.order)
+            .collect();
+        orders.sort_unstable();
+        assert!(orders.into_iter().eq(0..limit));
+        Ok(())
+    }
+
+    #[test]
+    fn motion_past_the_device_limit_is_left_out() -> Result<(), Error> {
+        let (device, queue) = device_with(wgpu::Limits {
+            max_buffer_size: SMALL_BUFFER,
+            ..wgpu::Limits::downlevel_defaults()
+        })?;
+        let gpu = GpuCx::new(&device, &queue);
+        let id = ModelId(0x5000);
+        let mut setup = RenderSetup::default();
+        setup.register_model(id, quad());
+        let mut renderer = Renderer::new(&gpu, TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+        renderer.set_camera_effects(blurred());
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // More than fit in a power of two, and then more than fit at all.
+        for (count, step) in [
+            (4_200, 0.),
+            (4_200, 0.1),
+            (instance_limit(&device), 0.2),
+            (instance_limit(&device), 0.3),
+        ] {
+            let mut scene = Scene::default();
+            for _ in 0..count {
+                scene.mesh(
+                    id,
+                    glam::Affine3A::from_translation(glam::Vec3::X * step),
+                    &crate::Look::default(),
+                );
+            }
+            draw_test_view(&gpu, &mut renderer, &scene)?;
+        }
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "{error:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_host_that_never_asks_keeps_one_failure_for_each_model() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let setup = RenderSetup::default();
+        let mut renderer = Renderer::new(&gpu, TextureFormat::Rgba8Unorm, Preset::High, &setup)?;
+        for revision in 1..=3 {
+            let failed = Err(Error::from("broken"));
+            renderer.end_upload(ModelId(1), revision, failed);
+        }
+        renderer.end_upload(ModelId(2), 1, Err(Error::from("broken too")));
+        let kept: Vec<_> = (renderer.take_failed_uploads())
+            .map(|(id, revision, _)| (id.0, revision))
+            .collect();
+        assert_eq!(kept, [(1, 3), (2, 1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_draw_past_the_last_instance_is_cut() {
+        let draw = |instance, count, static_instance| Draw {
+            scatter: None,
+            key: (0, 0, 0, None, 0, false),
+            program: 0,
+            pipeline: 0,
+            nearest_wins: false,
+            phase: MaterialPhase::Opaque,
+            queue: 0,
+            depth: 0.,
+            instance,
+            count,
+            static_instance,
+            order: 0,
+            view: 0,
+        };
+        let mut draws = [
+            draw(0, 4, false),
+            draw(4, 4, false),
+            draw(9, 4, false),
+            draw(9, 4, true),
+        ];
+        fit_instances(&mut draws, 6);
+        let cut = draws.map(|draw| (draw.instance, draw.count));
+        assert_eq!(cut, [(0, 4), (4, 2), (0, 0), (9, 4)]);
     }
 
     #[test]

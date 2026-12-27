@@ -45,6 +45,10 @@ pub(crate) fn smooth_normals(mesh: &Mesh) -> Vec<Vec<[i16; 2]>> {
         let mut indices = primitive.indices.iter();
         while let (Some(i), Some(j), Some(k)) = (indices.next(), indices.next(), indices.next()) {
             let corners = [i, j, k].map(|index| index as usize);
+            // A mesh built in code can name a vertex it does not have.
+            if corners.iter().any(|&index| index >= slots.len()) {
+                continue;
+            }
             let points = corners.map(|index| Vec3::from_array(primitive.vertices[index].position));
             let [a, b, c] = points;
             let Some(normal) = (b - a).cross(c - a).try_normalize() else {
@@ -119,6 +123,17 @@ mod tests {
             .iter()
             .map(|primitive| primitive.vertices.iter().map(encode).collect())
             .collect()
+    }
+
+    #[test]
+    fn a_triangle_past_the_vertices_is_left_out() {
+        let mut mesh = crate::primitives::quad().meshes.remove(0);
+        let whole = smooth_normals(&mesh);
+        let amper_assets::Indices::U16(indices) = &mut mesh.primitives[0].indices else {
+            unreachable!()
+        };
+        indices.extend([0, 1, 4]);
+        assert_eq!(smooth_normals(&mesh), whole);
     }
 
     #[test]

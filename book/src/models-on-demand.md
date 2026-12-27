@@ -23,7 +23,7 @@ A model published again before that is done goes in one piece from then on, unti
 that changes every few frames small.
 
 A texture that the device cannot take counts with the size it has after its conversion, in browsers too. A model you
-ask for that finds no room in a frame goes first in the next one, so what the scene uploads cannot keep it waiting.
+ask for or draw that finds no room in a frame goes first in the next one, so other uploads cannot keep it waiting.
 
 Each vertex, normal and index buffer must fit the device’s buffer size limit. The index buffer
 includes the indices for all uploaded detail levels. If a buffer is too large, the model fails to upload.
@@ -42,8 +42,10 @@ if ready == total { self.start_match(); }
 ```
 
 It uploads them ahead and also gives the loading bar its numbers. A model that fails counts as ready, so it cannot
-hold the match back. An uploaded model is never held back by the budget. To upload everything in the frame
-that first draws it instead, with the pause that causes, call `cx.render.set_upload_budget(usize::MAX)`.
+hold the match back. `cx.render.upload_error(cx.assets, id)` says why a loaded model could not be uploaded, and
+`cx.assets.error(id)` why it did not load, so you can show something in its place. An uploaded model is never held back
+by the budget. To upload everything in the frame that first draws it instead, with the pause that causes, call
+`cx.render.set_upload_budget(usize::MAX)`.
 
 These upload at once, whatever their size. For a moment that takes memory for about three copies of the model (a
 calculated figure), so prepare large ones on the loading screen:
