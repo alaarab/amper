@@ -15,6 +15,9 @@ change a JSON key.
   the next `guest` call.
 - Two running copies of a game share one guest, and a copy with an ended session no longer deletes the newer session of
   the other. A full or read-only disk no longer fails a resume.
+- A player learns that the match finished even if the last datagram is lost, comes late or was never sent, and also after
+  a reconnect. For this the server sends 8 datagrams of 8 bytes to each client in the first second after the end, if the
+  game sets the `finished` flag. Older clients ignore them.
 - A seat that a bot hands back no longer repeats the player's input from before the bot.
 
 ## [0.3.29] - 2026-12-26

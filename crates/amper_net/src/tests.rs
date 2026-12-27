@@ -30,6 +30,7 @@ use amper_core::{
 };
 use std::{cell::RefCell, collections::VecDeque, num::NonZeroU8, rc::Rc, time::Duration};
 
+mod ending;
 mod host;
 
 type Actor = (u32, i32);

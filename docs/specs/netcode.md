@@ -734,6 +734,10 @@ loop:
   final frame without dropping the player,
   and serve any newly admitted connection the final view with a fresh event sequence. The schedule tick
   keeps counting and spectator sources are still served, so a delayed replica plays out its tail. `next_snapshot_tick` is the snapshot phase.
+- **The end reaches every client.** A keyframe has no flags. If the game set `finished`, tail steps therefore repeat
+  the flags once the client has acknowledged the final view: eight 8-byte datagrams, 100 ms apart, with the sequence of
+  that view. A client takes the flags from a datagram whose view it already holds as its newest. An older client counts
+  a duplicate and ignores it.
 - **Stalled frames are not silence.** The client session leaves its transport a keepalive (`set_keepalive`): an
   input packet with the newest ack, one neutral held input at a tick the server has already stepped, no presses
   or requests. The transport sends it once the game has sent no datagram for 250 ms and every 250 ms after, so a

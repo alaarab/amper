@@ -567,6 +567,14 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
         let prefix = SnapshotPrefix::read(&mut BitReader::new(bytes), self.config.protocol)?;
         if self.baselines.get(prefix.seq).is_some() {
             self.counters.duplicates += 1;
+            // The view can have come on the keyframe stream, which carries no flags.
+            if self
+                .baselines
+                .newest()
+                .is_some_and(|entry| entry.seq == prefix.seq)
+            {
+                self.flags = prefix.flags;
+            }
             return Ok(());
         }
         let latest = self.baselines.newest().map(|entry| (entry.seq, entry.tick));

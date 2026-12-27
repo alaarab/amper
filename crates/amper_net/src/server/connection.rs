@@ -5,7 +5,7 @@ use crate::{
     client::input::InputPacket,
     event_ring::{EVENT_BUDGET, EventRing, Sequenced, write_overflow},
     frame::{Cue, Entity, read_keyframe_into, read_snapshot_into, write_keyframe},
-    header::{Echo, KEYFRAME_REPLACE, SnapshotHeader, SpectatorFeedback, newer},
+    header::{Echo, KEYFRAME_REPLACE, SnapshotFlags, SnapshotHeader, SpectatorFeedback, newer},
     priority::{MAX_PENDING_CUES, Priority, SnapshotFull, SnapshotWork},
     replicate::{Decoded, Replicate, ReplicatedEvent, SessionConfig, Source, View},
     slots::{Assignment, QPos, normalize},
@@ -20,6 +20,10 @@ use amper_core::{
 use std::{io::Write, time::Duration};
 
 const ACK_TIMEOUT: Duration = Duration::from_secs(1);
+/// How often a client that has the final view is told that the match finished. Nothing it sends
+/// back shows that it knows, so this is a fixed number, against lost datagrams.
+const FINISHED_NOTICES: u8 = 8;
+const FINISHED_NOTICE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Why the match closed a connection it was serving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +182,8 @@ pub(super) struct Peer {
     input_seen: u64,
     pub released: bool,
     pub terminal: bool,
+    finished_notices: u8,
+    last_finished_notice: Option<Duration>,
     pub camera: Option<QPos>,
     camera_seq: Option<u16>,
     last_ack_progress: Option<Duration>,
@@ -267,6 +273,8 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             input_seen: 0,
             released: false,
             terminal: false,
+            finished_notices: 0,
+            last_finished_notice: None,
             camera,
             camera_seq: None,
             last_ack_progress: None,
@@ -463,6 +471,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             }
             peer.keyframe = None;
         } else if terminal && peer.keyframe.is_none() {
+            self.finished_notice(transport, now, audience.flags(world), world.tick());
             return;
         }
         let stats = transport.stats(peer.conn);
@@ -653,6 +662,49 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
 
         self.drop_cues();
         self.send_keyframe(transport, now, tick, current, shadow);
+    }
+
+    /// The final keyframe has no room for flags, and the datagram that has them can be lost or
+    /// not sent at all. The client holds the final view by now, so it reads no more than the flags
+    /// of a datagram with that view's sequence.
+    fn finished_notice(
+        &mut self,
+        transport: &mut impl ServerTransport,
+        now: Duration,
+        flags: SnapshotFlags,
+        tick: Tick,
+    ) {
+        let Some(peer) = &mut self.peer else { return };
+        if !flags.finished
+            || peer.finished_notices == FINISHED_NOTICES
+            || peer
+                .last_finished_notice
+                .is_some_and(|last| now.saturating_sub(last) < FINISHED_NOTICE_INTERVAL)
+        {
+            return;
+        }
+        let seq = peer.next.wrapping_sub(1);
+        let header = SnapshotHeader {
+            seq,
+            base: seq.wrapping_sub(1),
+            flags,
+            tick,
+            margin: 0,
+            substituted: 0,
+            echo: None,
+        };
+        let mut bytes = [0; 16];
+        let mut w = BitWriter::new(&mut bytes);
+        if header
+            .write(&mut w, peer.config.protocol, tick.saturating_sub(1))
+            .is_ok()
+        {
+            peer.finished_notices += 1;
+            peer.last_finished_notice = Some(now);
+            if transport.send_datagram(peer.conn, w.finish()).is_err() {
+                self.counters.send_dropped += 1;
+            }
+        }
     }
 
     fn send_keyframe(
