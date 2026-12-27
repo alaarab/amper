@@ -18,12 +18,14 @@ pub(crate) struct Device {
 }
 
 impl Device {
+    /// Holds no session yet. A page has no use for a folder or an origin.
     pub fn new(_: PathBuf, _: String) -> Self {
         Self {
             waiting: Vec::new(),
         }
     }
 
+    /// The sessions that wait in this page.
     pub fn held(&self) -> Held {
         Held {
             tokens: self.waiting.clone(),
@@ -31,6 +33,7 @@ impl Device {
         }
     }
 
+    /// Lets `own` wait, except `new`. No other copy can come between.
     pub fn replace(
         &mut self,
         new: &Token,
@@ -48,11 +51,13 @@ impl Device {
         Ok(Replaced::Yes(moved))
     }
 
+    /// The service said that this session has ended.
     pub fn forget(&mut self, token: &Token) -> io::Result<()> {
         self.waiting.retain(|held| held != token);
         Ok(())
     }
 
+    /// The service said that this session is not a guest's, so it needs no waiting place.
     pub fn release(&mut self, token: &Token) -> io::Result<()> {
         self.forget(token)
     }

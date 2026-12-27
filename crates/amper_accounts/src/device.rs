@@ -36,6 +36,7 @@ pub(crate) struct Device {
 }
 
 impl Device {
+    /// The sessions for the service at `origin`, kept in `directory`.
     pub fn new(directory: PathBuf, origin: String) -> Self {
         Self { directory, origin }
     }

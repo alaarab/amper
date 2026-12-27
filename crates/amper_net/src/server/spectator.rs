@@ -187,6 +187,7 @@ pub(super) enum Audience<'a, R: Rules, P: Replicate<R>> {
 }
 
 impl<R: Rules, P: Replicate<R>> Audience<'_, R, P> {
+    /// What the game says about this snapshot, for a seat or for a spectator.
     pub fn flags(&self, world: &R) -> SnapshotFlags {
         match self {
             Self::Seat(replicator, seat) => replicator.flags(world, *seat),
