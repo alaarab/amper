@@ -2020,7 +2020,7 @@ mod tests {
     fn a_list_coasts_when_the_lift_comes_a_frame_after_the_last_move() {
         use TouchPhase::{Ended, Moved, Started};
         // How far the list goes on after the lift, with `rest` frames in which the finger stays.
-        let coasts = |rest: usize| {
+        let coasts = |rest: usize, aside: f32| {
             let mut phone = Phone::new(
                 r#"{"scroll":{"momentum":true,"style":{"size":["100%","100%"]},"children":[
                 {"box":{"id":"long","style":{"size":["100%",9000],"shrink":0}}}]}}"#,
@@ -2032,15 +2032,58 @@ mod tests {
             for _ in 0..rest {
                 phone.frame(&[]);
             }
-            phone.frame(&[(1, Ended, at(340.))]);
+            phone.frame(&[(1, Ended, at(340.) + Vec2::new(aside, 0.))]);
             let lifted = phone.at("long").y;
             for _ in 0..10 {
                 phone.frame(&[]);
             }
             lifted - phone.at("long").y
         };
-        assert_eq!(coasts(1), 0., "a finger that rests stops the list");
-        assert!(coasts(0) > 5., "the list stopped with the lift");
+        for aside in [0., 1.] {
+            assert_eq!(coasts(1, aside), 0., "a finger that rests stops the list");
+            assert!(coasts(0, aside) > 5., "the list stopped with the lift");
+        }
+    }
+
+    #[test]
+    fn a_list_coasts_when_the_mouse_lets_go_a_pixel_aside() {
+        use winit::event::{DeviceId, MouseButton};
+        for turn in [0, 90] {
+            let mut phone = Phone::new(&format!(
+                r#"{{"scroll":{{"momentum":true,"style":{{"size":[1000,1000],"rotate":{turn}}},"children":[
+                {{"box":{{"id":"long","style":{{"size":["100%",9000],"shrink":0}}}}}}]}}}}"#
+            ));
+            // Along the list, and across it.
+            let (along, across) = if turn == 0 {
+                (Vec2::Y, Vec2::X)
+            } else {
+                (Vec2::NEG_X, Vec2::Y)
+            };
+            let at = |along_by: f32| Vec2::splat(250.) - along * along_by;
+            let button = |state| WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                state,
+                button: MouseButton::Left,
+            };
+            let mut frame = |place: Vec2, event: Option<WindowEvent>| {
+                phone.input.queue_cursor(place);
+                if let Some(event) = event {
+                    phone.input.queue_window_event(&event);
+                }
+                phone.frame(&[]);
+                phone.at("long").y
+            };
+            frame(at(0.), Some(button(ElementState::Pressed)));
+            frame(at(30.), None);
+            frame(at(60.), None);
+            let end = at(60.) + across;
+            let lifted = frame(end, Some(button(ElementState::Released)));
+            let later = (0..10).fold(0., |_, _| frame(end, None));
+            assert!(
+                later < lifted - 5.,
+                "turned by {turn}: stopped at {later}, lifted at {lifted}"
+            );
+        }
     }
 
     #[test]

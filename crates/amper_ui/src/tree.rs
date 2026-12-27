@@ -4828,11 +4828,14 @@ impl Ui {
     pub(crate) fn input_at_lift(&mut self, event: UiInput) -> bool {
         let dragged = self
             .scroll_drag
-            .filter(|drag| {
-                drag.finger != Some(false) && self.pointer.map(UiInput::Pointer) == Some(event)
+            .filter(|drag| drag.finger != Some(false))
+            .and_then(|drag| Some((self.placed_node(drag.node)?, drag.y)))
+            .filter(|(list, y)| {
+                // Only the way along the list counts. The rest is rounding on a turned one.
+                matches!(event, UiInput::Pointer(point)
+                    if (list.rotation.inverse(point).y - y).abs() < 0.01)
             })
-            .and_then(|drag| self.placed_node(drag.node))
-            .map(|list| (list, self.instance(list).velocity));
+            .map(|(list, _)| (list, self.instance(list).velocity));
         let consumed = self.input(event);
         if let Some((list, velocity)) = dragged {
             self.screen_mut(list.screen).dom.instances[list.i].velocity = velocity;
