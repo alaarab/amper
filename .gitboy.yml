@@ -106,6 +106,14 @@ metal:
   script:
     - bash ci/metal-check.sh --run
 
+macos-client:
+  extends: .heavy
+  stage: hardware
+  tags: [macos]
+  resources: [xcode-build]
+  script:
+    - cargo build --locked -p amper_client --example hello_window --features net,intro
+
 game:
   extends: .heavy
   stage: downstream

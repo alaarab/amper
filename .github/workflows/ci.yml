@@ -101,7 +101,7 @@ jobs:
       - run: rustup toolchain install
       - run: cargo test --locked --no-fail-fast -p amper_update -p amper_save -p amper_crash
 
-  # The two phone jobs only lint. They link nothing, so they need no app, signing or device. Clippy also takes the
+  # Android also links the starter library. Neither job needs signing or a device. Clippy also takes the
   # engine crates that amper_client pulls in. `net` and `intro` are what a phone game turns on beside the defaults.
   android:
     runs-on: ubuntu-24.04
@@ -131,11 +131,15 @@ jobs:
             echo "CC_aarch64_linux_android=$tools/aarch64-linux-android26-clang"
             echo "CXX_aarch64_linux_android=$tools/aarch64-linux-android26-clang++"
             echo "AR_aarch64_linux_android=$tools/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$tools/aarch64-linux-android26-clang"
           } >> "$GITHUB_ENV"
       - run: cargo clippy --locked -p amper_client --lib --features net,intro --target aarch64-linux-android -- -D warnings
       # On its own, because an example brings the development dependencies and their features along.
       - name: Lint the starter that the export packages
         run: cargo clippy --locked -p amper_client --example hello_window_android --features intro --target aarch64-linux-android -- -D warnings
+
+      - name: Link the Android starter with networking
+        run: cargo build --locked -p amper_client --example hello_window_android --features net,intro --target aarch64-linux-android
 
   ios:
     runs-on: ubuntu-24.04
