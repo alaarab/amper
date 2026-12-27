@@ -172,8 +172,13 @@ fn model_cells(
             let material = p.material.and_then(|i| model.materials.get(i as usize));
             let mut indices = p.indices.iter();
             for _ in 0..p.indices.len() / 3 {
-                let vertices: [_; 3] =
-                    std::array::from_fn(|_| &p.vertices[indices.next().unwrap() as usize]);
+                let corners: [_; 3] =
+                    std::array::from_fn(|_| p.vertices.get(indices.next().unwrap() as usize));
+                // A mesh built in code can name a vertex it does not have.
+                let [Some(a), Some(b), Some(c)] = corners else {
+                    continue;
+                };
+                let vertices = [a, b, c];
                 let tri = vertices
                     .map(|v| (transform.transform_point3(Vec3::from(v.position)) - origin) / scale);
                 let mut color = [0xffffffff, 0];
@@ -576,6 +581,30 @@ fn half_uploaded(
     views::draw_test_view_of(&gpu, &mut renderer, &scene, &assets)?;
     assert_eq!(renderer.take_uploads().count(), 1);
     Ok(([before, after], released))
+}
+
+#[test]
+fn a_triangle_past_the_vertices_is_left_out() {
+    let mut model = crate::primitives::cuboid();
+    let cells = |model: &Model| {
+        let (mut cells, root) = (Cells::new(), Affine3A::from_scale(Vec3::splat(8.)));
+        model_cells(
+            &mut cells,
+            model,
+            root,
+            Vec3::splat(-16.),
+            1.,
+            Retained::default(),
+        );
+        cells
+    };
+    let whole = cells(&model);
+    let amper_assets::Indices::U16(indices) = &mut model.meshes[0].primitives[0].indices else {
+        unreachable!()
+    };
+    indices.extend([0, 1, u16::MAX]);
+    assert!(!whole.is_empty());
+    assert_eq!(cells(&model), whole);
 }
 
 #[test]
