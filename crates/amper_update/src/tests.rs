@@ -756,14 +756,44 @@ fn the_game_a_test_starts() {
     if std::env::var_os("AMPER_UPDATE_FAILED").is_some() {
         note("no update in this run");
     }
+    if let (Ok(copy), Some(release)) = (std::env::var(COPY), std::env::var_os(COPY_RELEASE)) {
+        // One of two open copies: plans, and applies when it is told to.
+        let remote = Release::new(release).manifest().unwrap();
+        let plan = plan(install, &remote).unwrap();
+        let step = |name: &str| exe.with_file_name(format!("{copy}.{name}"));
+        fs::write(step("planned"), "").unwrap();
+        wait_for(&step("apply"));
+        let result = match apply(install, &remote, &plan) {
+            Ok(()) => "applied".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        // Whole at once, since the test reads it as soon as it is there.
+        fs::write(step("part"), result).unwrap();
+        fs::rename(step("part"), step("result")).unwrap();
+        wait_for(&step("close"));
+    }
 }
 
-/// This test program stands in for the game, so both releases of it run. The new one has a byte
-/// more, which changes its hash and nothing else.
-#[test]
-fn the_real_recover_starts_the_right_program_and_never_twice() {
+const COPY: &str = "AMPER_TEST_COPY";
+const COPY_RELEASE: &str = "AMPER_TEST_COPY_RELEASE";
+
+/// Waits at most a minute for a file that another process writes.
+#[track_caller]
+fn wait_for(path: &Path) {
+    for _ in 0..6000 {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("{} never came", path.display());
+}
+
+/// Two releases with this test program as the game, so both run. The new one has a byte more,
+/// which changes its hash and nothing else.
+fn real_releases() -> [Dir; 2] {
     let game = fs::read(std::env::current_exe().unwrap()).unwrap();
-    let releases = ["1", "2"].map(|version| {
+    ["1", "2"].map(|version| {
         let dir = Dir::new();
         dir.write("files/z.pak", version);
         let mut program = game.clone();
@@ -772,26 +802,95 @@ fn the_real_recover_starts_the_right_program_and_never_twice() {
         let manifest = Manifest::scan(&dir.0.join("files"), version, |_| false).unwrap();
         fs::write(dir.0.join("manifest.json"), manifest.to_json()).unwrap();
         dir
+    })
+}
+
+fn game_command(install: &Dir, program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(install.0.join(program));
+    command.args([
+        "--exact",
+        "tests::the_game_a_test_starts",
+        "--test-threads=1",
+    ]);
+    command
+}
+
+/// Starts `program` and returns every start and result, once the last program has ended: all of
+/// them hold the pipe that this reads to its end.
+fn run_game(install: &Dir, program: &str) -> Vec<String> {
+    let mut command = game_command(install, program);
+    command.stdout(std::process::Stdio::piped());
+    start(&mut command).wait_with_output().unwrap();
+    let starts = install.read(STARTS);
+    fs::remove_file(install.0.join(STARTS)).unwrap();
+    starts.lines().map(str::to_owned).collect()
+}
+
+/// Two copies of the game are open and planned the same update. The first applies it. On Windows
+/// the new program then waits for both to close, and the second copy must not undo that.
+#[test]
+fn two_open_copies_end_up_with_the_update_the_first_one_applied() {
+    let releases = real_releases();
+    let v2 = Release::new(&releases[1].0);
+    let install = Dir::new();
+    update(&install.0, &releases[0].0).unwrap();
+    executable(&install.0.join(GAME));
+    let mut copies = ["first", "second"].map(|copy| {
+        let mut command = game_command(&install, GAME);
+        command
+            .env(COPY, copy)
+            .env(COPY_RELEASE, &releases[1].0)
+            .stdout(std::process::Stdio::null());
+        let child = start(&mut command);
+        wait_for(&install.0.join(format!("{copy}.planned")));
+        child
     });
+    let remote = v2.manifest().unwrap();
+    let plan = plan(&install.0, &remote).unwrap();
+    download(&install.0, &plan, &mut fetch_from(&v2), &mut |_| {}).unwrap();
+
+    let tell = |copy: &str| {
+        install.write(&format!("{copy}.apply"), "");
+        let result = format!("{copy}.result");
+        wait_for(&install.0.join(&result));
+        install.read(&result)
+    };
+    assert_eq!(tell("first"), "applied");
+    let waiting = install.0.join(format!("{GAME}{NEW_SUFFIX}"));
+    assert_eq!(waiting.exists(), cfg!(windows));
+    let refused = tell("second");
+    assert_ne!(refused, "applied");
+    assert_eq!(
+        refused.contains("close every copy"),
+        cfg!(windows),
+        "{refused}"
+    );
+    assert_eq!(waiting.exists(), cfg!(windows), "{refused}");
+    assert_eq!(install.read("z.pak"), "2", "{refused}");
+
+    for (copy, child) in ["first", "second"].into_iter().zip(&mut copies) {
+        install.write(&format!("{copy}.close"), "");
+        assert!(child.wait().unwrap().success(), "{copy}");
+    }
+    fs::remove_file(install.0.join(STARTS)).unwrap();
+    let starts = run_game(&install, GAME);
+    let new_name = format!("{GAME}{NEW_SUFFIX}");
+    if cfg!(windows) {
+        assert_eq!(starts, [GAME, new_name.as_str(), GAME, "Ok(Nothing)"]);
+    } else {
+        assert_eq!(starts, [GAME, "Ok(Nothing)"]);
+    }
+    let size = |dir: PathBuf| fs::metadata(dir.join(GAME)).unwrap().len();
+    assert_eq!(size(install.0.clone()), size(releases[1].0.join("files")));
+    assert_eq!(install.read("z.pak"), "2");
+}
+
+#[test]
+fn the_real_recover_starts_the_right_program_and_never_twice() {
+    let releases = real_releases();
     let v2 = Release::new(&releases[1].0);
     let waiting_name = format!("{GAME}{NEW_SUFFIX}");
     let waiting_name = waiting_name.as_str();
-    // Starts `program` and returns every start and result, once the last program has ended: all
-    // of them hold the pipe that this reads to its end.
-    let run = |install: &Dir, program: &str| {
-        let mut command = std::process::Command::new(install.0.join(program));
-        command
-            .args([
-                "--exact",
-                "tests::the_game_a_test_starts",
-                "--test-threads=1",
-            ])
-            .stdout(std::process::Stdio::piped());
-        start(&mut command).wait_with_output().unwrap();
-        let starts = install.read(STARTS);
-        fs::remove_file(install.0.join(STARTS)).unwrap();
-        starts.lines().map(str::to_owned).collect::<Vec<_>>()
-    };
     let waiting = || {
         let install = Dir::new();
         update(&install.0, &releases[0].0).unwrap();
@@ -805,11 +904,13 @@ fn the_real_recover_starts_the_right_program_and_never_twice() {
         install
     };
     let size = |install: &Dir| fs::metadata(install.0.join(GAME)).unwrap().len();
-    let new_size = game.len() as u64 + 1;
+    let new_size = fs::metadata(releases[1].0.join("files").join(GAME))
+        .unwrap()
+        .len();
 
     // The old game starts, hands over, and the new one ends up running under its own name.
     let install = waiting();
-    let starts = run(&install, GAME);
+    let starts = run_game(&install, GAME);
     assert_eq!(starts, [GAME, waiting_name, GAME, "Ok(Nothing)"]);
     assert_eq!(
         (install.read("z.pak").as_str(), size(&install)),
@@ -818,13 +919,13 @@ fn the_real_recover_starts_the_right_program_and_never_twice() {
 
     // A waiting program without a journal only starts the game.
     fs::copy(install.0.join(GAME), install.0.join(waiting_name)).unwrap();
-    let starts = run(&install, waiting_name);
+    let starts = run_game(&install, waiting_name);
     assert_eq!(starts, [waiting_name, GAME, "Ok(Nothing)"]);
 
     // The hand-over fails: the old release comes back, and it is what starts.
     let install = waiting();
     install.write("z.pak", "damaged");
-    let starts = run(&install, waiting_name);
+    let starts = run_game(&install, waiting_name);
     let refuses = "no update in this run";
     assert_eq!(starts, [waiting_name, GAME, "Ok(Nothing)", refuses]);
     assert_eq!(
@@ -844,7 +945,7 @@ fn the_real_recover_starts_the_right_program_and_never_twice() {
     swap.place(&install.0, &mut || Ok(())).unwrap();
     let last = install.0.join("z.pak");
     fs::rename(install.0.join("z.pak.update-old"), last).unwrap();
-    let starts = run(&install, GAME);
+    let starts = run_game(&install, GAME);
     assert_eq!(starts, [GAME, GAME, "Ok(Nothing)"]);
     assert_eq!(size(&install), new_size - 1);
 }
