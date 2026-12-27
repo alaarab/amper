@@ -2408,6 +2408,11 @@ impl Ui {
             blocked,
             reduced,
         });
+        if duration > 0. && blocked {
+            // The transition can be over before the next frame hands these on.
+            self.access_requests
+                .retain(|request| request.action == accesskit::Action::Focus);
+        }
         if duration > 0. && (blocked || exit) {
             self.end_press();
             self.hover = None;

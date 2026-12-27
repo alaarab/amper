@@ -159,6 +159,7 @@ impl Ui {
     fn receive_accessibility(&mut self, requests: impl Iterator<Item = ActionRequest>) {
         // Hosts without MenuActions still get focus and changes on the next frame.
         self.dispatch_accessibility();
+        let blocked = self.blocked();
         for request in requests.take(super::MAX_ACTIONS) {
             if request.target_node.0 >= 1 << 63
                 || (cfg!(target_arch = "wasm32") && request.action == Action::Focus)
@@ -166,7 +167,10 @@ impl Ui {
                 self.accessibility_action(request);
                 continue;
             }
-            self.access_requests.push(request);
+            // It would come through once the transition is over.
+            if !blocked || request.action == Action::Focus {
+                self.access_requests.push(request);
+            }
         }
     }
     /// Whether a pointer press moved the focus to `focus`. The browser's keyboard then stays
@@ -1422,6 +1426,55 @@ mod tests {
         };
         assert_eq!(fired(0.5), (false, 0, Some(0.)));
         assert_eq!(fired(1.1), (true, 2, Some(0.05)));
+    }
+
+    #[test]
+    fn nothing_waits_for_a_blocking_transition_to_end() {
+        let mut ui = Ui::default();
+        let volume = ui.model().declare("volume", crate::Kind::Float);
+        let [menu, news] = [
+            r#"{"screen":"menu","layer":"menu","enter":{"duration":1,"fade":true},"root":{"slider":{"id":"volume","bind":"volume","style":{"size":[200,40]}}}}"#,
+            r#"{"screen":"news","layer":"toast","enter":{"duration":1,"fade":true},"root":{"box":{}}}"#,
+        ]
+        .map(|doc| {
+            ui.load_screen(&DataPath::from_bytes("menu.json", doc.as_bytes(), 0))
+                .unwrap()
+        });
+        ui.push(menu);
+        let target_node = id(ui.node(menu, "volume").unwrap());
+        let increment = || {
+            std::iter::once(ActionRequest {
+                target_tree: TreeId::ROOT,
+                target_node,
+                action: Action::Increment,
+                data: None,
+            })
+        };
+        let at = |ui: &mut Ui, now: f64| {
+            let time = amper_client_core::FrameTime {
+                now,
+                ..Default::default()
+            };
+            ui.update(time, &NoRigs, glam::Mat4::IDENTITY);
+            ui.layout([1280, 720]);
+        };
+        // Received in the last blocked frame.
+        at(&mut ui, 0.9);
+        ui.receive_accessibility(increment());
+        at(&mut ui, 1.1);
+        ui.dispatch_accessibility();
+        assert_eq!(ui.model().f32(volume), Some(0.));
+
+        // Received before a transition that is over by the next frame.
+        ui.receive_accessibility(increment());
+        ui.push(news);
+        at(&mut ui, 2.5);
+        ui.dispatch_accessibility();
+        assert_eq!(ui.model().f32(volume), Some(0.));
+
+        ui.receive_accessibility(increment());
+        ui.dispatch_accessibility();
+        assert_eq!(ui.model().f32(volume), Some(0.05));
     }
 
     struct NoRigs;
