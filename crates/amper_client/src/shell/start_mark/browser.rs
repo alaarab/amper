@@ -77,7 +77,14 @@ pub(super) async fn open(key: &str) -> (Vec<String>, Option<Mark>) {
     };
     let prefix = format!("{key}.start.");
     let mut left = names(&prefix);
-    let mut found = Vec::new();
+    let name = format!("{prefix}{:016x}", js_sys::Math::random().to_bits());
+    let mark = hold(&locks, &name).await.map(|release| Mark {
+        name,
+        text: String::new(),
+        kept: 0,
+        release,
+    });
+    let mut dead = Vec::new();
     for retry in 0..=RETRIES {
         if left.is_empty() {
             break;
@@ -88,26 +95,20 @@ pub(super) async fn open(key: &str) -> (Vec<String>, Option<Mark>) {
         let Some(held) = held(&locks).await else {
             break;
         };
-        left.retain(|name| {
-            if held.contains(name) {
-                return true;
-            }
-            if let Some(storage) = storage()
-                && let Ok(Some(text)) = storage.get_item(name)
-                && storage.remove_item(name).is_ok()
-            {
-                found.push(text);
-            }
-            false
-        });
+        let (running, gone) = left.into_iter().partition(|name| held.contains(name));
+        left = running;
+        dead.extend::<Vec<_>>(gone);
     }
-    let name = format!("{prefix}{:016x}", js_sys::Math::random().to_bits());
-    let mark = hold(&locks, &name).await.map(|release| Mark {
-        name,
-        text: String::new(),
-        kept: 0,
-        release,
-    });
+    // Taken only now: a page closed while it waited would lose them.
+    let mut found = Vec::new();
+    for name in dead {
+        if let Some(storage) = storage()
+            && let Ok(Some(text)) = storage.get_item(&name)
+            && storage.remove_item(&name).is_ok()
+        {
+            found.push(text);
+        }
+    }
     (found, mark)
 }
 

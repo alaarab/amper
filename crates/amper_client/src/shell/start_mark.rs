@@ -172,10 +172,14 @@ impl Start {
     #[cfg(target_arch = "wasm32")]
     pub async fn begin(start: &std::cell::RefCell<Self>) {
         let key = start.borrow().key;
-        let (found, mark) = store::open(key).await;
+        let (found, mut mark) = store::open(key).await;
         let mut start = start.borrow_mut();
         start.look_back(&found);
-        // The page can have ended the start in the meantime.
+        if !start.failed.is_empty() {
+            // Also for a page that is hidden or was closed in the meantime.
+            let failed = line(&start.failed);
+            store::write(&mut mark, key, &failed, failed.len() as u64);
+        }
         if !start.over {
             start.mark = mark;
             let base = start.base();

@@ -1276,8 +1276,30 @@ check("start-mark", async () => {
     await evaluate(`window.__releaseMark?.();
       for (const name of ["", ".drawn", ".bak", ".start.dead", ".start.live"]) localStorage.removeItem("${key}" + name);`);
   }
+  // A tab that is opened after a crash and closed before anyone looks at it keeps what is known.
+  const unseen = await send("Target.createTarget", { url: "about:blank" }, undefined);
+  let open = true;
+  try {
+    const { sessionId } = await send("Target.attachToTarget", { targetId: unseen.targetId, flatten: true }, undefined);
+    await send("Target.activateTarget", { targetId }, undefined);
+    await evaluate(`localStorage.setItem("${key}.start.dead", '[]\\n[{"preset":"high","quality":{},"render_scale":null}]\\n')`);
+    await send("Page.navigate", { url: `${origin}/index.html` }, sessionId);
+    await until("the hidden tab has read the mark", marks, (names) => !names.includes(`${key}.start.dead`), 90000);
+    const { result } = await send("Runtime.evaluate", { expression: "document.visibilityState", returnByValue: true }, sessionId);
+    expect(result.value === "hidden", `the tab was ${result.value}`);
+    await send("Page.close", {}, sessionId);
+    open = false;
+    await sleep(1000);
+    const texts = await evaluate(`Object.entries(localStorage).filter(([name]) => name.startsWith("${key}.start.")).map(([, text]) => text)`);
+    expect(texts.length === 1 && texts[0].includes('"high"') && texts[0].trim().split("\n").length === 1,
+      `the hidden tab left ${JSON.stringify(texts)}`);
+  } finally {
+    if (open) await send("Target.closeTarget", { targetId: unseen.targetId }, undefined);
+    await send("Target.activateTarget", { targetId }, undefined);
+    await evaluate(`for (const name of Object.keys(localStorage)) if (name.startsWith("${key}.")) localStorage.removeItem(name);`);
+  }
   await nextFrame("this page draws again");
-  return "a start after one without a picture falls back to low quality, and leaves the mark of a running tab alone";
+  return "a start after one without a picture falls back to low quality, leaves the mark of a running tab alone, and a hidden tab passes on what it read";
 });
 
 /**
