@@ -43,6 +43,8 @@ change a JSON key.
 - On an iPad, a keyboard that was put away before the player turned the device takes no room after it.
 - While a phone game is in the background, its voices and music stand still also where the sound device plays on. A line
   of speech could end unheard there.
+- `Audio::music(None, 0.0)` also ends the outgoing track of a crossfade and a fade to silence. Either played on until its
+  own fade was over.
 
 ## [0.3.29] - 2026-12-26
 
