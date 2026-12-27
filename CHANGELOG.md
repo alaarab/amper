@@ -32,6 +32,8 @@ change a JSON key.
   used to return an error for every later choice.
 - A saved dead zone out of range, as after an edit of the settings file by the player, no longer resets all bindings.
   Only the dead zones go back to the defaults.
+- A save's menu copy that was damaged and still readable no longer shows a wrong title or time. The menu then reads the
+  save itself. Saves and menu copies of older versions work as before.
 
 ## [0.3.29] - 2026-12-26
 

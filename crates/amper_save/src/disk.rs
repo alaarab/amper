@@ -22,6 +22,14 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
 /// Bytes at the start of a save that hold its whole checksum in either [`Format`].
 const HEAD: u64 = 512;
 
+/// In the form a [`Card`] ends with, lowercase hex.
+fn checksum(card: &[u8]) -> Vec<u8> {
+    let sum: [u8; 32] = Sha256::digest(card).into();
+    sum.iter()
+        .flat_map(|b| format!("{b:02x}").into_bytes())
+        .collect()
+}
+
 /// The menu copy of a save's metadata, and what tells whether it still belongs to the save.
 #[derive(Serialize, Deserialize)]
 struct Card<M> {
@@ -108,7 +116,14 @@ impl Slots {
         Ok(names)
     }
     fn card(path: &Path) -> io::Result<Metadata> {
-        let card: Card<Metadata> = serde_json::from_slice(&read(&path.with_extension("card"))?)?;
+        let text = read(&path.with_extension("card"))?;
+        // The second line has the first one's checksum. Versions up to 0.3.29 wrote one line.
+        let mut lines = text.splitn(2, |byte| *byte == b'\n');
+        let line = lines.next().unwrap_or_default();
+        if lines.next().is_some_and(|sum| sum != checksum(line)) {
+            return Err(invalid("the menu copy is damaged"));
+        }
+        let card: Card<Metadata> = serde_json::from_slice(line)?;
         let file = File::open(path)?;
         let bytes = file.metadata()?.len();
         let mut head = Vec::new();
@@ -129,6 +144,8 @@ impl Slots {
         })?;
         let mut file = tempfile::NamedTempFile::new_in(&self.0)?;
         file.write_all(&card)?;
+        file.write_all(b"\n")?;
+        file.write_all(&checksum(&card))?;
         file.persist(path.with_extension("card"))?;
         Ok(())
     }
