@@ -82,11 +82,21 @@ match amper_update::recover(&install) {
 A release can replace an installed file with a directory. For example, when `maps` becomes
 `maps/one`, the updater saves the original file until it can finish the swap or restore it.
 
+The other way round, a file can replace a directory. Files that a player put into that directory are then moved to `<name>.update-kept` beside it, for example `maps.update-kept`. The updater never deletes them. The log says where they are.
+
+A file that the new release no longer lists is deleted. If that fails, for example because another copy of the game has it open, the update still counts and the file stays.
+
+On Linux and macOS, programs and scripts in a release can be started after the update. The updater knows them by their first bytes (ELF, Mach-O or `#!`), because the manifest does not say which files are programs.
+
+Keep the name of the game's program from release to release. `apply` refuses a release that drops the program that runs. In an install without an applied manifest, such as one copied from an archive, it can only guess: it refuses when no program of the release is beside the one that runs. If another program of the release is there, it cannot tell the game from a launcher and goes on.
+
 Windows cannot replace a program that runs. There `apply` leaves the new one beside it as `<name>.update-new`, and the old program and manifest stay until the game restarts:
 
 1. `relaunch`, or `recover` at the next start, starts the new program under its waiting name. The old one exits.
 2. `recover` in the new program waits up to a minute for the old one to close, takes its name and starts it with the same arguments.
 3. If that fails, for example because a second copy of the game stays open, the old release comes back and starts. `apply` then refuses in that run, so a game that relaunches by itself does not go round in circles. A new program that never gets that far is tried once more at the next start, and then the old release comes back. `plan` then finds nothing to do for that release for a day, so the player keeps playing the old one. A newer release is offered as usual.
+
+If a second copy of the game calls `apply` for a release that already waits, it gets an error and the update stays ready. Ask the player to close every copy and start the game again.
 
 **Every game that updates itself has to make this call.** `plan` logs a warning once when the program that runs is part of the install and never called `recover`.
 

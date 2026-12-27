@@ -173,14 +173,23 @@ impl Inbox {
         destination: Option<&Destination>,
         expected: Option<&str>,
     ) -> io::Result<()> {
-        if !self.pending()?.contains(&path.to_owned()) {
+        // One folder can have several names: Windows has a short and a long one.
+        let same = |found: &PathBuf| {
+            found.file_name() == path.file_name()
+                && path
+                    .parent()
+                    .and_then(|dir| dir.canonicalize().ok())
+                    .is_some_and(|dir| dir == self.root)
+        };
+        if !self.pending()?.iter().any(same) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         match choice {
             Choice::Later => Ok(()),
+            // The trace first: if it cannot go, the report is still there to ask about.
             Choice::Delete => {
-                fs::remove_file(path)?;
-                remove_trace(path)
+                remove_trace(path)?;
+                fs::remove_file(path)
             }
             Choice::Send => {
                 if path.metadata()?.len() > LIMIT {
@@ -193,8 +202,8 @@ impl Inbox {
                     return Err(io::Error::other("report changed, review again"));
                 }
                 let name = path.file_name().unwrap().to_string_lossy();
-                fs::rename(path, dir.join(format!("{digest}_{name}")))?;
-                remove_trace(path)
+                remove_trace(path)?;
+                fs::rename(path, dir.join(format!("{digest}_{name}")))
             }
         }
     }

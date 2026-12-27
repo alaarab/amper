@@ -123,6 +123,9 @@ pub const STAGING_DIR: &str = "update-staging";
 pub const NEW_SUFFIX: &str = ".update-new";
 /// Suffix of a replaced file kept until the next start.
 pub const OLD_SUFFIX: &str = ".update-old";
+/// Suffix of a directory with the player's own files, after a release put a file in its place.
+/// The updater never deletes it.
+pub const KEPT_SUFFIX: &str = ".update-kept";
 /// The largest manifest a client accepts.
 pub const MAX_MANIFEST: u64 = 4 << 20;
 /// The largest file a manifest may list.

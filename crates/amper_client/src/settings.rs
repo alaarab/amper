@@ -662,20 +662,25 @@ impl Default for InputSettings {
 
 impl InputSettings {
     pub(crate) fn apply(&self, input: &mut Input) -> Vec<BindingWarning> {
-        if let Some(overrides) = &self.overrides {
-            match input.load_settings(|| Ok(Some(overrides.clone()))) {
-                Ok(warnings) => {
-                    for warning in &warnings {
-                        crate::shell::warn(&format!(
-                            "dropped saved binding {} for {}: {}",
-                            warning.binding.control, warning.action, warning.conflict
-                        ));
+        if let Some(mut overrides) = self.overrides.clone() {
+            loop {
+                match input.load_settings(|| Ok(Some(overrides.clone()))) {
+                    Ok(warnings) => {
+                        for warning in &warnings {
+                            crate::shell::warn(&format!(
+                                "dropped saved binding {} for {}: {}",
+                                warning.binding.control, warning.action, warning.conflict
+                            ));
+                        }
+                        return warnings;
                     }
-                    return warnings;
+                    Err(error) => log::warn!("could not apply saved input settings: {error}"),
                 }
-                Err(error) => log::warn!("could not apply saved input settings: {error}"),
+                // Dead zones out of range must not cost the player the bindings.
+                if overrides.deadzones.take().is_none() {
+                    return Vec::new();
+                }
             }
-            return Vec::new();
         }
         // The original settings format stores individual replacement slots.
         for entry in &self.bindings {
@@ -2249,6 +2254,33 @@ mod tests {
         let restored = Settings::parse(&serde_json::to_string(&settings)?)?;
         input.load_actions(&actions)?;
         restored.input.apply(&mut input);
+        assert_eq!(input.bindings(input.action("cast")), Some([].as_slice()));
+        assert_eq!(input.deadzones(), zones);
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_dead_zone_out_of_range_costs_no_bindings() -> Result<(), Error> {
+        let actions = DataPath::from_bytes(
+            "actions.json",
+            &br#"{"contexts":{"match":{"actions":{"cast":{"kind":"button","bindings":[
+                {"device":"keyboard_mouse","control":"KeyA"}
+            ]}}}}}"#[..],
+            0,
+        );
+        let mut input = Input::default();
+        input.load_actions(&actions)?;
+        let zones = input.deadzones();
+        let mut bad = zones;
+        (bad.right_stick.inner, bad.right_stick.outer) = (0.9, 0.5);
+        let settings = InputSettings {
+            overrides: Some(BindingSettings {
+                bindings: [("cast".to_owned(), Vec::new())].into_iter().collect(),
+                deadzones: Some(bad),
+            }),
+            ..Default::default()
+        };
+        settings.apply(&mut input);
         assert_eq!(input.bindings(input.action("cast")), Some([].as_slice()));
         assert_eq!(input.deadzones(), zones);
         Ok(())

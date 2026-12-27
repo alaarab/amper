@@ -30,6 +30,21 @@ fn forced_crash() {
     assert!(report.contains("reports::forced_failure"), "{report}");
     fs::remove_dir_all(dir).unwrap();
 }
+/// Windows ends a program that calls Rust's own abort at once, without asking a handler. An abort
+/// in C or C++ code goes through one, as Rust's does elsewhere.
+fn native_code_aborts() -> ! {
+    #[cfg(windows)]
+    #[allow(unsafe_code, reason = "the C library's abort")]
+    {
+        unsafe extern "C" {
+            fn abort() -> !;
+        }
+        // SAFETY: it takes nothing and never returns.
+        unsafe { abort() }
+    }
+    #[cfg(not(windows))]
+    std::process::abort()
+}
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 #[test]
 fn native_abort() {
@@ -38,7 +53,7 @@ fn native_abort() {
         let _guard =
             amper_crash::native::attach(&inbox, env!("CARGO_BIN_EXE_amper-monitor").as_ref())
                 .unwrap();
-        std::process::abort();
+        native_code_aborts();
     }
     let (dir, inbox) = setup("abort");
     let result = Command::new(std::env::current_exe().unwrap())
@@ -161,5 +176,71 @@ fn replacement_after_approval_is_not_sent() {
             .unwrap()
             .is_none()
     );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_review_goes_on_when_a_report_was_decided_elsewhere() {
+    use amper_crash::consent::Review;
+    let (dir, inbox) = setup("two-reviews");
+    let report = |n: u32| dir.join(format!("{}-1-2-{n}.panic", "a".repeat(64)));
+    for n in [1, 2] {
+        fs::write(report(n), "trace").unwrap();
+    }
+    let mut review = Review::new(&inbox, None).unwrap();
+    // The other copy of the game shows the same report first.
+    inbox.decide(&report(2), Choice::Delete, None).unwrap();
+    let ctx = egui::Context::default();
+    let mut done = false;
+    for frame in 0..8 {
+        let mut input = egui::RawInput::default();
+        // Escape means later.
+        if frame % 2 == 1 {
+            input.events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let _ = ctx.run(input, |ctx| done = review.show(ctx, &inbox).unwrap());
+    }
+    assert!(done);
+    // As files, because Windows has several names for one folder.
+    let left = inbox.pending().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].file_name(), report(1).file_name());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_report_is_found_by_another_name_of_its_folder() {
+    let (dir, inbox) = setup("names");
+    let name = format!("{}-1-2-3.panic", "a".repeat(64));
+    fs::write(dir.join(&name), "trace").unwrap();
+    fs::create_dir(dir.join("other")).unwrap();
+    let elsewhere = dir.join("other").join(&name);
+    fs::write(&elsewhere, "trace").unwrap();
+    assert!(inbox.decide(&elsewhere, Choice::Delete, None).is_err());
+    let around = dir.join("other").join("..").join(&name);
+    inbox.decide(&around, Choice::Delete, None).unwrap();
+    assert!(inbox.pending().unwrap().is_empty() && elsewhere.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_report_whose_trace_cannot_be_deleted_stays_to_be_asked_about() {
+    let (dir, inbox) = setup("trace");
+    let report = dir.join(format!("{}-1-2-3.dmp", "a".repeat(64)));
+    fs::write(&report, "dump").unwrap();
+    // A directory cannot be deleted as a file.
+    let trace = report.with_extension("trace");
+    fs::create_dir(&trace).unwrap();
+    assert!(inbox.decide(&report, Choice::Delete, None).is_err());
+    assert!(report.exists());
+    fs::remove_dir(&trace).unwrap();
+    inbox.decide(&report, Choice::Delete, None).unwrap();
+    assert!(!report.exists());
     fs::remove_dir_all(dir).unwrap();
 }

@@ -3,9 +3,10 @@ use crate::{
     manifest::{hex, invalid},
     safe_path,
     swap::{
-        BRIEF_TRIES, JOURNAL_TEMP, LOCK_TRIES, Recovered, Swap, away_paths, can_wait, check_staged,
-        hand_over_failed, interrupted, lock, new_path, old_path, refused, repair_unless_waiting,
-        running_program, undo_waiting, unprotected,
+        BRIEF_TRIES, JOURNAL_TEMP, LOCK_TRIES, Recovered, Swap, applied, away_paths, can_wait,
+        check_staged, hand_over_failed, interrupted, keep_directory, lock, new_path, old_path,
+        refused, release_id, repair_unless_waiting, running_program, undo_waiting, unprotected,
+        waiting_release,
     },
     updates_off,
 };
@@ -63,9 +64,7 @@ pub fn plan(dir: &Path, remote: &Manifest) -> io::Result<Plan> {
             removed: Vec::new(),
         });
     }
-    let local = fs::read(dir.join(LOCAL_MANIFEST))
-        .ok()
-        .and_then(|bytes| Manifest::parse(&bytes).ok());
+    let local = applied(dir);
     let mut files = Vec::new();
     for entry in &remote.files {
         let target = dir.join(safe_path(&entry.path).ok_or_else(|| invalid("unsafe path"))?);
@@ -330,8 +329,10 @@ impl Write for Checked<'_> {
 /// Moves the staged files into place and records `remote` as the applied manifest. The files it
 /// replaces are kept beside the new ones (`<name>.update-old`) until [cleanup]; on any failure
 /// they are put back and the install is as it was. Once the release is recorded, the files it no
-/// longer lists are deleted, with any directory that empties; one that cannot be deleted is left
-/// behind. Fails with updates off ([updates_off]).
+/// longer lists are deleted, with any directory that empties. Where a file takes the place of a
+/// directory, other files in it are kept in `<name>.update-kept`
+/// ([KEPT_SUFFIX](crate::KEPT_SUFFIX)). One that cannot be deleted is
+/// left behind. Fails with updates off ([updates_off]).
 ///
 /// A process that stops halfway leaves a journal, and the next start repairs the install
 /// ([recover](crate::recover)). The program that runs this is placed last, when it is in `dir`,
@@ -341,7 +342,8 @@ impl Write for Checked<'_> {
 /// one is renamed away.
 ///
 /// Fails without changing anything when the install no longer fits `plan`, because another copy
-/// of the game updated it.
+/// of the game updated it. That also goes for a copy that left this release waiting on Windows:
+/// the new program takes over as soon as every copy has closed.
 pub fn apply(dir: &Path, remote: &Manifest, plan: &Plan) -> io::Result<()> {
     refuse_when_off()?;
     if hand_over_failed() {
@@ -350,6 +352,12 @@ pub fn apply(dir: &Path, remote: &Manifest, plan: &Plan) -> io::Result<()> {
         ));
     }
     let _held = lock(dir, LOCK_TRIES)?;
+    // One release in place of another that waits is fine: that one is undone first.
+    if waiting_release(dir)?.is_some_and(|waiting| waiting == release_id(remote)) {
+        return Err(io::Error::other(
+            "the update is ready and waits for the game to close; close every copy and start it again",
+        ));
+    }
     if undo_waiting(dir)? != Recovered::Nothing || self::plan(dir, remote)? != *plan {
         return Err(io::Error::other(
             "the installed files have changed; check for updates again",
@@ -396,15 +404,16 @@ pub fn cleanup(dir: &Path) {
     }
     let _ = fs::remove_dir_all(dir.join(STAGING_DIR));
     let _ = fs::remove_file(dir.join(JOURNAL_TEMP));
-    let Some(local) = fs::read(dir.join(LOCAL_MANIFEST))
-        .ok()
-        .and_then(|bytes| Manifest::parse(&bytes).ok())
-    else {
+    let Some(local) = applied(dir) else {
         return;
     };
     for entry in &local.files {
         if let Some(path) = safe_path(&entry.path) {
             let target = dir.join(path);
+            // An engine up to 0.3.29 left directories under these names.
+            for backup in away_paths(&target).chain([old_path(&target)]) {
+                keep_directory(&backup, &target);
+            }
             let _ = fs::remove_file(old_path(&target));
             let _ = fs::remove_file(new_path(&target));
             for away in away_paths(&target) {

@@ -331,17 +331,56 @@ fn a_release_without_the_running_program_changes_nothing() {
     assert!(begin(None).is_ok());
 }
 
+/// A build copied from an archive has no applied manifest, so nothing lists its old program.
+#[test]
+fn a_copied_install_does_not_run_its_old_program_on_the_files_of_a_renamed_one() {
+    let (v2, _) = release(&[("a.pak", "a2"), ("new-game", "exe v2")], "v2");
+    let remote = Release::new(&v2.0).manifest().unwrap();
+    let begin = |files: &[(&str, &str)], program: &str| {
+        let install = Dir::new();
+        for (path, contents) in files {
+            install.write(path, contents);
+        }
+        let plan = plan(&install.0, &remote).unwrap();
+        let begun = Swap::begin(
+            &install.0,
+            &remote,
+            &plan,
+            Some(program),
+            false,
+            &mut || Ok(()),
+        );
+        assert_eq!(begun.is_ok(), install.0.join(JOURNAL).exists());
+        begun.is_ok()
+    };
+    assert!(!begin(&[("a.pak", "a1"), ("game", "exe v1")], "game"));
+    // A launcher beside the game is not part of the release, before and after it installed it.
+    assert!(begin(&[("launcher", "l")], "launcher"));
+    let installed = [("a.pak", "a1"), ("launcher", "l"), ("new-game", "exe v1")];
+    assert!(begin(&installed, "launcher"));
+}
+
 #[test]
 fn a_release_cannot_list_the_updaters_own_files() {
     for name in [
         "update-manifest.json.tmp",
         "Update-Manifest.JSON.pending",
         "a.pak.UPDATE-NEW",
+        "maps.update-kept/custom.map",
+        "mods/maps.1.Update-Kept/deep/custom.map",
     ] {
         let dir = Dir::new();
         dir.write(name, "x");
         let manifest = Manifest::scan(&dir.0, "1", |_| false).unwrap();
         assert!(manifest.files.is_empty(), "{name}");
+        // Nor can a manifest that something else wrote.
+        let mut listed = manifest;
+        listed.files.push(FileEntry {
+            path: name.into(),
+            size: 1,
+            sha256: "0".repeat(64),
+        });
+        assert!(Manifest::parse(&listed.to_json()).is_err(), "{name}");
     }
 }
 
@@ -598,6 +637,31 @@ fn an_update_stopped_at_any_step_is_repaired_at_the_next_start() {
 }
 
 #[test]
+fn dropped_files_go_only_once_the_release_is_recorded() {
+    let (v1, _) = release(&[("a.pak", "a1"), ("gone.map", "dropped")], "v1");
+    let (v2, _) = release(&[("a.pak", "a2")], "v2");
+    let v2 = Release::new(&v2.0);
+    for stop in 0.. {
+        let (install, remote, plan) = ready_to_swap(&v1.0, &v2);
+        let dir = &install.0;
+        let mut step = stop_after(stop);
+        let swap = Swap::begin(dir, &remote, &plan, None, false, &mut || Ok(())).unwrap();
+        swap.place(dir, &mut || Ok(())).unwrap();
+        let whole = swap.finish(dir, &mut step).is_ok();
+        // The game runs after a stop here, and the next start tries again.
+        let recorded = crate::swap::applied(dir).is_some_and(|local| local.version == "v2");
+        assert!(
+            recorded || dir.join("gone.map").exists(),
+            "deleted before the record, stopped at {stop}"
+        );
+        if whole {
+            assert!(!dir.join("gone.map").exists());
+            break;
+        }
+    }
+}
+
+#[test]
 fn a_waiting_program_is_handed_over_to_once_and_waits_for_the_old_one_to_close() {
     let (v1, _) = release(&[("a.pak", "a1"), ("game.exe", "exe v1")], "v1");
     let (v2, _) = release(&[("a.pak", "a2"), ("game.exe", "exe v2")], "v2");
@@ -727,14 +791,44 @@ fn the_game_a_test_starts() {
     if std::env::var_os("AMPER_UPDATE_FAILED").is_some() {
         note("no update in this run");
     }
+    if let (Ok(copy), Some(release)) = (std::env::var(COPY), std::env::var_os(COPY_RELEASE)) {
+        // One of two open copies: plans, and applies when it is told to.
+        let remote = Release::new(release).manifest().unwrap();
+        let plan = plan(install, &remote).unwrap();
+        let step = |name: &str| exe.with_file_name(format!("{copy}.{name}"));
+        fs::write(step("planned"), "").unwrap();
+        wait_for(&step("apply"));
+        let result = match apply(install, &remote, &plan) {
+            Ok(()) => "applied".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        // Whole at once, since the test reads it as soon as it is there.
+        fs::write(step("part"), result).unwrap();
+        fs::rename(step("part"), step("result")).unwrap();
+        wait_for(&step("close"));
+    }
 }
 
-/// This test program stands in for the game, so both releases of it run. The new one has a byte
-/// more, which changes its hash and nothing else.
-#[test]
-fn the_real_recover_starts_the_right_program_and_never_twice() {
+const COPY: &str = "AMPER_TEST_COPY";
+const COPY_RELEASE: &str = "AMPER_TEST_COPY_RELEASE";
+
+/// Waits at most a minute for a file that another process writes.
+#[track_caller]
+fn wait_for(path: &Path) {
+    for _ in 0..6000 {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("{} never came", path.display());
+}
+
+/// Two releases with this test program as the game, so both run. The new one has a byte more,
+/// which changes its hash and nothing else.
+fn real_releases() -> [Dir; 2] {
     let game = fs::read(std::env::current_exe().unwrap()).unwrap();
-    let releases = ["1", "2"].map(|version| {
+    ["1", "2"].map(|version| {
         let dir = Dir::new();
         dir.write("files/z.pak", version);
         let mut program = game.clone();
@@ -743,26 +837,95 @@ fn the_real_recover_starts_the_right_program_and_never_twice() {
         let manifest = Manifest::scan(&dir.0.join("files"), version, |_| false).unwrap();
         fs::write(dir.0.join("manifest.json"), manifest.to_json()).unwrap();
         dir
+    })
+}
+
+fn game_command(install: &Dir, program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(install.0.join(program));
+    command.args([
+        "--exact",
+        "tests::the_game_a_test_starts",
+        "--test-threads=1",
+    ]);
+    command
+}
+
+/// Starts `program` and returns every start and result, once the last program has ended: all of
+/// them hold the pipe that this reads to its end.
+fn run_game(install: &Dir, program: &str) -> Vec<String> {
+    let mut command = game_command(install, program);
+    command.stdout(std::process::Stdio::piped());
+    start(&mut command).wait_with_output().unwrap();
+    let starts = install.read(STARTS);
+    fs::remove_file(install.0.join(STARTS)).unwrap();
+    starts.lines().map(str::to_owned).collect()
+}
+
+/// Two copies of the game are open and planned the same update. The first applies it. On Windows
+/// the new program then waits for both to close, and the second copy must not undo that.
+#[test]
+fn two_open_copies_end_up_with_the_update_the_first_one_applied() {
+    let releases = real_releases();
+    let v2 = Release::new(&releases[1].0);
+    let install = Dir::new();
+    update(&install.0, &releases[0].0).unwrap();
+    executable(&install.0.join(GAME));
+    let mut copies = ["first", "second"].map(|copy| {
+        let mut command = game_command(&install, GAME);
+        command
+            .env(COPY, copy)
+            .env(COPY_RELEASE, &releases[1].0)
+            .stdout(std::process::Stdio::null());
+        let child = start(&mut command);
+        wait_for(&install.0.join(format!("{copy}.planned")));
+        child
     });
+    let remote = v2.manifest().unwrap();
+    let plan = plan(&install.0, &remote).unwrap();
+    download(&install.0, &plan, &mut fetch_from(&v2), &mut |_| {}).unwrap();
+
+    let tell = |copy: &str| {
+        install.write(&format!("{copy}.apply"), "");
+        let result = format!("{copy}.result");
+        wait_for(&install.0.join(&result));
+        install.read(&result)
+    };
+    assert_eq!(tell("first"), "applied");
+    let waiting = install.0.join(format!("{GAME}{NEW_SUFFIX}"));
+    assert_eq!(waiting.exists(), cfg!(windows));
+    let refused = tell("second");
+    assert_ne!(refused, "applied");
+    assert_eq!(
+        refused.contains("close every copy"),
+        cfg!(windows),
+        "{refused}"
+    );
+    assert_eq!(waiting.exists(), cfg!(windows), "{refused}");
+    assert_eq!(install.read("z.pak"), "2", "{refused}");
+
+    for (copy, child) in ["first", "second"].into_iter().zip(&mut copies) {
+        install.write(&format!("{copy}.close"), "");
+        assert!(child.wait().unwrap().success(), "{copy}");
+    }
+    fs::remove_file(install.0.join(STARTS)).unwrap();
+    let starts = run_game(&install, GAME);
+    let new_name = format!("{GAME}{NEW_SUFFIX}");
+    if cfg!(windows) {
+        assert_eq!(starts, [GAME, new_name.as_str(), GAME, "Ok(Nothing)"]);
+    } else {
+        assert_eq!(starts, [GAME, "Ok(Nothing)"]);
+    }
+    let size = |dir: PathBuf| fs::metadata(dir.join(GAME)).unwrap().len();
+    assert_eq!(size(install.0.clone()), size(releases[1].0.join("files")));
+    assert_eq!(install.read("z.pak"), "2");
+}
+
+#[test]
+fn the_real_recover_starts_the_right_program_and_never_twice() {
+    let releases = real_releases();
     let v2 = Release::new(&releases[1].0);
     let waiting_name = format!("{GAME}{NEW_SUFFIX}");
     let waiting_name = waiting_name.as_str();
-    // Starts `program` and returns every start and result, once the last program has ended: all
-    // of them hold the pipe that this reads to its end.
-    let run = |install: &Dir, program: &str| {
-        let mut command = std::process::Command::new(install.0.join(program));
-        command
-            .args([
-                "--exact",
-                "tests::the_game_a_test_starts",
-                "--test-threads=1",
-            ])
-            .stdout(std::process::Stdio::piped());
-        start(&mut command).wait_with_output().unwrap();
-        let starts = install.read(STARTS);
-        fs::remove_file(install.0.join(STARTS)).unwrap();
-        starts.lines().map(str::to_owned).collect::<Vec<_>>()
-    };
     let waiting = || {
         let install = Dir::new();
         update(&install.0, &releases[0].0).unwrap();
@@ -776,11 +939,13 @@ fn the_real_recover_starts_the_right_program_and_never_twice() {
         install
     };
     let size = |install: &Dir| fs::metadata(install.0.join(GAME)).unwrap().len();
-    let new_size = game.len() as u64 + 1;
+    let new_size = fs::metadata(releases[1].0.join("files").join(GAME))
+        .unwrap()
+        .len();
 
     // The old game starts, hands over, and the new one ends up running under its own name.
     let install = waiting();
-    let starts = run(&install, GAME);
+    let starts = run_game(&install, GAME);
     assert_eq!(starts, [GAME, waiting_name, GAME, "Ok(Nothing)"]);
     assert_eq!(
         (install.read("z.pak").as_str(), size(&install)),
@@ -789,13 +954,13 @@ fn the_real_recover_starts_the_right_program_and_never_twice() {
 
     // A waiting program without a journal only starts the game.
     fs::copy(install.0.join(GAME), install.0.join(waiting_name)).unwrap();
-    let starts = run(&install, waiting_name);
+    let starts = run_game(&install, waiting_name);
     assert_eq!(starts, [waiting_name, GAME, "Ok(Nothing)"]);
 
     // The hand-over fails: the old release comes back, and it is what starts.
     let install = waiting();
     install.write("z.pak", "damaged");
-    let starts = run(&install, waiting_name);
+    let starts = run_game(&install, waiting_name);
     let refuses = "no update in this run";
     assert_eq!(starts, [waiting_name, GAME, "Ok(Nothing)", refuses]);
     assert_eq!(
@@ -815,7 +980,7 @@ fn the_real_recover_starts_the_right_program_and_never_twice() {
     swap.place(&install.0, &mut || Ok(())).unwrap();
     let last = install.0.join("z.pak");
     fs::rename(install.0.join("z.pak.update-old"), last).unwrap();
-    let starts = run(&install, GAME);
+    let starts = run_game(&install, GAME);
     assert_eq!(starts, [GAME, GAME, "Ok(Nothing)"]);
     assert_eq!(size(&install), new_size - 1);
 }
@@ -830,6 +995,35 @@ fn interrupted_before_the_program() -> (Dir, (Dir, Manifest), Plan) {
     swap.place(dir, &mut || Ok(())).unwrap();
     assert_eq!(install.read("a.pak"), "a2");
     (install, v2, plan)
+}
+
+/// Two copies of the game run: one applied the update and closes, the other applies it as well.
+#[test]
+fn a_second_copy_leaves_the_program_that_waits_for_the_first_one() {
+    let (install, (_, v2), old_plan) = interrupted_before_the_program();
+    let dir = &install.0;
+    let before = contents(dir);
+    // Its plan is from before the first one's update, or from after it.
+    for plan in [old_plan, plan(dir, &v2).unwrap()] {
+        assert!(apply(dir, &v2, &plan).is_err());
+        assert_eq!(contents(dir), before);
+    }
+    let mut rename = |from: &Path, to: &Path| fs::rename(from, to);
+    let taken = take_name(dir, 0, &mut rename, &mut || Ok(())).unwrap();
+    assert_eq!(taken, Recovered::Finished);
+    assert_eq!(install.read("game.exe"), "exe v2");
+}
+
+#[test]
+fn a_newer_release_replaces_the_one_that_waits() {
+    let (install, _, _) = interrupted_before_the_program();
+    let dir = &install.0;
+    let (v3, manifest) = release(&[("a.pak", "a3"), ("game.exe", "exe v3")], "v3");
+    let waiting = plan(dir, &manifest).unwrap();
+    assert!(apply(dir, &manifest, &waiting).is_err());
+    assert_eq!(install.read("a.pak"), "a1");
+    update(dir, &v3.0).unwrap();
+    assert_eq!(install.read("game.exe"), "exe v3");
 }
 
 #[test]
@@ -996,6 +1190,31 @@ fn a_file_in_place_of_a_directory_can_be_undone() {
     assert_eq!(undo_waiting(dir).unwrap(), Recovered::Undone);
     assert_eq!(install.read("maps/one"), "1");
     assert_eq!(install.read("game.exe"), "exe v1");
+}
+
+#[test]
+fn a_players_file_outlives_the_directory_a_release_drops() {
+    let (v1, _) = release(&[("maps/one", "1"), ("maps/sub/two", "2")], "v1");
+    let (v2, _) = release(&[("maps", "packed")], "v2");
+    let install = Dir::new();
+    let dir = &install.0;
+    // Back and forth, more often than there are names for files in use.
+    for round in 0..6 {
+        update(dir, &v1.0).unwrap();
+        install.write("maps/sub/custom", &format!("mine {round}"));
+        update(dir, &v2.0).unwrap();
+        cleanup(dir);
+        assert_eq!(install.read("maps"), "packed");
+        let left: Vec<_> = contents(dir)
+            .into_iter()
+            .filter(|(path, _)| path != "maps" && !path.starts_with(LOCAL_MANIFEST))
+            .collect();
+        // Every file of the player, and nothing of the old release.
+        let mut mine: Vec<_> = left.iter().map(|(_, text)| text.clone()).collect();
+        mine.sort();
+        let all: Vec<_> = (0..=round).map(|n| format!("mine {n}")).collect();
+        assert_eq!(mine, all, "{left:?}");
+    }
 }
 
 #[test]
@@ -1243,6 +1462,38 @@ fn a_replaced_executable_stays_executable() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o755);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_that_is_new_in_a_release_can_be_started() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = [
+        ("helper", "\u{7f}ELF helper"),
+        ("run.sh", "#!/bin/sh\n"),
+        ("data.pak", "data"),
+        ("x", "#"),
+    ];
+    let (v1, _) = release(&files, "v1");
+    let install = Dir::new();
+    let dir = &install.0;
+    let runs = |path: &str| {
+        let mode = fs::metadata(dir.join(path)).unwrap().permissions().mode();
+        mode & 0o111 != 0
+    };
+    update(dir, &v1.0).unwrap();
+    assert!(runs("helper") && runs("run.sh"));
+    assert!(!runs("data.pak") && !runs("x"));
+
+    // An engine before this one installed it without the permission.
+    fs::set_permissions(dir.join("helper"), fs::Permissions::from_mode(0o600)).unwrap();
+    let (v2, _) = release(&[("helper", "\u{7f}ELF newer")], "v2");
+    update(dir, &v2.0).unwrap();
+    let mode = fs::metadata(dir.join("helper"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700, "only for those who may read it");
 }
 
 #[test]
