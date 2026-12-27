@@ -157,6 +157,10 @@ mod mirror {
                     .autofill_partner()
                     .is_some_and(|(node, ..)| self.partner != Some(node))
                 && !host.composing();
+            if joined && focused == self.focused {
+                // The new native field starts from the game's caret, so that takes over the player's.
+                self.exchange(ui, host);
+            }
             if focused != self.focused || joined {
                 let old = (self.focused, self.partner);
                 self.left = [None; 2];
@@ -602,6 +606,28 @@ mod tests {
             ime.sync(&mut ui, &mut input, &mut host);
         }
         assert_eq!(host.focuses, 2);
+    }
+
+    #[test]
+    fn a_form_that_grows_keeps_the_caret_that_the_player_moved() {
+        let doc = SIGN_IN.replace(r#""bind":"pass""#, r#""bind":"pass","visible":"known""#);
+        let (mut ui, screen, mut input) = form(&doc);
+        let known = ui.model().find("known").unwrap();
+        ui.layout([1280, 720]);
+        let mut ime = HostIme::default();
+        let mut host = Fake::default();
+        ui.focus(ui.node(screen, "user").unwrap());
+        ime.sync(&mut ui, &mut input, &mut host);
+        host.type_in(false, "adam", 4);
+        ime.sync(&mut ui, &mut input, &mut host);
+
+        ui.model().set_bool(known, true);
+        ui.layout([1280, 720]);
+        host.selection = (1, 3);
+        ime.sync(&mut ui, &mut input, &mut host);
+        assert_eq!(host.focuses, 2);
+        assert_eq!((host.text[0].as_str(), host.selection), ("adam", (1, 3)));
+        assert_eq!(ui.edit_value(), Some(("adam", 1..3)));
     }
 
     #[test]
