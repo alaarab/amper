@@ -655,6 +655,53 @@ async fn an_address_that_never_answers_tls_does_not_keep_the_next_from_being_dia
     assert!(matches!(refused, Err(FetchError::Pin)), "{refused:?}");
 }
 
+/// The first address belongs to a server that fails after its certificate was accepted. It keeps
+/// the QUIC connection without a word, and closes the TLS one.
+#[tokio::test]
+async fn an_address_that_fails_after_its_certificate_leaves_the_others_their_turn() {
+    let pem = PemFixture::new("half-dead");
+    pem.replace_for(vec!["localhost".into()]);
+    let mut server = QuicServer::bind(config(pem.config())).unwrap();
+    let certs =
+        Arc::new(cert::Certificates::new(pem.config(), Ipv4Addr::LOCALHOST.into()).unwrap());
+
+    let tls = certs.tls(true).unwrap();
+    let tls = web_transport_quinn::crypto::QuicServerConfig::try_from(tls).unwrap();
+    let mut quic = web_transport_quinn::crypto::server_config(Arc::new(tls)).unwrap();
+    quic.transport_config(Arc::new(quic_config()));
+    let mute =
+        quinn::Endpoint::server(quic, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let addresses = vec![mute.local_addr().unwrap(), server.local_addr()];
+    let mute = tokio::spawn(async move {
+        let _open = mute.accept().await.unwrap().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let mut dial = ConnectConfig::new(nat64::tests::localhost_at(addresses));
+    dial.cert_hash = Some(pem.hash());
+    let mut client = connect_webtransport(&dial);
+    open(&mut client, TransportKind::WebTransport).await;
+    join(&mut server, &mut client).await;
+    mute.abort();
+
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(certs.tls(false).unwrap()));
+    let closing = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addresses = vec![closing.local_addr().unwrap(), server.local_addr()];
+    let closed = tokio::spawn(async move {
+        let (socket, _) = closing.accept().await.unwrap();
+        let mut socket = acceptor.accept(socket).await.unwrap();
+        // Reads the request, so that the close is a clean one.
+        let _ = socket.read(&mut [0; 4096]).await;
+        socket.shutdown().await.unwrap();
+        while socket.read(&mut [0; 4096]).await.is_ok_and(|read| read > 0) {}
+    });
+    let mut dial = ConnectConfig::new(nat64::tests::localhost_at(addresses));
+    dial.cert_hash = Some(pem.hash());
+    let mut client = connect_websocket(&dial);
+    open(&mut client, TransportKind::WebSocket).await;
+    join(&mut server, &mut client).await;
+    closed.await.unwrap();
+}
+
 /// A caller inside a runtime blocks its thread, but it gets the file, and its writer's error.
 #[tokio::test]
 async fn a_file_can_be_fetched_from_inside_a_runtime() {

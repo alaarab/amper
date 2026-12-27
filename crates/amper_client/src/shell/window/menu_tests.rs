@@ -225,12 +225,17 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
             input.queue_touch(id, crate::input::TouchPhase::Started, glam::Vec2::splat(9.));
             input.touches().count()
         };
+        let heard = |app: &App<G, F>| app.live.as_ref().unwrap().runtime.audio_focused;
         event(app, WindowEvent::Focused(false));
+        // As the next frame does.
+        let live = app.live.as_mut().unwrap();
+        live.runtime.apply_audio_focus(false);
         app.suspended(events);
         let held = app.window.take();
         event(app, WindowEvent::Focused(true));
         app.window = held;
         app.resumed(events);
+        assert!(heard(app), "the sound waits for a frame");
         assert!(app.focused, "input and sound stay off");
         assert_eq!(TOLD.get(), Some(true));
         assert_eq!(touches(app, 1), 1);
@@ -239,6 +244,7 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         event(app, WindowEvent::Focused(false));
         app.resumed(events);
         assert!(!app.focused);
+        assert!(!heard(app), "sound without the focus");
         assert_eq!(TOLD.get(), Some(false));
         assert_eq!(touches(app, 2), 0, "input without the focus");
         EXERCISED.set(true);

@@ -334,21 +334,26 @@ pub(super) async fn wt_connect(
             empty => empty.insert(quinn::Endpoint::client((any, 0).into()).map_err(failed)?),
         };
         let connecting = endpoint.connect_with(config.clone(), address, bare)?;
-        Ok(async move { connecting.await.map_err(ClientError::from) })
+        let request = request.clone();
+        Ok(async move { Session::connect(connecting.await?, request).await })
     };
-    let connection = dial_first(&addresses, until, dial, failed, |error| {
+    let session = dial_first(&addresses, until, dial, failed, |error| {
+        let refused = matches!(
+            error,
+            ClientError::HttpError(web_transport_quinn::ConnectError::ErrorStatus(_))
+        );
         let failure = wt_failure(error, cert_hash.is_some());
-        matches!(
-            failure,
-            DialFailure::CertificateHashMismatch
-                | DialFailure::UntrustedCertificate
-                | DialFailure::CertificateValidity
-                | DialFailure::CertificateRejected
-        )
+        refused
+            || matches!(
+                failure,
+                DialFailure::CertificateHashMismatch
+                    | DialFailure::UntrustedCertificate
+                    | DialFailure::CertificateValidity
+                    | DialFailure::CertificateRejected
+            )
     })
     .await?;
-    let slot = usize::from(connection.remote_address().is_ipv6());
-    let session = Session::connect(connection, request).await?;
+    let slot = usize::from(session.remote_address().is_ipv6());
     let endpoint = endpoints[slot].take().expect("it made the connection");
     Ok((Client::new(endpoint, config), session))
 }
@@ -519,7 +524,8 @@ async fn dial_ws(config: &ConnectConfig) -> Result<WebSocket, DialFailure> {
     // A server that refuses the request has answered.
     let last = |error: &WsError| match error {
         WsError::Io(error) => certificate_refused(error),
-        _ => true,
+        WsError::Http(_) => true,
+        _ => false,
     };
     dial_tcp(&addresses, until, open, WsError::Io, last)
         .await

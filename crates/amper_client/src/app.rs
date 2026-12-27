@@ -839,7 +839,7 @@ pub(crate) struct Runtime<G> {
     platform: Box<dyn Platform>,
     pub cursor_images: CursorImages,
     visible: bool,
-    audio_focused: bool,
+    pub(crate) audio_focused: bool,
     platform_events: Vec<PlatformEvent>,
     scene: Scene,
     targets: BTreeMap<TargetId, TargetSubmission>,

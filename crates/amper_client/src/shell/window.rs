@@ -2835,9 +2835,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             let live = self.live.as_mut().expect("live");
             live.window = Arc::clone(&window);
             #[cfg(not(target_arch = "wasm32"))]
-            live.runtime.window_event(&WindowEvent::Focused(
-                self.missed_focus.unwrap_or(self.focused),
-            ));
+            {
+                let focused = self.missed_focus.unwrap_or(self.focused);
+                live.runtime.window_event(&WindowEvent::Focused(focused));
+                // Before the sound comes back, not with the next frame.
+                live.runtime.apply_audio_focus(focused);
+            }
             self.lifecycle.resume(live)
         };
         #[cfg(target_os = "ios")]

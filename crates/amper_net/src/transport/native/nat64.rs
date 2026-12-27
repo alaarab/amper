@@ -160,12 +160,12 @@ pub(super) mod tests {
         NAMES.lock().unwrap().get(&(host.to_owned(), port)).cloned()
     }
 
-    /// Gives `localhost` these addresses, for a dial to the first one's port. Returns the
-    /// authority to dial.
+    /// Gives `localhost` these addresses under a port of its own, since tests that run side by side
+    /// can have the same one for TCP and UDP. Returns the authority to dial.
     pub(in super::super) fn localhost_at(addresses: Vec<SocketAddr>) -> String {
-        let port = addresses[0].port();
-        let name = ("localhost".to_owned(), port);
-        NAMES.lock().unwrap().insert(name, addresses);
+        let mut names = NAMES.lock().unwrap();
+        let port = u16::try_from(names.len() + 1).unwrap();
+        names.insert(("localhost".to_owned(), port), addresses);
         format!("localhost:{port}")
     }
 
