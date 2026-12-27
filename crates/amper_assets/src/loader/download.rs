@@ -1,14 +1,23 @@
 //! Browser downloads that try again when a request fails or stops partway.
 
+use std::cell::Cell;
+
 use amper_client_core::Error;
-use js_sys::{Promise, Reflect, Uint8Array};
+use js_sys::{Array, Promise, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
     AbortSignal, ReadableStreamDefaultReader, RequestCache, RequestInit, Response, Window,
 };
 
-use crate::io::{DownloadVersion as Version, Retries, optional_sidecar_missing, retriable};
+use crate::io::{
+    DownloadVersion as Version, Retries, STALL_AFTER, Stall, optional_sidecar_missing, retriable,
+};
+
+thread_local! {
+    /// The chunks all downloads have received.
+    static ARRIVALS: Cell<u64> = const { Cell::new(0) };
+}
 
 const FAILED: &str = "Part of the game did not load. Check your connection, then reload.";
 
@@ -249,7 +258,8 @@ impl Body {
     async fn read_chunk(&mut self) -> Result<Option<Uint8Array>, Error> {
         #[cfg(feature = "load-profile")]
         let _timer = crate::load_profile::Stage::Fetch.time();
-        let result = JsFuture::from(self.reader.read()).await.map_err(js_error)?;
+        let result = self.read_or_stall().await?;
+        ARRIVALS.set(ARRIVALS.get() + 1);
         if Reflect::get(&result, &"done".into())
             .map_err(js_error)?
             .as_bool()
@@ -259,6 +269,34 @@ impl Body {
         }
         let data = Reflect::get(&result, &"value".into()).map_err(js_error)?;
         Ok(Some(data.dyn_into().map_err(js_error)?))
+    }
+
+    /// The reader's next result, or an error when the response has stopped without an end.
+    async fn read_or_stall(&self) -> Result<JsValue, Error> {
+        let window = web_sys::window().ok_or("fetch requires a browser window")?;
+        let read = self.reader.read();
+        let mut stall = Stall::new(ARRIVALS.get());
+        loop {
+            let mut timer = None;
+            let step = Promise::new(&mut |resolve, _| {
+                timer = window
+                    .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, Stall::STEP)
+                    .ok();
+            });
+            let result = JsFuture::from(Promise::race(&Array::of2(&read, &step))).await;
+            if let Some(timer) = timer {
+                window.clear_timeout_with_handle(timer);
+            }
+            let result = result.map_err(js_error)?;
+            // The timer resolves with nothing, a read always with an object.
+            if !result.is_undefined() {
+                return Ok(result);
+            }
+            if stall.waited(ARRIVALS.get()) {
+                cancel(&self.reader);
+                return Err(format!("no data for {} s", STALL_AFTER / 1000).into());
+            }
+        }
     }
 }
 

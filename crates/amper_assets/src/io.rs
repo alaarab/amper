@@ -209,6 +209,44 @@ impl Retries {
     }
 }
 
+/// How long a response may bring nothing before the file is asked for again, in milliseconds. A phone
+/// that changes networks can be silent for most of a minute.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const STALL_AFTER: i32 = 60_000;
+
+/// Finds a response that has stopped without an end. It counts only time in which no download got a
+/// byte, so neither a slow connection nor one that serves the other files first is cut off.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) struct Stall {
+    silent: i32,
+    arrivals: u64,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl Stall {
+    /// The wait between two calls of [Self::waited], in milliseconds. Counting waits and not the clock
+    /// leaves out the time a computer slept.
+    pub const STEP: i32 = 5_000;
+
+    /// `arrivals` counts the chunks of all downloads.
+    pub fn new(arrivals: u64) -> Self {
+        Self {
+            silent: 0,
+            arrivals,
+        }
+    }
+
+    /// Call after each [Self::STEP] without a chunk. True when the response has stalled.
+    pub fn waited(&mut self, arrivals: u64) -> bool {
+        if arrivals != self.arrivals {
+            *self = Self::new(arrivals);
+            return false;
+        }
+        self.silent += Self::STEP;
+        self.silent >= STALL_AFTER
+    }
+}
+
 /// Whether the same request can succeed a moment later: timeouts, rate limits and server trouble.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn retriable(status: u16) -> bool {
@@ -285,6 +323,21 @@ mod tests {
         let mut retries = Retries::default();
         let waits: Vec<_> = std::iter::from_fn(|| retries.take()).collect();
         assert_eq!(waits, RETRY_AFTER);
+    }
+
+    #[test]
+    fn only_a_minute_without_any_bytes_is_a_stall() {
+        let steps = STALL_AFTER / Stall::STEP;
+        let mut stall = Stall::new(7);
+        assert!((1..steps).all(|_| !stall.waited(7)));
+        assert!(stall.waited(7));
+
+        // Another download that still gets bytes starts the count again.
+        let mut stall = Stall::new(7);
+        assert!((1..steps).all(|_| !stall.waited(7)));
+        assert!(!stall.waited(8));
+        assert!((1..steps).all(|_| !stall.waited(8)));
+        assert!(stall.waited(8));
     }
 
     #[test]
