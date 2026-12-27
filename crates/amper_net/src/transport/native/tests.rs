@@ -510,7 +510,7 @@ async fn a_silent_address_does_not_keep_the_next_from_being_dialled() {
             };
             let failed = |error| ClientError::IoError(Arc::new(error));
             let until = time::Instant::now() + CONNECT_TIMEOUT;
-            super::client::dial_first(&addresses, until, connect, failed).await
+            super::client::dial_first(&addresses, until, connect, failed, |_| false).await
         }
     };
     // Poll the dialler before the deadline, without waiting for either handshake.
@@ -575,6 +575,20 @@ async fn the_last_of_many_addresses_is_dialled_in_time() {
     dial.cert_hash = server.cert_hash();
     let mut client = connect_webtransport(&dial);
     open(&mut client, TransportKind::WebTransport).await;
+}
+
+/// The refusal is the server's answer, so it is not lost while another address stays silent.
+#[tokio::test]
+async fn a_wrong_certificate_is_final_beside_a_silent_address() {
+    let server = QuicServer::bind(config(CertificateConfig::dev())).unwrap();
+    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addresses = vec![silent.local_addr().unwrap(), server.local_addr()];
+    let authority = nat64::tests::localhost_at(addresses);
+    let refused = tokio::task::spawn_blocking(move || {
+        webtransport_get(&authority, [7; 32], "/hello", 16, &mut Vec::new())
+    });
+    let refused = refused.await.unwrap();
+    assert!(matches!(refused, Err(FetchError::Pin)), "{refused:?}");
 }
 
 /// The same for the TCP roads. Linux drops the handshake of a listener with a full queue, as a

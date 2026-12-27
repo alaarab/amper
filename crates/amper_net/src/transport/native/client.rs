@@ -296,8 +296,8 @@ pub(super) fn wt_config(cert_hash: Option<[u8; 32]>) -> Result<quinn::ClientConf
 
 /// Opens a session with `client`, made by [wt_client] for the same `cert_hash`. Every address of
 /// a name is tried, see [dial_first]. A server given as an IPv4 literal is dialled through the
-/// gateway of an IPv6-only network. The certificate is still checked against the name or
-/// literal. The caller stops waiting at `until`. Keep the returned client while the session is
+/// gateway of an IPv6-only network. Without a pin the certificate is checked against the name or
+/// literal; a pin already says which certificate it is. The caller stops waiting at `until`. Keep the returned client while the session is
 /// in use.
 pub(super) async fn wt_connect(
     client: Client,
@@ -336,7 +336,17 @@ pub(super) async fn wt_connect(
         let connecting = endpoint.connect_with(config.clone(), address, bare)?;
         Ok(async move { connecting.await.map_err(ClientError::from) })
     };
-    let connection = dial_first(&addresses, until, dial, failed).await?;
+    let connection = dial_first(&addresses, until, dial, failed, |error| {
+        let failure = wt_failure(error, cert_hash.is_some());
+        matches!(
+            failure,
+            DialFailure::CertificateHashMismatch
+                | DialFailure::UntrustedCertificate
+                | DialFailure::CertificateValidity
+                | DialFailure::CertificateRejected
+        )
+    })
+    .await?;
     let slot = usize::from(connection.remote_address().is_ipv6());
     let session = Session::connect(connection, request).await?;
     let endpoint = endpoints[slot].take().expect("it made the connection");
@@ -349,7 +359,7 @@ pub(super) async fn dial_tcp(
     until: time::Instant,
 ) -> io::Result<TcpStream> {
     let dial = |address| Ok(TcpStream::connect(address));
-    dial_first(addresses, until, dial, std::convert::identity).await
+    dial_first(addresses, until, dial, std::convert::identity, |_| false).await
 }
 
 /// How long one address may take before the next is dialled beside it. Less when many addresses
@@ -359,13 +369,14 @@ const NEXT_ADDRESS: Duration = Duration::from_millis(250);
 /// The first connection that opens to one of `addresses`, which are all the same server. Each
 /// is dialled when the one before failed or did not answer for [NEXT_ADDRESS], so an address
 /// out of reach does not use up the caller's time, which ends at `until`. The last is dialled
-/// with half of that time left. Fails as the first that failed, or with
+/// with half of that time left. A failure that `last` picks ends the search. Otherwise it fails as the first that failed, or with
 /// what `failed` makes of an error in here.
 pub(super) async fn dial_first<T, E, F>(
     addresses: &[SocketAddr],
     until: time::Instant,
     mut dial: impl FnMut(SocketAddr) -> Result<F, E>,
     failed: impl Fn(io::Error) -> E,
+    last: impl Fn(&E) -> bool,
 ) -> Result<T, E>
 where
     T: Send + 'static,
@@ -400,6 +411,7 @@ where
         tokio::select! {
             opened = dialling.join_next() => match opened {
                 Some(Ok(Ok(connection))) => return Ok(connection),
+                Some(Ok(Err(error))) if last(&error) => return Err(error),
                 Some(Ok(Err(error))) => {
                     failure.get_or_insert(error);
                 }
