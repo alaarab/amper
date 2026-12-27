@@ -955,6 +955,29 @@ async fn a_file_continues_from_a_server_too_old_for_offsets() {
     assert_eq!(old.await.unwrap(), [Some("offset=7".to_owned()), None]);
 }
 
+/// The endpoint acknowledges a short file by itself, so on a loaded computer the server can close
+/// the session before the client asks for the stream.
+#[tokio::test]
+async fn a_file_is_read_whole_after_the_server_closed_its_session() {
+    let mut listener = config(CertificateConfig::dev());
+    listener.files = Some(FileRoutes::new(|_| {
+        Some(FileReply::Bytes {
+            body: b"0123456789".to_vec(),
+            content_type: "text/plain",
+        })
+    }));
+    let server = QuicServer::bind(listener).unwrap();
+    let client = super::client::wt_client(server.cert_hash()).unwrap();
+    let url = format!("https://{}/file", server.local_addr());
+    let url = super::client::parse_url(&url, |request| request.url).unwrap();
+    let session = client.connect(url).await.unwrap();
+    timeout(WAIT, session.closed()).await.unwrap();
+    let mut body = Vec::new();
+    let read = super::fetch::read_stream(&session, 10, &mut body).await;
+    assert_eq!(read.unwrap(), 10);
+    assert_eq!(body, b"0123456789");
+}
+
 /// More players update at once than the server sends files to: the rest wait their turn.
 #[tokio::test]
 async fn a_fetch_waits_out_a_server_busy_with_other_downloads() {

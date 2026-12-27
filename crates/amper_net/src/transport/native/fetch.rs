@@ -320,13 +320,47 @@ fn session_get(
     })
 }
 
-async fn read_stream(
+/// The server's stream. [Session::accept_uni] reports a close before a stream that came first, so
+/// it loses a short file whose session is already closed. The connection still has the stream.
+async fn accept_stream(
+    session: &Session,
+    others: &mut Vec<quinn::RecvStream>,
+) -> io::Result<quinn::RecvStream> {
+    /// The type of a WebTransport stream. The session's number follows it.
+    const WEBTRANSPORT: u64 = 0x54;
+    let connection: &quinn::Connection = session;
+    loop {
+        let mut stream = connection.accept_uni().await.map_err(io::Error::other)?;
+        if varint(&mut stream).await? == WEBTRANSPORT {
+            varint(&mut stream).await?;
+            return Ok(stream);
+        }
+        others.push(stream);
+    }
+}
+
+/// QUIC's integer, whose first two bits give its length.
+async fn varint(stream: &mut quinn::RecvStream) -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    let read = stream.read_exact(&mut bytes[..1]).await;
+    read.map_err(io::Error::other)?;
+    let length = 1 << (bytes[0] >> 6);
+    bytes[0] &= 0x3f;
+    let read = stream.read_exact(&mut bytes[1..length]).await;
+    read.map_err(io::Error::other)?;
+    Ok(bytes[..length]
+        .iter()
+        .fold(0, |value, &byte| value << 8 | u64::from(byte)))
+}
+
+pub(super) async fn read_stream(
     session: &Session,
     limit: u64,
     sink: &mut dyn io::Write,
 ) -> Result<u64, FetchError> {
-    let mut stream =
-        stalled(async { session.accept_uni().await.map_err(io::Error::other) }).await?;
+    // Streams of other types stay open: dropping one would stop it.
+    let mut others = Vec::new();
+    let mut stream = stalled(accept_stream(session, &mut others)).await?;
     let mut length = [0; 8];
     stalled(async {
         stream

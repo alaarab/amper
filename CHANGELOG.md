@@ -32,6 +32,8 @@ change a JSON key.
 - On an iPhone or iPad with "Prefer Cross-Fade Transitions", or with a floating iPad keyboard, closing or moving the
   keyboard no longer makes the whole screen count as covered.
 - An iPhone or iPad game shows its window again when iOS disconnects its scene in the background and connects a new one.
+- `transport::fetch` and `webtransport_get` read a short file whose server has already closed the session. On a busy
+  computer they lost it: `webtransport_get` failed, and `fetch` went on to TCP, which not every network lets through.
 
 ## [0.3.29] - 2026-12-26
 
