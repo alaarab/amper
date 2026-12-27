@@ -25,6 +25,8 @@ change a JSON key.
   there.
 - Screen readers, the browser's accessibility tree and `Ui::request_click` no longer press or change a control while a
   screen transition blocks input. The focus still moves.
+- On iPhone and iPad, a username or password field that appears while the other one is edited joins the form, so
+  AutoFill fills both.
 
 ## [0.3.29] - 2026-12-26
 
