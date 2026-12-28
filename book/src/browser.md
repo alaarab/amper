@@ -180,8 +180,10 @@ Run `node ci/browser/shaders.mjs` from the repository root to compile the assemb
 material and screen shaders on a WebGPU device. Set `AMPER_CHROME` to the browser
 executable if needed. The check fails if WebGPU is unavailable or a module is rejected.
 
-If the browser rejects a shader or pipeline, the log names the material and it draws with the stock material from then
-on. The draws are left out until then. A broken material is reported when it is first used, not at startup.
+If the browser rejects a game shader or pipeline, the renderer logs an error once per
+material label and switches to the stock material. Give each material a distinct label.
+A pipeline built on first use can fail at the first draw. The renderer skips affected
+draws until the stock material is ready.
 
 If the browser rejects one of the engine's own shaders, the draws that need it are left out. The page then shows a
 message with a reload button, and the log names the shader.

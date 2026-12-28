@@ -1701,8 +1701,22 @@ pub(crate) type SharedTextures = BTreeMap<usize, (Weak<amper_assets::Texture>, T
 
 type MaterialLayouts = BTreeMap<(usize, MaterialLayout), BindGroupLayout>;
 
+/// One graph can build several programs. Report the first rejection for each
+/// material label, including failures received after the initial upload.
+#[derive(Default)]
+pub(crate) struct MaterialErrors(std::collections::BTreeSet<String>);
+
+impl MaterialErrors {
+    pub fn report(&mut self, label: &str, message: impl std::fmt::Display) {
+        if self.0.insert(label.to_owned()) {
+            log::error!("{message}");
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ProgramCache {
+    pub errors: MaterialErrors,
     #[cfg(test)]
     warnings: Vec<String>,
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -1715,7 +1729,7 @@ pub(crate) struct ProgramCache {
     pub check_on_use: bool,
     /// Leave a material's shader to its first pipeline too, so nothing is checked before then.
     pub shaders_on_use: bool,
-    pub fallbacks: Vec<(usize, Program)>,
+    pub fallbacks: Vec<(usize, Program, String)>,
     pub batched: bool,
     shaders: MaterialShaders,
     plain_shaders: MaterialShaders,
@@ -2752,7 +2766,7 @@ impl Program {
         Self::finish_checked(gpu, layouts, format, module, cache, fallback, result, index)
     }
 
-    // A pending browser check needs stock too, but has no warning yet.
+    // A pending browser check needs stock too, but has no error yet.
     fn validate(
         gpu: &GpuCx<'_>,
         layouts: &Layouts,
@@ -2841,7 +2855,7 @@ impl Program {
         outcome
     }
 
-    // Publish warnings and bind stock in registration order on the renderer thread.
+    // Report rejections and bind stock in registration order on the renderer thread.
     #[allow(clippy::too_many_arguments)]
     fn finish_checked(
         gpu: &GpuCx<'_>,
@@ -2860,7 +2874,7 @@ impl Program {
             Ok(None) => {}
             Err(error) => {
                 let message = format!("{}: {error}, using stock material", module.label);
-                log::warn!("{message}");
+                cache.errors.report(&module.label, &message);
                 #[cfg(test)]
                 cache.warnings.push(message);
             }
@@ -2874,7 +2888,7 @@ impl Program {
             .any(|p| p.phase == MaterialPhase::Outline);
         Ok(match unproven {
             Some(program) => {
-                cache.fallbacks.push((index, stock));
+                cache.fallbacks.push((index, stock, module.label.clone()));
                 program
             }
             None => stock,

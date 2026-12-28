@@ -13,6 +13,8 @@ change a JSON key.
 
 - On iPhone, returning to a password field and typing a character keeps
   the text already entered.
+- When a game shader fails to compile, the renderer logs an error once per
+  material label and uses the stock material.
 
 ### Added
 

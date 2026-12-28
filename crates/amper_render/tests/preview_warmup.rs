@@ -316,3 +316,35 @@ fn stylised_warmup_binds_the_full_material_on_every_preset() -> Result<(), Error
     }
     Ok(())
 }
+
+#[test]
+fn a_rejected_material_reports_its_label_once() -> Result<(), Error> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Errors(AtomicUsize);
+    const LABEL: &str = "broken preview fabric";
+    impl log::Log for Errors {
+        fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
+            meta.level() == log::Level::Error
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) && record.args().to_string().contains(LABEL) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    static ERRORS: Errors = Errors(AtomicUsize::new(0));
+    log::set_logger(&ERRORS).unwrap();
+    log::set_max_level(log::LevelFilter::Error);
+    let mut material = unit_module();
+    material.label = LABEL.into();
+    material.source = "invalid WGSL".into();
+    // A graph builds several programs from the same source.
+    material.passes[0].debug_terms = Some("graph_debug_terms");
+    for warmup in [Warmup::Now, Warmup::Batched] {
+        warmed_pipelines(Preset::Medium, warmup, material.clone())?;
+        assert_eq!(ERRORS.0.swap(0, Ordering::Relaxed), 1);
+    }
+    Ok(())
+}

@@ -361,7 +361,8 @@ pub struct Renderer {
     programs: Vec<Program>,
     pending_programs: Vec<crate::geometry::PendingProgram>,
     /// Stock programs for materials whose pipelines are built, and so checked, on first use.
-    fallback_programs: Vec<(usize, Program)>,
+    fallback_programs: Vec<(usize, Program, String)>,
+    material_errors: crate::geometry::MaterialErrors,
     custom: BTreeMap<u32, ModelStyle>,
     models: Models,
     /// Entries of `models` made by [`Self::copy_model`].
@@ -1733,6 +1734,7 @@ impl Renderer {
         drop(static_uploads);
         let pending_programs = std::mem::take(&mut cache.pending);
         let fallback_programs = std::mem::take(&mut cache.fallbacks);
+        let material_errors = std::mem::take(&mut cache.errors);
         drop(cache);
         let shadow = target(
             device,
@@ -1861,6 +1863,7 @@ impl Renderer {
             programs,
             pending_programs,
             fallback_programs,
+            material_errors,
             custom,
             models: Models::new(models),
             model_copies: Default::default(),
@@ -3013,24 +3016,30 @@ impl Renderer {
                     .poll(&mut Context::from_waker(Waker::noop()))
                 {
                     Poll::Pending => self.pending_programs.push(pending),
-                    Poll::Ready(Some(error)) => log::warn!(
-                        "material {} ({:?}): {error}, keeping stock material",
-                        pending.label,
-                        self.format.preset
+                    Poll::Ready(Some(error)) => self.material_errors.report(
+                        &pending.label,
+                        format_args!(
+                            "material {} ({:?}): {error}, keeping stock material",
+                            pending.label, self.format.preset
+                        ),
                     ),
-                    // The error was reported for the material that built it.
-                    Poll::Ready(None) if pending.failed() => log::warn!(
-                        "material {} ({:?}): shares a rejected shader, keeping stock material",
-                        pending.label,
-                        self.format.preset
+                    Poll::Ready(None) if pending.failed() => self.material_errors.report(
+                        &pending.label,
+                        format_args!(
+                            "material {} ({:?}): shares a rejected shader, keeping stock material",
+                            pending.label, self.format.preset
+                        ),
                     ),
                     Poll::Ready(None) => {
                         pending.program.variants = self.programs[pending.index].variants;
                         pending.program.emissive = self.programs[pending.index].emissive;
                         std::mem::swap(&mut self.programs[pending.index], &mut pending.program);
                         if keep_stock {
-                            self.fallback_programs
-                                .push((pending.index, pending.program));
+                            self.fallback_programs.push((
+                                pending.index,
+                                pending.program,
+                                pending.label,
+                            ));
                         }
                         changed.insert(pending.index);
                     }
@@ -3070,11 +3079,18 @@ impl Renderer {
     fn replace_failed_programs(&mut self, gpu: &GpuCx<'_>) {
         let programs = &mut self.programs;
         let mut changed = BTreeSet::new();
-        self.fallback_programs.retain_mut(|(index, stock)| {
+        self.fallback_programs.retain_mut(|(index, stock, label)| {
             let program = &mut programs[*index];
             if !program.failed() {
                 return true;
             }
+            self.material_errors.report(
+                label,
+                format_args!(
+                    "material {label} ({:?}): pipeline rejected on first use, using stock material",
+                    self.format.preset
+                ),
+            );
             stock.variants = program.variants;
             stock.emissive = program.emissive;
             std::mem::swap(program, stock);
