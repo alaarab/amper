@@ -76,6 +76,11 @@ lavapipe, so they belong to one Mesa version. To change a pin:
    `tests/golden/BLESS.md`.
 4. Set `AMPER_CI_IMAGE` in `.gitboy.yml` to the new tag.
 
+The GitHub macOS job builds the networked client and Metal pipelines and
+runs the iOS simulator checks. Windows and macOS run the sound tests.
+The Android and iOS jobs also lint the sound tests, and the browser lint
+includes the sound library.
+
 ## Measuring gameplay lighting on Linux
 
 The full gate defaults to four software rasterizer threads and one test
