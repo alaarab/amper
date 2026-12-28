@@ -1963,9 +1963,12 @@ impl DragTrack {
         self.samples.push((now, y));
     }
 
-    fn moving_at_lift(&self, now: f64) -> bool {
-        // Allow the lift to arrive one frame after the last motion.
-        self.samples.last().is_some_and(|&(at, _)| now - at <= 0.05)
+    fn moving_at_lift(&self, now: f64, dt: f32) -> bool {
+        // Allow the lift to arrive one frame after the last motion, however long that frame took.
+        let frame = f64::from(dt) + 1e-3;
+        self.samples
+            .last()
+            .is_some_and(|&(at, _)| now - at <= frame.max(0.05))
     }
 
     fn speed(&mut self, now: f64, y: f32) -> f32 {
@@ -4949,7 +4952,8 @@ impl Ui {
         let dragged = self
             .scroll_drag
             .filter(|drag| {
-                drag.finger != Some(false) && self.drag_track.moving_at_lift(self.time.now)
+                drag.finger != Some(false)
+                    && self.drag_track.moving_at_lift(self.time.now, self.time.dt)
             })
             .and_then(|drag| Some((self.placed_node(drag.node)?, drag.y)))
             .filter(|(list, y)| {

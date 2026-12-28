@@ -1871,7 +1871,7 @@ mod tests {
     #[test]
     fn a_swipe_coasts_as_far_at_every_frame_rate() {
         // 1,200 pixels a second carry a list 1,200 / 9 pixels.
-        for rate in [30., 60., 120.] {
+        for rate in [10., 15., 30., 60., 120.] {
             for rest in [0, 1] {
                 let far = swipe(rate, rest);
                 assert!(
@@ -1879,9 +1879,10 @@ mod tests {
                     "{far} at {rate}, lifted {rest} frames after the last move"
                 );
             }
-            let rested = (rate / 5.) as usize;
+            // On a slow frame rate 0.2 s is no more than the frame the lift may take.
+            let rested = ((rate / 5.) as usize).max(3);
             let far = swipe(rate, rested);
-            assert!(far.abs() < 1.5, "{far} after a rest of 0.2 s at {rate}");
+            assert!(far.abs() < 1.5, "{far} after a rest at {rate}");
         }
     }
 
