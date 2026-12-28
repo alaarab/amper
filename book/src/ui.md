@@ -495,6 +495,10 @@ On a display with a scale factor of 2, that floor is 32 physical pixels. The UI 
 after layout and user scaling, so a label can wrap onto more lines. The theme's `min_font_size`
 still sets the minimum in reference units.
 
+A text with `wrap` breaks its lines at its width in units or percent, or at the width a column with
+`"align":"stretch"` gives it. Without any of these it breaks them at the width of the window. So give a text beside
+others in a row, or in a grid, a width in units.
+
 A style can set its own floor from 0 to 256. Zero turns off the theme floor for that node.
 `Ui::set_letter_spacing` sets the gap between glyphs in reference units and follows the font of the current size class.
 Use `line_height` to set the distance between baselines as a multiple of the font size.

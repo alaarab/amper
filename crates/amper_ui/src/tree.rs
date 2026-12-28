@@ -752,6 +752,9 @@ struct Instance {
     velocity: f32,
     measure_version: u64,
     measure: Vec2,
+    /// The width its parents gave this wrapped text in the last layout, in layout units. `None`
+    /// before that, or when the width comes from the text itself.
+    box_width: Option<f32>,
     colour: Option<Rgba>,
     image: String,
     run: Run,
@@ -785,6 +788,8 @@ struct Dom {
     row_slots: IdMap<RowKey, Option<usize>>,
     /// List, model length and rows selected before the parent was measured.
     virtual_windows: Vec<(usize, usize, Range<usize>)>,
+    /// The shown texts that wrap at a width their own style does not fix.
+    wrapped: Vec<usize>,
     #[cfg(test)]
     direct_matches: usize,
     dirty: bool,
@@ -803,6 +808,7 @@ impl Dom {
             tick: 0,
             row_slots: IdMap::new(),
             virtual_windows: Vec::new(),
+            wrapped: Vec::new(),
             #[cfg(test)]
             direct_matches: 0,
             tab: 0,
@@ -847,6 +853,7 @@ impl Dom {
             velocity: 0.,
             measure_version: 0,
             measure: Vec2::ZERO,
+            box_width: None,
             colour: None,
             image: String::new(),
             run: Run::default(),
@@ -985,15 +992,54 @@ impl Dom {
             let scroll = list.scroll.min((list.content_extent - height).max(0.));
             height > 0. && virtual_rows(*len, row, height, scroll) != *window
         });
-        if changed {
+        if self.fit_wrapped() || changed {
             cx.resized = false;
             return 1 + usize::from(self.layout_pass(doc, cx));
         }
         1
     }
 
+    /// Notes the width the layout gave each wrapped text. Returns whether one differs from the
+    /// width its lines were broken at, so they have to be laid out again.
+    fn fit_wrapped(&mut self) -> bool {
+        let mut changed = false;
+        for n in 0..self.wrapped.len() {
+            let i = self.wrapped[n];
+            let width = self.width_is_given(i).then(|| {
+                let layout = self.tree.layout(self.instances[i].node).unwrap();
+                layout.size.width
+            });
+            changed |= width != self.instances[i].box_width;
+            self.instances[i].box_width = width;
+        }
+        changed
+    }
+
+    /// Whether the width of `i` comes from the nodes around it and not from its content. Lines
+    /// broken at a width that follows from the lines would get shorter with every layout.
+    fn width_is_given(&self, i: usize) -> bool {
+        let Some(parent) = self.instances[i].parent else {
+            return true;
+        };
+        let style = self.tree.style(self.instances[i].node).unwrap();
+        let width = style.size.width;
+        if width.into_option().is_some() {
+            return true;
+        }
+        let around = self.tree.style(self.instances[parent].node).unwrap();
+        // The tracks of a grid can follow from what lies in them.
+        let from_parent = around.display != Display::Grid
+            && (!width.is_auto()
+                || (style.position == Position::Relative
+                    && around.flex_direction == FlexDirection::Column
+                    && around.flex_wrap == FlexWrap::NoWrap
+                    && around.align_items == AlignItems::STRETCH));
+        from_parent && self.width_is_given(parent)
+    }
+
     fn layout_pass(&mut self, doc: &Compiled, cx: &mut Build<'_>) -> bool {
         self.virtual_windows.clear();
+        self.wrapped.clear();
         self.tick = self.tick.wrapping_add(1);
         self.sync(doc, self.root, cx.model, None, cx);
         if !self.dirty && !cx.resized {
@@ -1201,6 +1247,10 @@ impl Dom {
             let width = if spec.visual.wrap && spec.kind != WidgetKind::TextInput {
                 let w =
                     pos[2].or_else(|| spec.style.size.width.into_option().map(|v| v * cx.scale));
+                if w.is_none() {
+                    self.wrapped.push(i);
+                }
+                let w = w.or_else(|| instance.box_width.map(|v| v * cx.scale));
                 Some(w.unwrap_or(cx.viewport.x) - 2.0 * cx.scale)
             } else {
                 None
@@ -6419,6 +6469,77 @@ mod skin_tests {
         }
         frame(&mut ui, 0.);
         assert_eq!(ui.stats().quads, 0);
+    }
+
+    #[test]
+    fn a_wrapped_text_breaks_at_the_width_of_its_box() {
+        let words = "word ".repeat(80);
+        let words = words.trim_end();
+        let fits = |ui: &Ui, node: NodeRef| {
+            let p = ui.placed_node(node).unwrap();
+            let run = &ui.instance(p).run;
+            assert!(run.size.x > p.rect.size.x * 0.7, "{:?}", run.size);
+            assert!(
+                run.size.x <= p.rect.size.x + 1.,
+                "{:?} {:?}",
+                run.size,
+                p.rect
+            );
+            assert!(
+                run.size.y <= p.rect.size.y + 1.,
+                "{:?} {:?}",
+                run.size,
+                p.rect
+            );
+        };
+        // The bundled subtitles on a desktop, turned to a phone and back.
+        let mut ui = Ui::default();
+        ui.load_font(&font("Inter-Regular.ttf")).unwrap();
+        let captions = crate::prefabs::Captions::load(&mut ui).unwrap();
+        for (name, kind) in [
+            ("caption_text", Kind::Text),
+            ("caption_visible", Kind::Bool),
+        ] {
+            let slot = ui.model().declare(name, kind);
+            ui.model().set_text(slot, words);
+            ui.model().set_bool(slot, true);
+        }
+        ui.push(captions.screen);
+        let text = ui.node(captions.screen, "subtitles").unwrap();
+        for size in [[1280, 720], [390, 844], [1280, 720]] {
+            ui.compose(size, Mat4::IDENTITY);
+            fits(&ui, text);
+            assert!(ui.node_rect(text).unwrap().max().x <= size[0] as f32);
+            // The width stays, so nothing is laid out again.
+            ui.compose(size, Mat4::IDENTITY);
+            assert_eq!(ui.stats.layout_passes, 0);
+        }
+
+        let (mut ui, id) = fixture(&format!(
+            r#"{{"box":{{"style":{{"size":[300,"auto"],"align":"stretch"}},"children":[
+{{"text":{{"id":"percent","text":"{words}","style":{{"size":["100%","auto"],"wrap":true}}}}}},
+{{"text":{{"id":"stretched","text":"{words}","style":{{"wrap":true}}}}}},
+{{"text":{{"id":"last","text":"end"}}}}]}}}}"#
+        ));
+        frame(&mut ui, 0.);
+        for name in ["percent", "stretched"] {
+            fits(&ui, ui.node(id, name).unwrap());
+            assert_eq!(rect(&ui, id, name).size.x, 300.);
+        }
+        assert!(rect(&ui, id, "last").min.y >= rect(&ui, id, "stretched").max().y);
+
+        // A box as wide as its text gives no width: it must not shrink from frame to frame.
+        let (mut ui, id) = fixture(
+            r#"{"box":{"children":[{"box":{"children":[
+{"text":{"id":"own","text":"some words","style":{"size":["100%","auto"],"wrap":true}}}]}}]}}"#,
+        );
+        frame(&mut ui, 0.);
+        let first = rect(&ui, id, "own");
+        for now in 1..4 {
+            ui.screen_mut(id).dom.dirty = true;
+            frame(&mut ui, f64::from(now));
+            assert_eq!(rect(&ui, id, "own"), first);
+        }
     }
 
     #[test]
