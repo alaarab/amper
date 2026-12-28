@@ -20,8 +20,7 @@ struct Surface {
     coat: vec4<f32>,
     grain: vec4<f32>,
     scatter: vec4<f32>,
-    uv1_scale: vec4<f32>,
-    cloth: vec4<f32>, // weave depth, threads per UV unit, sheen, twill
+    uv1_scale: vec4<f32>, // UV1 scale, signed cloth strengths, threads per UV unit
     /* stylised fields */
 }
 

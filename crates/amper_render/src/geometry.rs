@@ -3763,7 +3763,7 @@ impl GpuModel {
                             bc5,
                             bindings.edge,
                             team.active(&maps),
-                            bindings.stylised,
+                            bindings.stylised.as_deref(),
                         );
                         bindings.bind_views(
                             gpu,
@@ -3799,7 +3799,13 @@ impl GpuModel {
                         + mesh
                             .primitives
                             .iter()
-                            .map(|p| vec_bytes(&p.levels))
+                            .map(|p| {
+                                vec_bytes(&p.levels)
+                                    + p.bindings
+                                        .stylised
+                                        .as_deref()
+                                        .map_or(0, std::mem::size_of_val)
+                            })
                             .sum::<usize>()
                 })
                 .sum::<usize>()
@@ -4206,8 +4212,8 @@ impl GpuPrimitive {
         let values = layer_values(m.lobes.active(), m.alpha != AlphaMode::Blend);
         self.bindings.values[5..8].copy_from_slice(&values);
         let cloth = cloth_values(m.lobes.active());
-        self.bindings.values[9] = cloth;
-        queue.write_buffer(&self.bindings.uniform, 160, bytemuck::cast_slice(&cloth));
+        self.bindings.values[8][2..].copy_from_slice(&cloth);
+        queue.write_buffer(&self.bindings.uniform, 152, bytemuck::cast_slice(&cloth));
         if m.shading != amper_assets::Shading::Pbr {
             self.bindings.values[7][0] = 0.;
         }
@@ -4405,14 +4411,14 @@ struct MaterialBindings {
     team: TeamChannel,
     active_team: TeamChannel,
     uniform: Buffer,
-    values: [[f32; 4]; 10],
+    values: [[f32; 4]; 9],
     sampler: Sampler,
     emission_sampler: Option<Sampler>,
     pbr_samplers: [Option<Sampler>; 5],
     textures: [Option<u32>; 5],
     bc5_normal: bool,
     edge: [f32; 2],
-    stylised: Option<StylisedValues>,
+    stylised: Option<Box<StylisedValues>>,
 }
 
 impl MaterialBindings {
@@ -4485,10 +4491,9 @@ impl MaterialBindings {
         let l = material.map(|m| m.lobes.active()).unwrap_or_default();
         let [coat, grain, scatter] =
             layer_values(l, material.is_some_and(|m| m.alpha != AlphaMode::Blend));
-        let cloth = cloth_values(l);
-        let values = [
-            color, uv, params, glow_ao, mode, coat, grain, scatter, uv1, cloth,
-        ];
+        let mut uv1 = uv1;
+        uv1[2..].copy_from_slice(&cloth_values(l));
+        let values = [color, uv, params, glow_ao, mode, coat, grain, scatter, uv1];
         let textures = maps.map(|reference| reference.map(|r| r.texture));
         let team = material.map_or(TeamChannel::Off, |m| TeamChannel::new(m, emissive));
         let active_team = if team == TeamChannel::Off {
@@ -4496,7 +4501,14 @@ impl MaterialBindings {
         } else {
             team.active(&textures.map(|index| index.and_then(&get)))
         };
-        let uniform = Self::uniform(gpu, values, bc5_normal, edge, active_team, stylised);
+        let uniform = Self::uniform(
+            gpu,
+            values,
+            bc5_normal,
+            edge,
+            active_team,
+            stylised.as_ref(),
+        );
         let wrap = |r: amper_assets::TextureRef| {
             r.wrap.map(|mode| match mode {
                 Wrap::Repeat => AddressMode::Repeat,
@@ -4519,28 +4531,17 @@ impl MaterialBindings {
             textures,
             bc5_normal,
             edge,
-            stylised,
+            stylised: stylised.map(Box::new),
         }
     }
 
     fn uniform(
         gpu: &GpuCx<'_>,
-        [
-            color,
-            uv,
-            params,
-            glow_ao,
-            mode,
-            coat,
-            grain,
-            scatter,
-            uv1,
-            cloth,
-        ]: [[f32; 4]; 10],
+        [color, uv, params, glow_ao, mode, coat, grain, scatter, uv1]: [[f32; 4]; 9],
         bc5_normal: bool,
         edge: [f32; 2],
         team: TeamChannel,
-        stylised: Option<StylisedValues>,
+        stylised: Option<&StylisedValues>,
     ) -> Buffer {
         let flags = [
             f32::from(bc5_normal),
@@ -4550,13 +4551,11 @@ impl MaterialBindings {
         ];
         amper_client_core::heap_scope!(Wgpu);
         let data = [
-            color, uv, params, flags, glow_ao, mode, coat, grain, scatter, uv1, cloth,
+            color, uv, params, flags, glow_ao, mode, coat, grain, scatter, uv1,
         ];
         let buffer = gpu.device.create_buffer(&BufferDescriptor {
             label: Some("material parameters"),
-            size: (std::mem::size_of_val(&data)
-                + stylised.map_or(0, |values| std::mem::size_of_val(&values)))
-                as u64,
+            size: (std::mem::size_of_val(&data) + stylised.map_or(0, std::mem::size_of_val)) as u64,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -4565,7 +4564,7 @@ impl MaterialBindings {
         if let Some(values) = stylised {
             let after = std::mem::size_of_val(&data) as u64;
             gpu.queue
-                .write_buffer(&buffer, after, bytemuck::cast_slice(&values));
+                .write_buffer(&buffer, after, bytemuck::cast_slice(values));
         }
         buffer
     }
@@ -6029,6 +6028,27 @@ mod tests {
         ))?)
     }
 
+    #[test]
+    fn stock_materials_keep_their_uniform_size() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let defaults = AssetDefaults::new(&gpu, 16, &Default::default())?;
+        for style in [None, Some(crate::Stylised::default().values())] {
+            let bindings = MaterialBindings::new(
+                &gpu,
+                [[1., 1., 0., 0.]; 2],
+                None,
+                &defaults,
+                |_| None,
+                false,
+                ([0.; 2], style),
+            );
+            let extra = style.as_ref().map_or(0, std::mem::size_of_val);
+            assert_eq!(bindings.uniform.size(), (160 + extra) as u64);
+        }
+        Ok(())
+    }
+
     fn texture() -> amper_assets::Texture {
         amper_assets::Texture {
             name: "shared".into(),
@@ -6983,8 +7003,17 @@ mod tests {
     }
 }
 
-fn cloth_values(l: amper_assets::Lobes) -> [f32; 4] {
-    [l.weave, l.weave_threads, l.sheen, f32::from(l.twill)]
+// Use the unused half of uv1_scale. Two 12-bit strengths fit exactly in one float.
+// The sign selects twill. Keep the thread count at full precision for tiled UVs.
+fn cloth_values(l: amper_assets::Lobes) -> [f32; 2] {
+    if l.weave == 0. && l.sheen == 0. {
+        return [0.; 2];
+    }
+    let strengths = (l.weave * 4095.).round() + 4096. * (l.sheen * 4095.).round();
+    [
+        if l.twill { -strengths } else { strengths },
+        l.weave_threads,
+    ]
 }
 
 fn layer_values(l: amper_assets::Lobes, opaque: bool) -> [[f32; 4]; 3] {
