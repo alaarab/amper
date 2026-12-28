@@ -1,9 +1,10 @@
 """Prove sound after an interruption and typing in a running iOS sample, on the simulator.
 
 A simulator receives no phone call. This attaches the debugger to the sample, posts the notice iOS sends
-for a call, and watches whether the output stream still asks the mixer for sound. It needs no code in the app.
+for a call, and watches whether the output stream still asks the mixer for sound. The sign-in sample also switches fields for the typing check.
 Usage: xcrun python3 ci/ios-input.py UDID BUNDLE_ID OUTPUT_PREFIX   (with lldb on PYTHONPATH)
 """
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -157,6 +158,15 @@ def main(udid, bundle, prefix):
     run_for(2)
     sim("io", "screenshot", f"{prefix}-typed.png")
     halt()
+    state = Path(f"{prefix}-state")
+    before = state.read_text().endswith("password 5 characters, refocused")
+    inserted = to_field("insertText:", "z")
+    go()
+    run_for(2)
+    halt()
+    after = state.read_text().endswith("password 6 characters, refocused")
+    check("masked-refocus", before and bool(inserted) and after,
+          "the first key after switching away and back kept the five letters")
     process.Detach()
     lldb.SBDebugger.Destroy(debugger)
     if not all(results):
