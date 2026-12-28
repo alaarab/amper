@@ -610,3 +610,74 @@ fn window_quality_reserves_blockers_and_contacts_for_high() -> Result<(), Error>
     }
     Ok(())
 }
+
+/// How far the edge of the slab's shadow strays from a straight line, in pixels, with the darkest
+/// and brightest floor and the mean place of the edge. The slab stands askew to the map.
+fn shadow_edge(preset: Preset, soft: bool, round_edges: bool) -> Result<(f64, u8, u8, f64), Error> {
+    let (device, queue) = device(Limits::default())?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, _) = setup();
+    setup.set_shadow_settings(
+        preset,
+        ShadowSettings {
+            // Three centimetres to a texel, which is five pixels here.
+            atlas_size: 128,
+            strength: 0.8,
+            soft,
+            round_edges,
+            world_box: Some([Vec3::new(-2.0, -0.5, -2.0), Vec3::new(2.0, 1.0, 2.0)]),
+            ..ShadowSettings::for_preset(preset)
+        },
+    );
+    let mut scene = Scene::default();
+    scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+    scene.mesh(SLAB, Affine3A::from_rotation_y(0.3), &Look::default());
+    let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+    let image = capture(&gpu, &mut renderer, &scene, view(), EYE)?;
+    let at = |x: u32, y: u32| image[((y * SIDE + x) * 4) as usize];
+    let dark = image.iter().step_by(4).copied().min().unwrap();
+    let light = image.iter().step_by(4).copied().max().unwrap();
+    // Shadow along each column from the middle of the slab down past its edge.
+    let points: Vec<(f64, f64)> = (96..160)
+        .map(|x| {
+            let edge: f64 = (SIDE / 2..SIDE)
+                .map(|y| f64::from(light - at(x, y)) / f64::from(light - dark))
+                .sum();
+            (f64::from(x) - 127.5, edge)
+        })
+        .collect();
+    let count = points.len() as f64;
+    let mean = points.iter().map(|p| p.1).sum::<f64>() / count;
+    let rise = points.iter().map(|p| p.0 * (p.1 - mean)).sum::<f64>()
+        / points.iter().map(|p| p.0 * p.0).sum::<f64>();
+    let error = |p: &(f64, f64)| (p.1 - mean - rise * p.0).powi(2);
+    let stray = (points.iter().map(error).sum::<f64>() / count).sqrt();
+    Ok((stray, dark, light, mean))
+}
+
+#[test]
+fn round_edges_hide_the_squares_of_the_shadow_map() -> Result<(), Error> {
+    for (preset, soft) in [
+        (Preset::High, true),
+        (Preset::Medium, true),
+        (Preset::Medium, false),
+        (Preset::Mobile, false),
+    ] {
+        let plain = shadow_edge(preset, soft, false)?;
+        let round = shadow_edge(preset, soft, true)?;
+        assert!(
+            round.0 < 0.5 * plain.0,
+            "{preset:?}/{soft} strays {} then {}",
+            plain.0,
+            round.0
+        );
+        assert_eq!((plain.1, plain.2), (round.1, round.2), "{preset:?}/{soft}");
+        assert!(
+            (plain.3 - round.3).abs() < 2.5,
+            "{preset:?}/{soft} the edge moved from {} to {}",
+            plain.3,
+            round.3
+        );
+    }
+    Ok(())
+}

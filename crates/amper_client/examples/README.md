@@ -8,6 +8,7 @@ then read `lit_scene`; the rest are larger or test-specific.
 | [`hello_window`](hello_window.rs) | The smallest program: a window, a clear colour and one line of UI text. | `cargo run -p amper_client --example hello_window` |
 | [`lit_scene`](lit_scene/main.rs) | A lit 3D scene: procedural shapes, a sun with shadows, a point light and an orbiting camera. | `cargo run -p amper_client --example lit_scene` |
 | [`reference`](reference/main.rs) | Compare twenty finishes, a gallery and a river valley. | `cargo run -p amper_client --example reference -- materials` |
+| [`look_points`](look_points/main.rs) | One still scene per part of the picture, with GPU times. | `cargo run --release -p amper_client --example look_points -- --point outline` |
 | [`skinned_character`](skinned_character/main.rs) | A skinned character built in code, with a five-bone skeleton, a looping wave clip and a camera framing it. | `cargo run -p amper_client --example skinned_character` |
 | [`feature_tour`](feature_tour/main.rs) | A robot tracks a bouncing orb. Each landing drives impact effects, layer clocks and a HUD. | `cargo run -p amper_client --example feature_tour` |
 | [`practice`](practice/main.rs) | A complete small game: input, prediction, bots, HUD and a headless benchmark. Needs the `net` feature. | `cargo run -p amper_client --features net --example practice` |

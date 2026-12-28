@@ -650,6 +650,15 @@ pub struct Lobes {
     pub packed_coat: bool,
     /// Zero selects skin, one wax and two marble.
     pub wax_mix: f32,
+    /// Depth of a woven thread pattern from 0 (off) to 1. It follows the UVs of the normal map and
+    /// fades with distance before its threads get smaller than a pixel.
+    pub weave: f32,
+    /// Threads across one UV unit.
+    pub weave_threads: f32,
+    /// Weave in diagonal ribs like denim instead of over and under.
+    pub twill: bool,
+    /// Strength of the soft light that fibres catch at grazing angles.
+    pub sheen: f32,
 }
 impl Default for Lobes {
     fn default() -> Self {
@@ -670,6 +679,10 @@ impl Default for Lobes {
             wax_mix: 0.,
             scattering_radius: 0.065,
             packed_coat: false,
+            weave: 0.,
+            weave_threads: 120.,
+            twill: false,
+            sheen: 0.,
         }
     }
 }
@@ -680,6 +693,9 @@ impl Lobes {
         self.coat_x = self.coat_x.clamp(-1., 1.);
         self.coat_y = self.coat_y.clamp(-1., 1.);
         self.transmission_depth = self.transmission_depth.clamp(0., 1.);
+        self.weave = self.weave.clamp(0., 1.);
+        self.weave_threads = self.weave_threads.max(0.);
+        self.sheen = self.sheen.clamp(0., 1.);
         if !self.clearcoat_enabled {
             self.clearcoat = 0.;
         }

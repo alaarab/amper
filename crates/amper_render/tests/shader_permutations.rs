@@ -57,6 +57,21 @@ fn default_and_stand_in_materials_compile_for_each_backend() {
         textures: vec![],
     };
 
+    let stylised = MaterialModule {
+        label: "stylised".into(),
+        source: concat!(
+            include_str!("../shaders/default_material.wgsl"),
+            include_str!("../shaders/stylised.wgsl"),
+            include_str!("../shaders/stylised_ink.wgsl"),
+        )
+        .into(),
+        passes: ["stylised_forward", "stylised_solid", "toon_ink"]
+            .map(|fragment| MaterialPass::new(Opaque, "mesh_vertex", Some(fragment)))
+            .into(),
+        textures: vec![],
+    };
+    compiles(&stylised, Preset::Mobile);
+
     for (preset, terrain_source) in [
         (
             Preset::High,
@@ -73,7 +88,7 @@ fn default_and_stand_in_materials_compile_for_each_backend() {
             passes: vec![MaterialPass::new(Opaque, "mesh_vertex", Some("terrain"))],
             textures: vec![],
         };
-        for descriptor in [&default, &emissive, &actor, &terrain, &marker] {
+        for descriptor in [&default, &emissive, &stylised, &actor, &terrain, &marker] {
             compiles(descriptor, preset);
         }
 
@@ -82,6 +97,17 @@ fn default_and_stand_in_materials_compile_for_each_backend() {
             ..Default::default()
         }
         .wgsl_source(preset);
+        let smoothed = PostProcess {
+            smooth_edges: true,
+            dither: true,
+            ..Default::default()
+        }
+        .wgsl_source(preset);
+        let (module, info) = validate("smoothed post", &smoothed);
+        for entry in &module.entry_points {
+            translate("smoothed post", &module, &info, entry, false);
+            write_glsl("smoothed post", &module, &info, entry);
+        }
         let (module, info) = validate("post", &post);
         assert!(
             module

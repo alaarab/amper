@@ -98,6 +98,7 @@
   - [Build a visual shader](visual-shader.md)
   - [Edit shader stages](shader-stages.md)
   - [Clearcoat, brushed metal and scattering](material-lobes.md)
+  - [Stylised characters](stylised-characters.md)
   - [Compare materials under a moving light](material-reference.md)
 - [Editor shortcuts](shortcuts.md)
 - [Check editor performance](editor-performance.md)

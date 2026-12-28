@@ -121,8 +121,19 @@ fn horizons(v: Screen, pixel: vec2<i32>, dims: vec2<i32>, z: f32, normal: vec3<f
     return horizons(v, p, dims, depth_at(p), n.xyz * 2.0 - 1.0);
 }
 
+@fragment fn gtao_smooth(v: Screen) -> @location(0) vec4<f32> {
+    return smooth_light(v, true);
+}
+
 @fragment fn gtao_composite(v: Screen) -> @location(0) vec4<f32> {
-    let light = bilateral(v, true);
+    return lit_receiver(v, bilateral(v, true));
+}
+
+@fragment fn gtao_composite_smooth(v: Screen) -> @location(0) vec4<f32> {
+    return lit_receiver(v, upsample_light(v, true, false));
+}
+
+fn lit_receiver(v: Screen, light: vec4<f32>) -> vec4<f32> {
     if effects.ao_flags.w == 0u { return light; }
     // No albedo G-buffer. Use the full-resolution opaque receiver colour
     // as a reflectance proxy after filtering the incident light.

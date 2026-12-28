@@ -100,6 +100,7 @@ pub mod shader_graph;
 mod shadows;
 pub mod sky;
 mod ssao;
+mod stylised;
 #[cfg(feature = "dev")]
 pub mod thumbnail;
 
@@ -121,6 +122,7 @@ pub use renderer::{
 };
 pub use shadows::{Cascade, DirectionalLight, LightingFrame, ShadowFrame, ShadowSettings};
 pub use ssao::{Ao, ContactSettings, SsaoNormals, SsaoSettings};
+pub use stylised::{FaceShadow, Stylised};
 pub use wgpu;
 
 /// Handle to a registered static world, valid until that world is dropped.
@@ -1758,6 +1760,10 @@ pub struct RenderSetup {
     pub volumetric_fog: bool,
     /// Customize stock asset passes, retaining alpha mode and sidedness.
     pub stock_material: Option<fn(MaterialModule) -> MaterialModule>,
+    /// Give stock cut-out materials such as hair cards, leaves and fences an edge one pixel wide
+    /// instead of a hard one. It needs the four samples of High and does nothing elsewhere. A
+    /// game's own shader can call `cutout_samples`. Off by default.
+    pub smooth_cutouts: bool,
     /// Default image effects and colour grading.
     pub post: PostProcess,
     /// Camera effects until a scene sets its own with [`Scene::set_camera_effects`].
@@ -1793,6 +1799,7 @@ pub struct RenderSetup {
     pub profile_passes: bool,
     character_shading: Vec<(ModelId, [f32; 2])>,
     emissive_models: Vec<ModelId>,
+    stylised: Vec<(ModelId, std::sync::Arc<stylised::StylisedModel>)>,
     #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
     shader_paths: std::collections::BTreeMap<u32, renderer::live::Watched>,
     modules: Vec<renderer::ModuleEntry>,
@@ -1828,6 +1835,7 @@ impl Default for RenderSetup {
             volumetric_fog: true,
             stock_material: None,
             highlights: Highlights::default(),
+            smooth_cutouts: false,
             post: PostProcess::default(),
             camera_effects: CameraEffects::default(),
             film_grain: None,
@@ -1849,6 +1857,7 @@ impl Default for RenderSetup {
             profile_passes: false,
             character_shading: Vec::new(),
             emissive_models: Vec::new(),
+            stylised: Vec::new(),
             #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
             shader_paths: Default::default(),
             modules: Vec::new(),
@@ -2112,6 +2121,35 @@ impl RenderSetup {
         if strengths != [0.; 2] {
             self.character_shading.push((id, strengths));
         }
+    }
+
+    /// Draws a model in flat light with one step into a painted shadow. `style` holds for every
+    /// material without settings of its own. Other models do not change.
+    ///
+    /// ```
+    /// use amper_render::{ModelId, RenderSetup, Stylised};
+    /// let mut setup = RenderSetup::default();
+    /// setup.set_stylised(ModelId(2), Stylised { rim_pixels: 1., ..Default::default() });
+    /// setup.set_stylised_material(ModelId(2), "eyes", Stylised { unlit: true, ..Default::default() });
+    /// ```
+    pub fn set_stylised(&mut self, id: ModelId, style: Stylised) {
+        self.stylised_model(id).every = style;
+    }
+
+    /// Settings for the materials named `material` of a stylised model.
+    pub fn set_stylised_material(&mut self, id: ModelId, material: &str, style: Stylised) {
+        let named = &mut self.stylised_model(id).named;
+        named.retain(|(name, _)| name != material);
+        named.push((material.into(), style));
+    }
+
+    fn stylised_model(&mut self, id: ModelId) -> &mut stylised::StylisedModel {
+        let index =
+            (self.stylised.iter().position(|(model, _)| *model == id)).unwrap_or_else(|| {
+                self.stylised.push((id, Default::default()));
+                self.stylised.len() - 1
+            });
+        std::sync::Arc::make_mut(&mut self.stylised[index].1)
     }
 
     /// Registers a soft, transparent ground disc for [Scene::ground_shadow].

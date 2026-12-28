@@ -7,6 +7,25 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `RenderSetup::set_stylised` draws a model in flat light with one step into a
+  painted shadow, a face shadow from a map that follows the sun, a rim measured in
+  pixels, one highlight band on hair and ink where forms overlap. See the new chapter in the book.
+- `RenderSetup::smooth_cutouts` gives stock cut-out materials such as hair cards,
+  leaves and fences an edge one pixel wide on High. Off by default.
+- `Lobes::weave`, `weave_threads`, `twill` and `sheen` draw woven cloth without a
+  texture. The threads fade before they shimmer.
+- `PostProcess::smooth_ao` removes the woven pattern from ambient occlusion,
+  `PostProcess::smooth_edges` smooths jagged edges, drawn outlines and glowing
+  shapes without history, and `PostProcess::dither` hides rings in dark
+  gradients on High. All start off. A `PostProcess` literal that names every
+  field needs the three new ones.
+- `ShadowSettings::round_edges` hides the squares of the shadow map along
+  shadow edges on every preset. Off by default.
+- The `look_points` example renders one scene per part of the picture and
+  reports GPU times.
+
 ## [0.3.31]
 
 ### Fixed

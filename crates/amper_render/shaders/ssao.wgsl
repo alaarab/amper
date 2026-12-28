@@ -154,7 +154,64 @@ fn estimate(v: Screen, dims: vec2<i32>, z: f32, center: vec3<f32>, normal: vec3<
     return vec4(vec3(result.r), 1.0);
 }
 
+// Average the estimate over its noise pattern, at the estimate's own resolution. A sample
+// counts by how near it lies to the plane of the surface, so a crease keeps its full depth
+// and nothing leaks round a silhouette.
+fn smooth_light(v: Screen, gtao: bool) -> vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(ao_input));
+    let depth_dims = vec2<i32>(textureDimensions(depth));
+    let coord = vec2<i32>(v.position.xy);
+    var sum = decode_light(coord, gtao);
+    let pixel = depth_pixel(v.uv, depth_dims);
+    let z = depth_at(pixel);
+    if z >= 1.0 { return sum; }
+    let center = pixel_world(pixel, depth_dims, z);
+    let normal = cross(depth_tangent(pixel, vec2(0, 1), depth_dims, z, center),
+        depth_tangent(pixel, vec2(1, 0), depth_dims, z, center));
+    let normal_sq = dot(normal, normal);
+    if !(normal_sq > 1e-16 && normal_sq < 1e30) { return sum; }
+    let n = normal * inverseSqrt(normal_sq);
+    let radius = effects.ao_settings.x;
+    var norm = 1.0;
+    for (var y = -2; y <= 2; y += 1) {
+        for (var x = -2; x <= 2; x += 1) {
+            let tap = coord + vec2(x, y);
+            // Every other neighbour, like the dark squares of a chessboard, spans the pattern.
+            if (x == 0 && y == 0) || ((x + y) & 1) != 0 { continue; }
+            if any(tap < vec2(0)) || any(tap >= dims) { continue; }
+            let tap_pixel = depth_pixel((vec2<f32>(tap) + 0.5) / vec2<f32>(dims), depth_dims);
+            let tap_z = depth_at(tap_pixel);
+            if tap_z >= 1.0 { continue; }
+            let delta = pixel_world(tap_pixel, depth_dims, tap_z) - center;
+            let near = 1.0 - smoothstep(0.5 * radius, radius, length(delta));
+            let flat_part = 1.0 - smoothstep(0.02 * radius, 0.12 * radius, abs(dot(delta, n)));
+            // The outer ring counts half, which makes the kernel a tent one sample wide.
+            let ring = select(1.0, 0.5, abs(x) == 2) * select(1.0, 0.5, abs(y) == 2);
+            let w = near * flat_part * ring;
+            sum += decode_light(tap, gtao) * w;
+            norm += w;
+        }
+    }
+    return sum / norm;
+}
+
+// Negative alpha marks contact-limited history. The picture wants its plain visibility.
+fn decode_light(coord: vec2<i32>, gtao: bool) -> vec4<f32> {
+    var light = textureLoad(ao_input, coord, 0);
+    if gtao && light.a < 0.0 { light.a = -1.0 - light.a; }
+    return light;
+}
+
+@fragment fn smooth_estimate(v: Screen) -> @location(0) vec4<f32> {
+    return smooth_light(v, false);
+}
+
 fn bilateral(v: Screen, gtao: bool) -> vec4<f32> {
+    return upsample_light(v, gtao, gtao);
+}
+
+// `wide` covers the noise of a raw estimate. A smoothed one needs its four neighbours only.
+fn upsample_light(v: Screen, gtao: bool, wide: bool) -> vec4<f32> {
     let neutral = select(vec4(1.0), vec4(0.0, 0.0, 0.0, 1.0), gtao);
     let dims = vec2<i32>(textureDimensions(ao_input));
     let depth_dims = vec2<i32>(textureDimensions(depth));
@@ -167,8 +224,8 @@ fn bilateral(v: Screen, gtao: bool) -> vec4<f32> {
     let center = pixel_world(pixel, depth_dims, z);
     var sum = vec4(0.0);
     var norm = 0.0;
-    let start = select(vec2(0), vec2<i32>(round(blend)) - 1, gtao);
-    let end = start + select(1, 2, gtao);
+    let start = select(vec2(0), vec2<i32>(round(blend)) - 1, wide);
+    let end = start + select(1, 2, wide);
     for (var y = start.y; y <= end.y; y += 1) {
         for (var x = start.x; x <= end.x; x += 1) {
             let offset = vec2(x, y);
