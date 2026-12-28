@@ -94,7 +94,14 @@ fn lit_materials_translate_to_metal() {
         assert_ne!(on, source);
         on
     };
+    let stylised = [
+        stock,
+        include_str!("../shaders/stylised.wgsl"),
+        include_str!("../shaders/stylised_ink.wgsl"),
+    ]
+    .concat();
     let materials = [
+        ("stylised", stylised),
         ("stock", stock.to_owned()),
         ("stock-reflections", reflections(stock)),
         ("emissive", emissive.clone()),

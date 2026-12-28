@@ -4993,3 +4993,40 @@ fn ink_respects_the_material_cutoff() -> Result<(), Error> {
     assert_eq!(changed, 0);
     Ok(())
 }
+
+#[test]
+fn bloom_clears_on_an_empty_frame_after_resize() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0., 0., 0., 1.]);
+    setup.post.bloom = Some(amper_render::BloomSettings {
+        intensity: 1.,
+        iterations: 8,
+        ..Default::default()
+    });
+    let mut bright = Scene::default();
+    bright.set_background([8., 0., 4.]);
+    let dark = Scene::default();
+    for preset in [Preset::High, Preset::Medium] {
+        let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+        for size in [[SIDE; 2], [2 * SIDE, 33], [SIDE, 1], [SIDE; 2]] {
+            let mut draw = |scene| {
+                capture_size(
+                    &gpu,
+                    &mut renderer,
+                    scene,
+                    SceneOverlays::default(),
+                    0.,
+                    size,
+                )
+            };
+            let empty = draw(&dark)?;
+            assert!(empty.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
+            assert!(draw(&bright)?[0] > 0);
+            assert!(draw(&dark)? == empty);
+            assert!(draw(&bright)?[0] > 0);
+        }
+    }
+    Ok(())
+}

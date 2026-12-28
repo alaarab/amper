@@ -71,6 +71,17 @@ fn default_and_stand_in_materials_compile_for_each_backend() {
         textures: vec![],
     };
     compiles(&stylised, Preset::Mobile);
+    let mobile = PostProcess {
+        smooth_edges: true,
+        dither: true,
+        ..Default::default()
+    }
+    .wgsl_source(Preset::Mobile);
+    let (module, info) = validate("mobile post", &mobile);
+    for entry in &module.entry_points {
+        translate("mobile post", &module, &info, entry, false);
+        write_glsl("mobile post", &module, &info, entry);
+    }
 
     for (preset, terrain_source) in [
         (
