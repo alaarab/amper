@@ -98,7 +98,7 @@ pub struct PostProcess {
     /// overrides.
     pub ssao: Option<crate::SsaoSettings>,
     /// Average the noise out of ambient occlusion with a depth-aware filter at half resolution.
-    /// Off by default. Contact shading has no noise and skips it.
+    /// It also clears the ragged fringe of contact shading. Off by default.
     pub smooth_ao: bool,
     /// Smooth jagged edges of the main view while it is graded, before the UI is drawn. It needs
     /// no motion vectors, history or extra target, so it suits the tiers without multisampling.

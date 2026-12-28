@@ -223,13 +223,56 @@ fn linear_to_display(c: vec3<f32>) -> vec3<f32> {
     return select(power, 12.92 * c, c <= vec3(0.0031308));
 }
 
+fn shadow_tap(uv: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>, z: f32) -> f32 {
+    return textureSampleCompareLevel(shadow_atlas, shadow_sampler, clamp(uv, lo, hi), z);
+}
+
+// A tent weighs every map texel by how near it lies, so the light changes evenly as the
+// receiver crosses the grid and the squares of the map do not show. Each bilinear lookup
+// covers up to four texels. Its place between them carries their weights.
+fn wide_tent(uv: vec2<f32>, texel: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>, z: f32) -> f32 {
+    let at = uv / texel + 0.5;
+    let corner = floor(at);
+    let f = at - corner;
+    let origin = (corner - 0.5) * texel;
+    let first = 4.0 - 3.0 * f;
+    let last = 1.0 + 3.0 * f;
+    let a = origin + ((3.0 - 2.0 * f) / first - 2.0) * texel;
+    let b = origin + ((3.0 + f) / 7.0) * texel;
+    let c = origin + (f / last + 2.0) * texel;
+    let top = first.x * shadow_tap(a, lo, hi, z) + 7.0 * shadow_tap(vec2(b.x, a.y), lo, hi, z)
+        + last.x * shadow_tap(vec2(c.x, a.y), lo, hi, z);
+    let middle = first.x * shadow_tap(vec2(a.x, b.y), lo, hi, z) + 7.0 * shadow_tap(b, lo, hi, z)
+        + last.x * shadow_tap(vec2(c.x, b.y), lo, hi, z);
+    let bottom = first.x * shadow_tap(vec2(a.x, c.y), lo, hi, z)
+        + 7.0 * shadow_tap(vec2(b.x, c.y), lo, hi, z) + last.x * shadow_tap(c, lo, hi, z);
+    return (first.y * top + 7.0 * middle + last.y * bottom) / 144.0;
+}
+
+// The same over three by three texels, for phones.
+fn small_tent(uv: vec2<f32>, texel: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>, z: f32) -> f32 {
+    let at = uv / texel + 0.5;
+    let corner = floor(at);
+    let f = at - corner;
+    let origin = (corner - 0.5) * texel;
+    let first = 3.0 - 2.0 * f;
+    let last = 1.0 + 2.0 * f;
+    let a = origin + ((2.0 - f) / first - 1.0) * texel;
+    let c = origin + (f / last + 1.0) * texel;
+    let top = first.x * shadow_tap(a, lo, hi, z) + last.x * shadow_tap(vec2(c.x, a.y), lo, hi, z);
+    let bottom = first.x * shadow_tap(vec2(a.x, c.y), lo, hi, z) + last.x * shadow_tap(c, lo, hi, z);
+    return (first.y * top + last.y * bottom) / 16.0;
+}
+
 fn filter_cascade(uv: vec2<f32>, texel: vec2<f32>, min_uv: vec2<f32>, max_uv: vec2<f32>, z: f32, index: u32) -> f32 {
     let across = vec2(1.0, frame.shadow_settings.w);
     var lit = 0.0;
+    let round = frame.shadow_filter.y > 0.0;
     if frame.caster_bias.w > 0.0 {
         if frame.penumbra_scale[index] > 0.0 {
             return soft_visibility(uv, texel, min_uv, max_uv, z, frame.penumbra_scale[index]);
         }
+        if round { return wide_tent(uv, texel, min_uv, max_uv, z); }
         let a = frame.shadow_offsets[0] * across.xyxy;
         let b = frame.shadow_offsets[1] * across.xyxy;
         lit = 0.25 * (
@@ -239,6 +282,7 @@ fn filter_cascade(uv: vec2<f32>, texel: vec2<f32>, min_uv: vec2<f32>, max_uv: ve
             + textureSampleCompareLevel(shadow_atlas, shadow_sampler, clamp(uv + b.zw, min_uv, max_uv), z)
         );
     } else {
+        if round { return small_tent(uv, texel, min_uv, max_uv, z); }
         lit = textureSampleCompareLevel(shadow_atlas, shadow_sampler, clamp(uv, min_uv, max_uv), z);
     }
     return lit;

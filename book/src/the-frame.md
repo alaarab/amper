@@ -527,6 +527,20 @@ and a positive `sun_radius`, WebGPU searches for blockers. The farther they
 are from the receiver, the wider the filter. `sun_radius` is the tangent of
 the angular radius.
 Set it to zero for fixed four-tap PCF, also used for soft shadows on WebGL2.
+
+Four taps leave the squares of the shadow map visible as lumps along the edge of a shadow,
+most of all under small units. Set `round_edges` to weigh the map evenly. It works on every
+preset, with nine lookups for soft shadows and four for hard ones. The edge gets a little
+wider. A positive `sun_radius` keeps its own filter.
+
+```rust,ignore
+for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+    let mut shadows = setup.shadow_settings(preset);
+    shadows.round_edges = true;
+    setup.set_shadow_settings(preset, shadows);
+}
+```
+
 Inspect individual tiles with `shadow-map-0` through `shadow-map-3`.
 
 The 24 cm contact ray in the example sees only opaque surfaces in the
@@ -582,7 +596,8 @@ objects can leave brief trails because reprojection uses camera motion.
 
 Eight samples leave a woven pattern on units and floors. Set `smooth_ao` to average it out
 with a filter that stays on one surface. It works for both algorithms and costs nothing on
-frames without occlusion. Contact shading has no noise and skips it.
+frames without occlusion. It also clears the ragged fringe that contact shading leaves
+beside thin objects.
 
 ```rust,ignore
 setup.post.smooth_ao = true;

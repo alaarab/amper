@@ -157,7 +157,7 @@ cargo run --release -p amper_client --example look_points -- \
 ```
 
 - `--on` takes a list of `ssao`, `gtao`, `taa`, `contact`, `upscale`, `smooth-ao`,
-  `smooth-edges` and `dither`.
+  `smooth-edges`, `dither`, `round-shadows` and `sun-size`.
 - `--size 2340x1080` sets the output size.
 - `--timing 80` renders 80 frames and prints the adapter and the median GPU time of each pass.
   Check the adapter name. A machine with two cards may pick the other one.

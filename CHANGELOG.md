@@ -14,6 +14,8 @@ change a JSON key.
   shapes without history, and `PostProcess::dither` hides rings in dark
   gradients on High. All start off. A `PostProcess` literal that names every
   field needs the three new ones.
+- `ShadowSettings::round_edges` hides the squares of the shadow map along
+  shadow edges on every preset. Off by default.
 - The `look_points` example renders one scene per part of the picture and
   reports GPU times.
 

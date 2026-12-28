@@ -5,8 +5,8 @@ use amper_client::{
     glam::{Affine3A, Quat, Vec3, camera::rh},
     render::{
         Ao, BloomSettings, DirectionalLight, FogSettings, FrameInputs, LightingFrame, Look,
-        MaterialModule, ModelId, PointLight, PostInput, Preset, Reflections, Scene, SsaoNormals,
-        SsaoSettings, Tonemapper, primitives, sky,
+        MaterialModule, ModelId, PointLight, PostInput, Preset, Reflections, Scene, ShadowSettings,
+        SsaoNormals, SsaoSettings, Tonemapper, primitives, sky,
     },
     settings::QualityPreset,
 };
@@ -80,11 +80,13 @@ impl Point {
 }
 
 /// Options that a run can compare with the plain scene.
-pub const SWITCHES: [&str; 8] = [
+pub const SWITCHES: [&str; 10] = [
     "ssao",
     "gtao",
     "taa",
     "contact",
+    "round-shadows",
+    "sun-size",
     "upscale",
     "smooth-ao",
     "smooth-edges",
@@ -209,6 +211,12 @@ impl Points {
         }
         // The display settings of the host would otherwise pick the method.
         cx.settings.display.quality.ao = None;
+        let mut shadows = ShadowSettings::for_preset(preset);
+        shadows.round_edges = on.on("round-shadows");
+        if on.on("sun-size") {
+            shadows.sun_radius = 0.03;
+        }
+        cx.render.set_shadow_settings(preset, shadows);
         if on.on("contact") {
             cx.render.contacts = Some(amper_render::ContactSettings::for_preset(preset, 0.4));
         }

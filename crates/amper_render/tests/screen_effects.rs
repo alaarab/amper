@@ -4234,6 +4234,25 @@ fn smoothed_occlusion_stays_off_a_foreground_plane() -> Result<(), Error> {
     Ok(())
 }
 
+fn smoothed_contact(smooth: bool) -> Result<Vec<u8>, Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, scene) = corner();
+    setup.contacts = Some(amper_render::ContactSettings::for_preset(Preset::High, 0.4));
+    setup.post.smooth_ao = smooth;
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    capture(&gpu, &mut renderer, &scene, SceneOverlays::default())
+}
+
+#[test]
+fn smoothing_keeps_the_weight_of_contact_shading() -> Result<(), Error> {
+    let (raw, smooth) = (smoothed_contact(false)?, smoothed_contact(true)?);
+    assert!(raw != smooth, "the filter did not run");
+    let (before, after) = (moments(&raw).0, moments(&smooth).0);
+    assert!((before - after).abs() < 1., "{before} became {after}");
+    Ok(())
+}
+
 /// White above a shallow slope, black below it.
 fn slope() -> (RenderSetup, Scene) {
     let id = ModelId(0xff02);
@@ -4371,6 +4390,7 @@ fn look_switches_match_their_golden_pictures() -> Result<(), Error> {
             "smooth-gtao",
             smoothed_corner(Preset::High, amper_render::Ao::Gtao, true, SIDE)?,
         ),
+        ("smooth-contact", smoothed_contact(true)?),
         ("smooth-edges", smoothed_slope(Preset::Medium, true, 0.85)?),
         ("dither", flat_grey(Preset::High, 100.5 / 255., true)?),
     ] {

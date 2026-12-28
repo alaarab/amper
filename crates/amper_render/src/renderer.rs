@@ -1503,7 +1503,7 @@ impl Renderer {
                 Ssao::new(
                     device,
                     ssao_normals,
-                    (horizon, setup.post.smooth_ao && contacts.is_none()),
+                    (horizon, setup.post.smooth_ao),
                     preset.color_format(),
                     (preset.samples(), format.depth),
                     &collector,
@@ -5271,7 +5271,11 @@ impl Renderer {
                 self.uniforms.set_frame(5 + i, &uniform);
             }
         }
-        let soft = if settings.soft { 2.5 } else { 1.0 };
+        let soft = match (settings.soft, settings.round_edges) {
+            (true, _) => 2.5,
+            (false, true) => 1.5,
+            (false, false) => 1.0,
+        };
         for (index, cascade) in shadow.cascades.iter().take(settings.count).enumerate() {
             uniform.view_projection = cascade.clip;
             uniform.caster_bias[0] = -settings.depth_bias * soft * cascade.texel_size;
