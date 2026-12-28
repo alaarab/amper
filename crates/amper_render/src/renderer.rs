@@ -1503,7 +1503,7 @@ impl Renderer {
                 Ssao::new(
                     device,
                     ssao_normals,
-                    horizon,
+                    (horizon, setup.post.smooth_ao && contacts.is_none()),
                     preset.color_format(),
                     (preset.samples(), format.depth),
                     &collector,
@@ -4687,7 +4687,7 @@ impl Renderer {
                         self.ao_previous.2.wrapping_add(1),
                     );
                 }
-                total_draws += 2;
+                total_draws += ssao.draws();
             }
         }
         if !normal_frame {

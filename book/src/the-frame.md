@@ -580,6 +580,14 @@ proxy for diffuse reflectance, so surfaces in deep shadow can receive too
 little bounce. Off-screen surfaces cannot contribute. Fast-moving
 objects can leave brief trails because reprojection uses camera motion.
 
+Eight samples leave a woven pattern on units and floors. Set `smooth_ao` to average it out
+with a filter that stays on one surface. It works for both algorithms and costs nothing on
+frames without occlusion. Contact shading has no noise and skips it.
+
+```rust,ignore
+setup.post.smooth_ao = true;
+```
+
 ### GPU cost at 1920 × 1080
 
 Apple M4 (10 GPU cores), Metal, High with 4× MSAA, depth-derived normals,

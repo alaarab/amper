@@ -189,6 +189,15 @@ pub fn engine_shaders() -> Result<Vec<Shader>, String> {
             &format!("post/{preset:?}"),
             &crate::PostProcess::default().wgsl_source(preset),
         )?);
+        out.extend(shaders(
+            &format!("smoothed post/{preset:?}"),
+            &crate::PostProcess {
+                smooth_edges: true,
+                dither: true,
+                ..Default::default()
+            }
+            .wgsl_source(preset),
+        )?);
     }
     let (apply, grid) = crate::fog::sources();
     let (reflections, hiz) = crate::reflections::sources(true, false);

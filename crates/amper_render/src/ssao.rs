@@ -187,6 +187,8 @@ pub(crate) struct Ssao {
     estimate_layout: BindGroupLayout,
     composite_layout: BindGroupLayout,
     estimate: RenderPipeline,
+    /// Averages the noise out of the estimate before the composite, when the setup asks for it.
+    smooth: Option<RenderPipeline>,
     composite: RenderPipeline,
 }
 
@@ -194,6 +196,7 @@ pub(crate) struct SsaoTargets {
     pub prepass: Option<NormalsTargets>,
     estimate: BindGroup,
     ao: TextureView,
+    smooth: Option<(TextureView, BindGroup)>,
     history: Option<History>,
     composite: BindGroup,
 }
@@ -206,7 +209,8 @@ impl SsaoTargets {
             .history
             .iter()
             .flat_map(|h| [&h.previous, &h.depth].into_iter().chain(&h.opaque));
-        prepass.chain([&self.ao]).chain(history)
+        let smooth = self.smooth.iter().map(|(view, _)| view);
+        prepass.chain([&self.ao]).chain(smooth).chain(history)
     }
 }
 
@@ -238,7 +242,7 @@ impl Ssao {
     pub fn new(
         device: &Device,
         normals: SsaoNormals,
-        horizon: Option<Horizon>,
+        (horizon, smooth): (Option<Horizon>, bool),
         color: TextureFormat,
         (samples, depth_format): (u32, TextureFormat),
         collector: &crate::pipeline_stats::PipelineCollector,
@@ -301,6 +305,24 @@ impl Ssao {
                 TextureFormat::Rgba8Unorm
             },
         );
+        let smooth_pipeline = smooth.then(|| {
+            fullscreen(
+                crate::pipeline_stats::PipelineCtx::with_cache(device, collector, cache),
+                "occlusion smoothing",
+                if gtao { GTAO_WGSL } else { SSAO_WGSL },
+                if gtao {
+                    "gtao_smooth"
+                } else {
+                    "smooth_estimate"
+                },
+                &composite_layout,
+                if gtao {
+                    TextureFormat::Rgba16Float
+                } else {
+                    TextureFormat::Rgba8Unorm
+                },
+            )
+        });
         let mut output = multiply_color_target(color);
         if gtao {
             // RGB is additive bounce, alpha attenuates the existing scene.
@@ -318,7 +340,11 @@ impl Ssao {
                 "SSAO composite"
             },
             if gtao { GTAO_WGSL } else { SSAO_WGSL },
-            if gtao { "gtao_composite" } else { "composite" },
+            match (gtao, smooth) {
+                (true, true) => "gtao_composite_smooth",
+                (true, false) => "gtao_composite",
+                (false, _) => "composite",
+            },
             &composite_layout,
             (samples, Some(depth_format)),
             output,
@@ -329,6 +355,7 @@ impl Ssao {
             estimate_layout,
             composite_layout,
             estimate,
+            smooth: smooth_pipeline,
             composite,
         }
     }
@@ -459,16 +486,39 @@ impl Ssao {
             ]);
         }
         let estimate = bind(&self.estimate_layout, &entries);
-        let mut entries = vec![view_entry(1, scene_depth), view_entry(2, &ao), params];
-        if let Some(h) = &history {
-            entries.push(view_entry(6, h.opaque.as_ref().unwrap_or(scene_depth)));
-        }
-        let composite = bind(&self.composite_layout, &entries);
+        let read = |ao: &TextureView| {
+            let mut entries = vec![
+                view_entry(1, scene_depth),
+                view_entry(2, ao),
+                params.clone(),
+            ];
+            if let Some(h) = &history {
+                entries.push(view_entry(6, h.opaque.as_ref().unwrap_or(scene_depth)));
+            }
+            bind(&self.composite_layout, &entries)
+        };
+        let raw = read(&ao);
+        let (smooth, composite) = if self.smooth.is_some() {
+            let texture = ao.texture();
+            let view = target(
+                device,
+                "smoothed occlusion",
+                [texture.width(), texture.height()],
+                texture.format(),
+                1,
+                TextureUsages::TEXTURE_BINDING,
+            );
+            let composite = read(&view);
+            (Some((view, raw)), composite)
+        } else {
+            (None, raw)
+        };
         SsaoTargets {
             prepass,
             history,
             estimate,
             ao,
+            smooth,
             composite,
         }
     }
@@ -476,6 +526,11 @@ impl Ssao {
     /// Opaque colour destination for temporal processing, absent when history needs no colour copy.
     pub fn resolve(targets: &SsaoTargets) -> Option<&TextureView> {
         targets.history.as_ref()?.opaque.as_ref()
+    }
+
+    /// Fullscreen draws per frame, including the composite.
+    pub fn draws(&self) -> usize {
+        2 + usize::from(self.smooth.is_some())
     }
 
     /// Records the sampling passes that estimate visibility around each surface.
@@ -499,6 +554,20 @@ impl Ssao {
         {
             copy(encoder, color, input);
         }
+        // One pair of timestamps spans the estimate and its smoothing.
+        let (first, last) = match timing {
+            Some(t) if self.smooth.is_some() => (
+                Some(RenderPassTimestampWrites {
+                    end_of_pass_write_index: None,
+                    ..t.clone()
+                }),
+                Some(RenderPassTimestampWrites {
+                    beginning_of_pass_write_index: None,
+                    ..t
+                }),
+            ),
+            t => (t, None),
+        };
         blit(
             encoder,
             if self.horizon.is_some() {
@@ -509,12 +578,24 @@ impl Ssao {
             &targets.ao,
             &self.estimate,
             &targets.estimate,
-            timing,
+            first,
             (stats, FrameStage::Post),
         );
         if let Some(h) = &targets.history {
             copy(encoder, &targets.ao, &h.previous);
             copy(encoder, &h.scene_depth, &h.depth);
+        }
+        if let Some((pipeline, (view, inputs))) = self.smooth.as_ref().zip(targets.smooth.as_ref())
+        {
+            blit(
+                encoder,
+                "occlusion smoothing",
+                view,
+                pipeline,
+                inputs,
+                last,
+                (stats, FrameStage::Post),
+            );
         }
     }
 

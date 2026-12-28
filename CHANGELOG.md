@@ -7,6 +7,16 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `PostProcess::smooth_ao` removes the woven pattern from ambient occlusion,
+  `PostProcess::smooth_edges` smooths jagged edges, drawn outlines and glowing
+  shapes without history, and `PostProcess::dither` hides rings in dark
+  gradients on High. All start off. A `PostProcess` literal that names every
+  field needs the three new ones.
+- The `look_points` example renders one scene per part of the picture and
+  reports GPU times.
+
 ## [0.3.31]
 
 ### Fixed

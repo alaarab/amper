@@ -4124,3 +4124,269 @@ fn camera_effect_perspective_shutter() -> Result<(), Error> {
     check_post_budget(&device, &mut times);
     Ok(())
 }
+
+/// Mean absolute step between neighbours on the left plane, where the light changes slowly.
+fn roughness(image: &[u8], side: u32) -> f64 {
+    let at = |x, y| image[((y * side + x) * 4) as usize];
+    let (mut sum, mut count) = (0u32, 0u32);
+    for y in side / 4..side * 3 / 4 {
+        for x in side / 5..side * 7 / 16 {
+            sum += u32::from(at(x, y).abs_diff(at(x, y + 1)));
+            count += 1;
+        }
+    }
+    f64::from(sum) / f64::from(count)
+}
+
+fn smoothed_corner(
+    preset: Preset,
+    ao: amper_render::Ao,
+    smooth: bool,
+    side: u32,
+) -> Result<Vec<u8>, Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, scene) = corner();
+    setup.post.ao = ao;
+    setup.post.smooth_ao = smooth;
+    let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+    capture_camera::<true>(
+        &gpu,
+        &mut renderer,
+        &scene,
+        SceneOverlays::default(),
+        0.,
+        [side; 2],
+        Vec3::ZERO,
+    )
+}
+
+#[test]
+fn smoothing_takes_the_noise_out_of_occlusion_and_keeps_its_depth() -> Result<(), Error> {
+    // Large enough for the filter to be small beside the crease, as in a real frame.
+    const LARGE: u32 = 256;
+    for preset in [Preset::High, Preset::Medium] {
+        for ao in [amper_render::Ao::Ssao, amper_render::Ao::Gtao] {
+            let raw = smoothed_corner(preset, ao, false, LARGE)?;
+            let smooth = smoothed_corner(preset, ao, true, LARGE)?;
+            let (before, after) = (roughness(&raw, LARGE), roughness(&smooth, LARGE));
+            // The horizon search is nearly free of noise on an open plane. What is left there
+            // comes from rounding, far below one 8-bit step.
+            assert!(
+                after < (0.6 * before).max(0.05),
+                "{preset:?}/{ao:?} roughness {before} to {after}"
+            );
+            let mean = |image: &[u8], columns: std::ops::Range<u32>| {
+                let count = f64::from(128 * columns.len() as u32);
+                (64..192)
+                    .flat_map(|y| columns.clone().map(move |x| (y * LARGE + x) * 4))
+                    .map(|at| f64::from(image[at as usize]))
+                    .sum::<f64>()
+                    / count
+            };
+            let (wide, wide_smooth) = (mean(&raw, 100..156), mean(&smooth, 100..156));
+            assert!(
+                (wide - wide_smooth).abs() < 1.5,
+                "{preset:?}/{ao:?} around the crease {wide} to {wide_smooth}"
+            );
+            // The filter rounds the bottom of the dip by a few percent of its depth.
+            let clear = smoothed_corner(preset, amper_render::Ao::Off, false, LARGE)?;
+            let depth = |image: &[u8]| mean(&clear, 122..126) - mean(image, 122..126);
+            assert!(
+                depth(&smooth) > 0.94 * depth(&raw),
+                "{preset:?}/{ao:?} crease depth {} to {}",
+                depth(&raw),
+                depth(&smooth)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn smoothed_occlusion_stays_off_a_foreground_plane() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, mut scene) = corner();
+    setup.post.smooth_ao = true;
+    scene.mesh(
+        ModelId(0xff01),
+        Affine3A::from_translation(Vec3::new(0.0, 1.0, 1.5))
+            * Affine3A::from_scale(Vec3::new(1.0, 1.0, 0.001)),
+        &Look::default(),
+    );
+    for method in [amper_render::Ao::Ssao, amper_render::Ao::Gtao] {
+        let mut draw = |ao| {
+            setup.post.ao = ao;
+            let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+            capture(&gpu, &mut renderer, &scene, SceneOverlays::default())
+        };
+        let off = draw(amper_render::Ao::Off)?;
+        let on = draw(method)?;
+        let delta = |y| pixel(&off, 30, y)[0].abs_diff(pixel(&on, 30, y)[0]);
+        assert!(
+            delta(31) <= 1 && delta(33) > 5,
+            "{method:?} {} {}",
+            delta(31),
+            delta(33)
+        );
+    }
+    Ok(())
+}
+
+/// White above a shallow slope, black below it.
+fn slope() -> (RenderSetup, Scene) {
+    let id = ModelId(0xff02);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0., 0., 0., 1.]);
+    setup.register_model(id, amper_render::primitives::cuboid());
+    setup.set_material_module(
+        id,
+        MaterialModule {
+            label: "slope".into(),
+            source:
+                "@fragment fn slope(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }"
+                    .into(),
+            passes: vec![MaterialPass::new(
+                MaterialPhase::Opaque,
+                "mesh_vertex",
+                Some("slope"),
+            )],
+            textures: vec![],
+        },
+    );
+    let mut scene = Scene::default();
+    scene.mesh(
+        id,
+        Affine3A::from_scale_rotation_translation(
+            Vec3::new(6., 4., 0.2),
+            glam::Quat::from_rotation_z(0.18),
+            Vec3::ZERO,
+        ),
+        &Look::default(),
+    );
+    (setup, scene)
+}
+
+fn smoothed_slope(preset: Preset, smooth: bool, scale: f32) -> Result<Vec<u8>, Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, scene) = slope();
+    setup.post.smooth_edges = smooth;
+    let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+    capture_scaled::<false>(
+        &gpu,
+        &mut renderer,
+        &scene,
+        SceneOverlays::default(),
+        0.,
+        [SIDE; 2],
+        (Vec3::ZERO, scale),
+    )
+}
+
+#[test]
+fn smoothing_grades_a_slanted_edge_and_leaves_flat_colour_alone() -> Result<(), Error> {
+    for preset in [Preset::Medium, Preset::Mobile] {
+        let raw = smoothed_slope(preset, false, preset.scale())?;
+        let smooth = smoothed_slope(preset, true, preset.scale())?;
+        // Height of the edge in each column, from the light the column holds, and how far
+        // those heights stray from the straight line through them.
+        let stray = |image: &[u8]| {
+            let height = |x| -> f64 {
+                (0..SIDE)
+                    .map(|y| f64::from(pixel(image, x, y)[0]) / 255.)
+                    .sum()
+            };
+            let points: Vec<_> = (10..50).map(|x| (f64::from(x) - 29.5, height(x))).collect();
+            let count = points.len() as f64;
+            let mean = points.iter().map(|p| p.1).sum::<f64>() / count;
+            let rise = points.iter().map(|p| p.0 * (p.1 - mean)).sum::<f64>()
+                / points.iter().map(|p| p.0 * p.0).sum::<f64>();
+            let error = |p: &(f64, f64)| (p.1 - mean - rise * p.0).powi(2);
+            (points.iter().map(error).sum::<f64>() / count).sqrt()
+        };
+        let (before, after) = (stray(&raw), stray(&smooth));
+        assert!(after < 0.65 * before, "{preset:?} {before} to {after}");
+        for (x, y) in [(4, 4), (60, 4), (4, 60), (60, 60)] {
+            assert_eq!(
+                pixel(&raw, x, y),
+                pixel(&smooth, x, y),
+                "{preset:?} {x} {y}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn flat_grey(preset: Preset, grey: f64, dither: bool) -> Result<Vec<u8>, Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([grey, grey, grey, 1.]);
+    setup.post.dither = dither;
+    let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+    capture(
+        &gpu,
+        &mut renderer,
+        &Scene::default(),
+        SceneOverlays::default(),
+    )
+}
+
+#[test]
+fn dither_shows_values_between_two_steps_and_keeps_black_and_white() -> Result<(), Error> {
+    for step in [40.25, 100.5, 200.75] {
+        let (rounded, variance) = moments(&flat_grey(Preset::High, step / 255., false)?);
+        assert!((rounded - step).abs() >= 0.2 && variance == 0.);
+        let image = flat_grey(Preset::High, step / 255., true)?;
+        let (mean, _) = moments(&image);
+        assert!((mean - step).abs() < 0.06, "{step} became {mean}");
+        assert!(
+            image
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| (f64::from(p[0]) - step).abs() <= 1.5)
+        );
+    }
+    for preset in PRESETS {
+        for end in [0., 1.] {
+            assert!(flat_grey(preset, end, true)? == flat_grey(preset, end, false)?);
+        }
+    }
+    Ok(())
+}
+
+/// Bless with `AMPER_BLESS=1` after looking at the change.
+#[test]
+fn look_switches_match_their_golden_pictures() -> Result<(), Error> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/look");
+    for (name, image) in [
+        (
+            "smooth-ssao",
+            smoothed_corner(Preset::High, amper_render::Ao::Ssao, true, SIDE)?,
+        ),
+        (
+            "smooth-gtao",
+            smoothed_corner(Preset::High, amper_render::Ao::Gtao, true, SIDE)?,
+        ),
+        ("smooth-edges", smoothed_slope(Preset::Medium, true, 0.85)?),
+        ("dither", flat_grey(Preset::High, 100.5 / 255., true)?),
+    ] {
+        let file = path.join(format!("{name}.rgba"));
+        if std::env::var_os("AMPER_BLESS").is_some() {
+            std::fs::create_dir_all(&path)?;
+            std::fs::write(&file, &image)?;
+        }
+        let golden = std::fs::read(&file)?;
+        assert_eq!(golden.len(), image.len(), "{name}");
+        let off = golden
+            .iter()
+            .zip(&image)
+            .filter(|(a, b)| a.abs_diff(**b) > 3)
+            .count();
+        assert!(off * 100 <= image.len(), "{name}: {off} channels differ");
+    }
+    Ok(())
+}
