@@ -95,7 +95,6 @@ def main(udid, bundle, prefix):
 
     def call(code, *, allow_audio=False):
         """Evaluates Objective-C++ on the main thread of the stopped app."""
-        stop_at_observer()
         options = lldb.SBExpressionOptions()
         options.SetLanguage(lldb.eLanguageTypeObjC_plus_plus)
         options.SetTimeoutInMicroSeconds(20_000_000)
@@ -113,6 +112,7 @@ def main(udid, bundle, prefix):
 
     def notice(kind, options=None):
         """Posts the audio session's interruption notice with the values iOS sends."""
+        stop_at_observer()
         number = '(id)[(id)NSClassFromString(@"NSNumber") numberWithUnsignedInteger:(unsigned long)%d]'
         extra = "" if options is None else (
             f'(void)[amper_info setObject:{number % options} forKey:@"AVAudioSessionInterruptionOptionKey"];')
@@ -177,10 +177,14 @@ def main(udid, bundle, prefix):
         return call('(BOOL)[(id)[(id)NSClassFromString(@"UIApplication") sharedApplication] '
                     f'sendAction:@selector({action}) to:(id)nil from:(id)@"{text}" forEvent:(id)nil]')
 
+    # Keep the six keys in a single stop. Seeing the five-letter prefix
+    # between keys would switch fields before the last key and delete.
+    stop_at_observer()
     typed = all([to_field("insertText:", letter) for letter in "amperx"])
     go()
     run_for(2)
     halt()
+    stop_at_observer()
     removed = to_field("deleteBackward", "")
     check("keyboard-text", typed and bool(removed), "a text field took six letters and one delete")
     go()
@@ -189,6 +193,7 @@ def main(udid, bundle, prefix):
     halt()
     state = Path(f"{prefix}-state")
     before = state.read_text().endswith("password 5 characters, refocused")
+    stop_at_observer()
     inserted = to_field("insertText:", "z")
     go()
     run_for(2)
