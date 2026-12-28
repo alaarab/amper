@@ -521,17 +521,17 @@ fn amper_solid_terms(v: Fragment, front: bool, albedo: vec4<f32>) -> DebugTerms 
     }
     var worn = rough;
     var paint = albedo.rgb;
-    if MATERIAL_LOBES && surface.uv1_scale.z != 0.0 {
-        let weave = f32(u32(abs(surface.uv1_scale.z)) & 4095u) / 4095.0;
-        if weave > 0.0 {
-            let thread = woven(material_uv(v, 2u) * surface.uv1_scale.w, surface.uv1_scale.z < 0.0);
-            let along = material_axis(n, v.tangent.xyz);
-            let slope = thread.xy * weave;
-            n = normalize(n - along * slope.x - cross(n, along) * (slope.y * v.tangent.w));
-            // What the eye no longer resolves as threads stays as a rougher surface.
-            worn = min(1.0, sqrt(rough * rough + 0.12 * weave * (1.0 - thread.w)));
-            paint *= 1.0 + weave * thread.z;
-        }
+    // The low twelve bits are the fractional part after dividing by 4096.
+    // Stay in float throughout so the cut-out shader needs no integer conversion.
+    let weave = fract(abs(surface.uv1_scale.z) / 4096.0) * 4096.0 / 4095.0;
+    if MATERIAL_LOBES && weave > 0.0 {
+        let thread = woven(material_uv(v, 2u) * surface.uv1_scale.w, surface.uv1_scale.z < 0.0);
+        let along = material_axis(n, v.tangent.xyz);
+        let slope = thread.xy * weave;
+        n = normalize(n - along * slope.x - cross(n, along) * (slope.y * v.tangent.w));
+        // What the eye no longer resolves as threads stays as a rougher surface.
+        worn = min(1.0, sqrt(rough * rough + 0.12 * weave * (1.0 - thread.w)));
+        paint *= 1.0 + weave * thread.z;
     }
     n = select(-n, n, front);
     let view = normalize(frame.eye.xyz - v.world);
