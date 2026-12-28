@@ -37,11 +37,12 @@ def main(udid, bundle, prefix):
     print(f"attached, state {process.GetState()}", flush=True)
     debugger.SetAsync(True)
 
-    def wait_for(state, seconds=60):
+    def wait_for(state, seconds=60, *, after_stop=None):
         deadline = time.monotonic() + seconds
         event = lldb.SBEvent()
         while time.monotonic() < deadline:
-            if process.GetState() == state:
+            if process.GetState() == state and (
+                    after_stop is None or process.GetStopID() != after_stop):
                 return
             listener.WaitForEvent(1, event)
         raise TimeoutError(f"process state {process.GetState()}, wanted {state}")
@@ -69,8 +70,32 @@ def main(udid, bundle, prefix):
             raise RuntimeError(f"stop: {error.GetCString()}")
         wait_for(lldb.eStateStopped)
 
+    # An audio breakpoint can catch the main thread inside a runtime lock.
+    # Enter the event loop observer before asking that thread to call the system.
+    observer = target.BreakpointCreateByRegex("control_flow_main_end_handler")
+    observer.SetThreadID(process.GetThreadAtIndex(0).GetThreadID())
+    observer.SetEnabled(False)
+    if not observer.GetNumLocations():
+        raise RuntimeError("main loop observer not found")
+
+    def stop_at_observer():
+        previous = process.GetStopID()
+        observer.SetEnabled(True)
+        try:
+            error = process.Continue()
+            if error.Fail():
+                raise RuntimeError(f"continue: {error.GetCString()}")
+            wait_for(lldb.eStateStopped, after_stop=previous)
+            main = process.GetThreadAtIndex(0)
+            if (main.GetStopReason() != lldb.eStopReasonBreakpoint
+                    or main.GetStopReasonDataAtIndex(0) != observer.GetID()):
+                raise RuntimeError(f"unexpected stop: {main.GetStopDescription(300)}")
+        finally:
+            observer.SetEnabled(False)
+
     def call(code, *, allow_audio=False):
         """Evaluates Objective-C++ on the main thread of the stopped app."""
+        stop_at_observer()
         options = lldb.SBExpressionOptions()
         options.SetLanguage(lldb.eLanguageTypeObjC_plus_plus)
         options.SetTimeoutInMicroSeconds(20_000_000)
