@@ -103,6 +103,8 @@ mod ssao;
 mod stylised;
 #[cfg(feature = "dev")]
 pub mod thumbnail;
+#[cfg(test)]
+mod webgpu_tests;
 
 pub use amper_assets::{ModelId, PartMask};
 use amper_client_core::{FrameTime, Observer, PaletteArena, Rgb, RigId, SocketId, Sockets};

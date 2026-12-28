@@ -176,6 +176,10 @@ after each to protect the frame rate. This needs the browser's `KHR_parallel_sha
 holds up one frame, with a longer pause after it. A draw waits for a pipeline that has compiled for more than five
 seconds. Render targets always wait. Point the `wgpu-hal` line under `[patch.crates-io]` at the engine's tag.
 
+Run `node ci/browser/shaders.mjs` from the repository root to compile the assembled
+material and screen shaders on a WebGPU device. Set `AMPER_CHROME` to the browser
+executable if needed. The check fails if WebGPU is unavailable or a module is rejected.
+
 If the browser rejects a shader or pipeline, the log names the material and it draws with the stock material from then
 on. The draws are left out until then. A broken material is reported when it is first used, not at startup.
 
