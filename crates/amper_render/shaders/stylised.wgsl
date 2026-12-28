@@ -50,8 +50,10 @@ fn toon_paint(v: Fragment, front: bool, albedo: vec4<f32>) -> vec4<f32> {
     let face = surface.toon.w == TOON_FACE;
     // Pixels from the silhouette: the square of the cosine falls to zero in a straight line.
     let facing = dot(smooth_n, view);
-    let edge = facing * facing;
-    let pixels = edge / max(fwidth(edge), 1e-6);
+    // Signed, so that a normal that already turns away counts as outside.
+    let edge = facing * abs(facing);
+    let slope = max(fwidth(edge), 1e-6);
+    let pixels = edge / slope;
     let glow = surface.glow_ao.rgb * textureSample(glow_map, glow_sampler, material_uv(v, 16u)).rgb;
     let local = textureSample(normal_map, normal_sampler, material_uv(v, 2u)).xyz * 2.0 - 1.0;
     let occlusion = textureSample(occlusion_map, ao_sampler, material_uv(v, 8u)).r;
@@ -100,7 +102,10 @@ fn toon_paint(v: Fragment, front: bool, albedo: vec4<f32>) -> vec4<f32> {
         if surface.toon_rim.w > 0.0 {
             let rim = 1.0 - smoothstep(surface.toon_rim.w - 0.5, surface.toon_rim.w + 0.5, pixels);
             let toward = smoothstep(-0.1, 0.3, dot(smooth_n, sun)) * open;
-            radiance += surface.toon_rim.rgb * light * (rim * toward);
+            // Near its edge a round form is two over the slope in radius. On a form as thin as a
+            // lock of hair the line would cover half of it and break into dots.
+            let room = smoothstep(4.0 * surface.toon_rim.w, 10.0 * surface.toon_rim.w, 2.0 / slope);
+            radiance += surface.toon_rim.rgb * light * (rim * toward * room);
         }
     }
     radiance += glow;

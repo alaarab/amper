@@ -4587,6 +4587,8 @@ enum Drawn {
     Once,
     /// With a smaller copy in front.
     Twice,
+    /// A few pixels wide.
+    Thin,
     /// Skinned to a joint that rests, beside a second one in this pose.
     Skinned(Mat4),
 }
@@ -4669,12 +4671,13 @@ fn drawn_as(
     }
     let mut scene = Scene::default();
     let down = if flat { 0. } else { -0.8 };
+    let size = Vec3::splat(if how == Drawn::Thin { 0.12 } else { 1. });
     if let Drawn::Skinned(_) = how {
         scene.skinned(id, Lod::Lod0, RigId(0), &Look::default());
     } else {
         scene.mesh(
             id,
-            Affine3A::from_translation(Vec3::new(0., down, 0.)),
+            Affine3A::from_translation(Vec3::new(0., down, 0.)) * Affine3A::from_scale(size),
             &Look::default(),
         );
     }
@@ -4765,6 +4768,28 @@ fn a_face_map_follows_the_sun_and_mirrors_with_it() -> Result<(), Error> {
     assert!(front > count(&row(1., 1.)?));
     assert!(count(&row(1., 1.)?) > count(&right));
     assert!(count(&right) > count(&row(1., -1.)?));
+    Ok(())
+}
+
+#[test]
+fn a_rim_fades_out_on_a_thin_form() -> Result<(), Error> {
+    let render = |preset, rim_pixels, how| {
+        let style = amper_render::Stylised {
+            rim: [2.; 3],
+            rim_pixels,
+            ..Default::default()
+        };
+        drawn_as(preset, Some(style), false, Vec3::new(1., 0.2, 0.3), how)
+    };
+    for preset in PRESETS {
+        let lit = |how| -> Result<usize, Error> {
+            let (bare, rimmed) = (render(preset, 0., how)?, render(preset, 1., how)?);
+            let brighter = |i: &usize| rimmed[*i] > bare[*i].saturating_add(48);
+            Ok((0..bare.len()).filter(brighter).count())
+        };
+        assert!(lit(Drawn::Once)? > 20, "{preset:?}");
+        assert_eq!(lit(Drawn::Thin)?, 0, "{preset:?}");
+    }
     Ok(())
 }
 

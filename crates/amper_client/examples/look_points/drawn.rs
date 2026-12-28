@@ -25,7 +25,7 @@ fn grid(across: u16, down: u16, at: impl Fn(f32, f32) -> Vec3, uv: impl Fn(Vec3)
     for j in 0..=down {
         for i in 0..=across {
             let u = f32::from(i) / f32::from(across);
-            let w = (f32::from(j) / f32::from(down)).max(0.004).min(0.996);
+            let w = 0.004 + 0.992 * f32::from(j) / f32::from(down);
             let e = 0.002;
             let right = at(u + e, w) - at(u - e, w);
             let along = at(u, w + e) - at(u, w - e);
@@ -67,7 +67,7 @@ fn head(u: f32, w: f32) -> Vec3 {
 }
 
 /// How far round the head the sun can go before each texel is in shadow, painted for a sun on
-/// the side of +X. The nose shades the other cheek early and a patch below that eye stays lit.
+/// the side of +X. The nose shades the other cheek early.
 fn face_map() -> Texture {
     let mut bytes = Vec::new();
     for j in 0..SIDE {
@@ -78,7 +78,6 @@ fn face_map() -> Texture {
             let spot = |cx: f32, cy: f32, w: f32, h: f32| {
                 (-((x - cx) / w).powi(2) - ((y - cy) / h).powi(2)).exp()
             };
-            far += 0.16 * spot(-0.42, -0.12, 0.16, 0.16);
             far -= 0.34 * spot(-0.1, -0.27, 0.07, 0.12);
             far -= 0.2 * spot(0., -0.95, 0.5, 0.2);
             bytes.push((255. * far) as u8);
@@ -152,7 +151,12 @@ pub fn register(cx: &mut InitCx<'_>, on: bool, ink: bool) {
     for (id, model, name, color) in [
         (FACE, grid(64, 48, head, front), "face", skin),
         (HAIR, grid(64, 32, cap, flat), "hair", [0.09, 0.05, 0.045]),
-        (LOCK, grid(16, 20, lock, flat), "hair", [0.09, 0.05, 0.045]),
+        (
+            LOCK,
+            grid(16, 20, lock, flat),
+            "strands",
+            [0.09, 0.05, 0.045],
+        ),
         (EYE, primitives::sphere(24, 16), "eyes", [0.05, 0.03, 0.03]),
         (COAT, grid(64, 24, coat, flat), "coat", [0.12, 0.25, 0.33]),
     ] {
@@ -192,7 +196,13 @@ pub fn register(cx: &mut InitCx<'_>, on: bool, ink: bool) {
             ..Default::default()
         };
         cx.render.set_stylised_material(id, "face", face);
+        // A line of light on a strand a few pixels wide only breaks into dots.
+        let strands = Stylised {
+            rim_pixels: 0.,
+            ..hair
+        };
         cx.render.set_stylised_material(id, "hair", hair);
+        cx.render.set_stylised_material(id, "strands", strands);
         cx.render.set_stylised_material(id, "eyes", eyes);
     }
 }

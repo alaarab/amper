@@ -34,7 +34,7 @@ The sky, the sun and indirect light are one even tone. Lamps and the extra light
 
 Normals give a face ugly shadows. Paint one map instead and set it as the occlusion texture of the face material. It is linear, and the shader reads red.
 
-Paint for a sun on the side of `right`. A texel holds how far round the head the sun can go before the texel falls into shadow. White stays lit until the sun is behind the head. Mid grey goes dark when the sun is level with the ear. Black is dark as soon as the sun leaves the centre. Keep the values smooth, because each step in the map is a step on the face. Leave a small bright patch under the far eye and a dark one beside the nose.
+Paint for a sun on the side of `right`. A texel holds how far round the head the sun can go before the texel falls into shadow. White stays lit until the sun is behind the head. Mid grey goes dark when the sun is level with the ear. Black is dark as soon as the sun leaves the centre. Keep the values smooth, because each step in the map is a step on the face. Paint a small dark patch beside the nose. A bright patch inside the shadow reads as a stray spot, so leave it out.
 
 For a sun on the other side the shader mirrors U around 0.5. The two halves of the face must mirror in UV0 as well.
 
@@ -42,7 +42,7 @@ For a sun on the other side the shader mirrors U around 0.5. The two halves of t
 
 ## Rim, hair and eyes
 
-- `rim_pixels` is the width of a light line along the silhouette, on the sunny side only. It keeps its width at any distance. `rim` is its colour. It follows the smooth normals, so a flat side has none.
+- `rim_pixels` is the width of a light line along the silhouette, on the sunny side only. It keeps its width at any distance and fades out on thin round forms. Give loose flat strands a material of their own with `rim_pixels: 0.`, or the line breaks into dots there. `rim` is its colour. It follows the smooth normals, so a flat side has none.
 - `band_width` turns on one highlight across the hair. It runs across the mesh tangent and follows the camera. Set `flow_degrees` in the material's [lobes](material-lobes.md) to 90 if the strands run along the bitangent. `band_shift` moves it up or down.
 - `unlit` shows the base colour as it is. Use it for eyes and drawn lines.
 
