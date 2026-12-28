@@ -516,7 +516,9 @@ high.world_box_in_view = true;
 ```
 
 The map then covers only the part of the box the camera sees, so shadows get
-finer as the camera moves in.
+finer as the camera moves in. Each tile leaves room towards the sun for large
+casters such as roofs. This margin shrinks with the fitted area, down to 12 m,
+so small boxes keep enough depth precision for shadows close to the ground.
 
 Give casters a `MaterialPhase::Shadow` pass using `shadow_vertex`. In the
 receiving fragment shader, multiply the direct sun term by
