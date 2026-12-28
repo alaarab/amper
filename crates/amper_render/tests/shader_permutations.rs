@@ -62,9 +62,10 @@ fn default_and_stand_in_materials_compile_for_each_backend() {
         source: concat!(
             include_str!("../shaders/default_material.wgsl"),
             include_str!("../shaders/stylised.wgsl"),
+            include_str!("../shaders/stylised_ink.wgsl"),
         )
         .into(),
-        passes: ["stylised_forward", "stylised_solid"]
+        passes: ["stylised_forward", "stylised_solid", "toon_ink"]
             .map(|fragment| MaterialPass::new(Opaque, "mesh_vertex", Some(fragment)))
             .into(),
         textures: vec![],

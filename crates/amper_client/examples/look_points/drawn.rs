@@ -124,7 +124,8 @@ fn finish(mut model: Model, name: &str, [r, g, b]: [f32; 3]) -> Model {
     model
 }
 
-pub fn register(cx: &mut InitCx<'_>, on: bool) {
+pub fn register(cx: &mut InitCx<'_>, on: bool, ink: bool) {
+    let ink = if ink { 1.5 } else { 0. };
     let flat = |_: Vec3| Vec2::ZERO;
     let front = |p: Vec3| Vec2::new(0.5 + 0.5 * p.x / 0.8, 0.5 - 0.5 * p.y);
     let cap = |u: f32, w: f32| {
@@ -163,6 +164,7 @@ pub fn register(cx: &mut InitCx<'_>, on: bool) {
             id,
             Stylised {
                 rim_pixels: 1.5,
+                ink_pixels: ink,
                 ..Default::default()
             },
         );
@@ -173,10 +175,12 @@ pub fn register(cx: &mut InitCx<'_>, on: bool) {
                 ..Default::default()
             }),
             ignore_casters: 1.5,
+            ink_pixels: ink,
             ..Default::default()
         };
         let hair = Stylised {
             shadow: [0.5, 0.34, 0.4],
+            ink_pixels: ink,
             rim_pixels: 1.5,
             band: [0.2, 0.11, 0.08],
             band_width: 0.07,

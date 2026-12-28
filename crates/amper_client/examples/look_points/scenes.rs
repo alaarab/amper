@@ -93,7 +93,7 @@ impl Point {
 }
 
 /// Options that a run can compare with the plain scene.
-pub const SWITCHES: [&str; 13] = [
+pub const SWITCHES: [&str; 14] = [
     "ssao",
     "gtao",
     "taa",
@@ -103,6 +103,7 @@ pub const SWITCHES: [&str; 13] = [
     "soft-cutouts",
     "weave",
     "stylised",
+    "ink",
     "upscale",
     "smooth-ao",
     "smooth-edges",
@@ -424,7 +425,7 @@ impl Points {
             cx.render.register_model(ModelId(id), model);
         }
         if point == Point::Drawn {
-            super::drawn::register(cx, on.on("stylised"));
+            super::drawn::register(cx, on.on("stylised"), on.on("ink"));
         }
         let night = matches!(point, Point::Room | Point::Gradient);
         let k = if night { 0.02 } else { 1. };

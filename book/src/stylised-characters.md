@@ -38,7 +38,7 @@ Paint for a sun on the side of `right`. A texel holds how far round the head the
 
 For a sun on the other side the shader mirrors U around 0.5. The two halves of the face must mirror in UV0 as well.
 
-`forward` and `right` are axes in the bind pose. The default looks along +Z with the right side at −X. `joint` is the index of the head in the skin, and the axes then follow every animation. Without it they follow the model.
+`forward` and `right` are axes in the bind pose. The default looks along +Z with the right side at −X. `joint` is the index of the head in the skin, and the axes then follow every animation. A skinned model needs it. Without it the axes follow the instance transform.
 
 ## Rim, hair and eyes
 
@@ -46,18 +46,22 @@ For a sun on the other side the shader mirrors U around 0.5. The two halves of t
 - `band_width` turns on one highlight across the hair. It runs across the mesh tangent and follows the camera. Set `flow_degrees` in the material's [lobes](material-lobes.md) to 90 if the strands run along the bitangent. `band_shift` moves it up or down.
 - `unlit` shows the base colour as it is. Use it for eyes and drawn lines.
 
-Add a line around the figure with [`with_screen_outline`](animated-characters.md) or draw it as an inverted hull in the model.
+## Ink
+
+`ink_pixels` draws a thin line where one form lies over another: under a chin, along a fringe, round a sleeve in front of a coat. The line lies on the form behind. `ink` is its colour. `ink_gap` is how many metres the front form must stand above the other. Forty times that is too far apart and gets no line. Two forms that meet in a sharp crease get one without a gap.
+
+The line needs the scene depth and a second draw of the model, so leave it off for crowds and small figures. It costs nothing until one material asks for it. The outer edge of the figure gets no ink. Add a line around the figure with [`with_screen_outline`](animated-characters.md) or draw it as an inverted hull in the model.
 
 ## Limits
 
-- Vertex colours are not read. Put masks in the occlusion texture.
+- Vertex colours are imported with the model, but this shading does not use them. Put masks in the occlusion texture.
 - Metalness, roughness, reflections and the other lobes are ignored.
 - The settings are fixed when the renderer is made.
 
 The bench draws the picture above. Use `--clip 180` to see the sun cross the faces.
 
 ```sh
-cargo run --release -p amper_client --example look_points -- --point drawn --on stylised --out .scratch/drawn
+cargo run --release -p amper_client --example look_points -- --point drawn --on stylised,ink --out .scratch/drawn
 ```
 
-Three busts that fill a 1080p picture take 0.28 ms on a desktop card on High. Stock PBR takes 0.36 ms there.
+Three busts that fill a 1080p picture take 0.28 ms on a desktop card on High and 0.40 ms with ink. Stock PBR takes 0.36 ms there.

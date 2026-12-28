@@ -4579,7 +4579,28 @@ fn drawn(
     flat: bool,
     sun: Vec3,
 ) -> Result<Vec<u8>, Error> {
+    drawn_as(preset, style, flat, sun, Drawn::Once)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Drawn {
+    Once,
+    /// With a smaller copy in front.
+    Twice,
+    /// Skinned to a joint that rests, beside a second one in this pose.
+    Skinned(Mat4),
+}
+
+fn drawn_as(
+    preset: Preset,
+    style: Option<amper_render::Stylised>,
+    flat: bool,
+    sun: Vec3,
+    how: Drawn,
+) -> Result<Vec<u8>, Error> {
     use amper_assets::{Material, Mip, Shading, Texture, TextureRef, TextureUsage, Wrap};
+    use amper_client_core::RigId;
+    use amper_render::Lod;
     let (device, queue) = device()?;
     let gpu = GpuCx::new(&device, &queue);
     let id = ModelId(0xff04);
@@ -4631,6 +4652,12 @@ fn drawn(
         }),
         ..Default::default()
     });
+    if let Drawn::Skinned(_) = how {
+        model.meshes[0].skinned = true;
+        for vertex in &mut model.meshes[0].primitives[0].vertices {
+            vertex.weights = [255, 0, 0, 0];
+        }
+    }
     model.meshes[0].primitives[0].material = Some(0);
     let mut setup = RenderSetup::default();
     setup.set_clear_color([0., 0., 0., 1.]);
@@ -4642,11 +4669,23 @@ fn drawn(
     }
     let mut scene = Scene::default();
     let down = if flat { 0. } else { -0.8 };
-    scene.mesh(
-        id,
-        Affine3A::from_translation(Vec3::new(0., down, 0.)),
-        &Look::default(),
-    );
+    if let Drawn::Skinned(_) = how {
+        scene.skinned(id, Lod::Lod0, RigId(0), &Look::default());
+    } else {
+        scene.mesh(
+            id,
+            Affine3A::from_translation(Vec3::new(0., down, 0.)),
+            &Look::default(),
+        );
+    }
+    if how == Drawn::Twice {
+        let half = Affine3A::from_scale(Vec3::splat(0.4));
+        scene.mesh(
+            id,
+            Affine3A::from_translation(Vec3::new(0., 0.4 * down, 0.7)) * half,
+            &Look::default(),
+        );
+    }
     scene.set_frame_inputs(amper_render::FrameInputs {
         lighting: Some(amper_render::LightingFrame {
             sun: amper_render::DirectionalLight {
@@ -4658,7 +4697,20 @@ fn drawn(
         ..Default::default()
     });
     let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
-    capture(&gpu, &mut renderer, &scene, SceneOverlays::default())
+    let mut poses = PaletteArena::new(1, 2);
+    if let Drawn::Skinned(head) = how {
+        poses.write_rig(RigId(0)).unwrap()[1] = head;
+    }
+    capture_pose::<false, 10>(
+        &gpu,
+        &mut renderer,
+        &scene,
+        SceneOverlays::default(),
+        0.,
+        [SIDE; 2],
+        (Vec3::ZERO, 1.),
+        &poses,
+    )
 }
 
 #[test]
@@ -4717,6 +4769,35 @@ fn a_face_map_follows_the_sun_and_mirrors_with_it() -> Result<(), Error> {
 }
 
 #[test]
+fn a_face_map_follows_the_head_joint() -> Result<(), Error> {
+    let style = amper_render::Stylised {
+        face: Some(amper_render::FaceShadow {
+            right: Vec3::X,
+            joint: Some(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // The face itself stays. Turning the head's axes is the same as turning the sun back.
+    let sun = Vec3::new(1., 0.2, 0.3);
+    let shot = |turn: f32, sun: Vec3| {
+        let head = Drawn::Skinned(Mat4::from_rotation_y(turn));
+        drawn_as(Preset::High, Some(style), true, sun, head)
+    };
+    let still = shot(0., sun)?;
+    let turned = shot(1.2, sun)?;
+    let instead = shot(0., glam::Quat::from_rotation_y(-1.2) * sun)?;
+    let apart = |a: &[u8], b: &[u8]| {
+        (0..SIDE)
+            .filter(|x| pixel(a, *x, 32)[1].abs_diff(pixel(b, *x, 32)[1]) > 12)
+            .count()
+    };
+    assert!(apart(&still, &turned) > 4);
+    assert!(apart(&turned, &instead) <= 1);
+    Ok(())
+}
+
+#[test]
 fn unlit_materials_ignore_the_sun_and_other_models_stay_as_they_are() -> Result<(), Error> {
     let unlit = amper_render::Stylised {
         unlit: true,
@@ -4742,6 +4823,38 @@ fn unlit_materials_ignore_the_sun_and_other_models_stay_as_they_are() -> Result<
     let brighter = gain.iter().filter(|g| **g > most / 2).count();
     assert!((1..=3).contains(&brighter), "a rim of {brighter} pixels");
     assert_eq!(pixel(&lined, 48, 32), pixel(&bare, 48, 32));
+    Ok(())
+}
+
+#[test]
+fn ink_lies_where_forms_overlap_and_not_round_the_figure() -> Result<(), Error> {
+    let render = |preset, ink_pixels| {
+        let style = amper_render::Stylised {
+            ink: [0.; 3],
+            ink_pixels,
+            ..Default::default()
+        };
+        drawn_as(
+            preset,
+            Some(style),
+            false,
+            Vec3::new(0.1, 0.2, 1.),
+            Drawn::Twice,
+        )
+    };
+    for preset in PRESETS {
+        let (bare, inked) = (render(preset, 0.)?, render(preset, 1.5)?);
+        let dark: Vec<u32> = (0..SIDE)
+            .filter(|x| pixel(&inked, *x, 32)[1] + 30 < pixel(&bare, *x, 32)[1])
+            .collect();
+        // One line on each side of the ball in front, and none at the edge of the one behind.
+        let left = dark.iter().filter(|x| (12..24).contains(*x)).count();
+        let right = dark.iter().filter(|x| (40..52).contains(*x)).count();
+        assert!(
+            (1..=4).contains(&left) && (1..=4).contains(&right) && left + right == dark.len(),
+            "{preset:?} {dark:?}"
+        );
+    }
     Ok(())
 }
 
@@ -4777,6 +4890,19 @@ fn look_switches_match_their_golden_pictures() -> Result<(), Error> {
                 }),
                 false,
                 Vec3::new(1., 0.6, 0.6),
+            )?,
+        ),
+        (
+            "stylised-ink",
+            drawn_as(
+                Preset::High,
+                Some(amper_render::Stylised {
+                    ink_pixels: 1.5,
+                    ..Default::default()
+                }),
+                false,
+                Vec3::new(1., 0.6, 0.6),
+                Drawn::Twice,
             )?,
         ),
     ] {

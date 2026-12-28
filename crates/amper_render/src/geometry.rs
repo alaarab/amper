@@ -3120,7 +3120,7 @@ impl Program {
     }
 
     /// The stock passes with the shading of drawn characters.
-    pub fn stylised_module(stock: &MaterialModule) -> MaterialModule {
+    pub fn stylised_module(stock: &MaterialModule, ink: bool) -> MaterialModule {
         let cut_out = (stock.passes.iter())
             .any(|pass| pass.phase == MaterialPhase::Shadow && pass.fragment.is_none());
         let mut passes = stock.passes.clone();
@@ -3134,12 +3134,38 @@ impl Program {
                 pass.debug_terms = None;
             }
         }
+        // Only a figure with ink reads the scene depth, which costs a copy.
+        if ink && let Some(paint) = passes.iter().find(|p| p.phase == MaterialPhase::Opaque) {
+            let line = MaterialPass {
+                blend: Some(BlendState::ALPHA_BLENDING),
+                cull: paint.cull,
+                vertex_slack: paint.vertex_slack,
+                depth_bias: DepthBiasState {
+                    constant: -2,
+                    ..Default::default()
+                },
+                ..MaterialPass::new(
+                    MaterialPhase::Transparent,
+                    "toon_ink_vertex",
+                    Some("toon_ink"),
+                )
+            };
+            passes.push(line);
+        }
         MaterialModule {
             label: "stylised asset material".into(),
-            source: Cow::Borrowed(concat!(
-                include_str!("../shaders/default_material.wgsl"),
-                include_str!("../shaders/stylised.wgsl"),
-            )),
+            source: Cow::Borrowed(if ink {
+                concat!(
+                    include_str!("../shaders/default_material.wgsl"),
+                    include_str!("../shaders/stylised.wgsl"),
+                    include_str!("../shaders/stylised_ink.wgsl"),
+                )
+            } else {
+                concat!(
+                    include_str!("../shaders/default_material.wgsl"),
+                    include_str!("../shaders/stylised.wgsl"),
+                )
+            }),
             passes,
             textures: Vec::new(),
         }
@@ -4302,8 +4328,7 @@ impl GpuPrimitive {
             defaults,
             get,
             program.emissive,
-            edge,
-            stylised,
+            (edge, stylised),
         );
         let material = bindings.bind(gpu, program, defaults, get);
         Ok(Self {
@@ -4408,8 +4433,7 @@ impl MaterialBindings {
         defaults: &AssetDefaults,
         get: impl Fn(u32) -> Option<&'a ModelTexture>,
         emissive: bool,
-        edge: [f32; 2],
-        stylised: Option<StylisedValues>,
+        (edge, stylised): ([f32; 2], Option<StylisedValues>),
     ) -> Self {
         let device = gpu.device;
         let color = material.map_or([1.0; 4], |m| m.base_color);

@@ -11,7 +11,7 @@ change a JSON key.
 
 - `RenderSetup::set_stylised` draws a model in flat light with one step into a
   painted shadow, a face shadow from a map that follows the sun, a rim measured in
-  pixels and one highlight band on hair. See the new chapter in the book.
+  pixels, one highlight band on hair and ink where forms overlap. See the new chapter in the book.
 - `RenderSetup::smooth_cutouts` gives stock cut-out materials such as hair cards,
   leaves and fences an edge one pixel wide on High. Off by default.
 - `Lobes::weave`, `weave_threads`, `twill` and `sheen` draw woven cloth without a

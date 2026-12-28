@@ -1425,7 +1425,12 @@ impl Renderer {
             .collect();
         let emissive_count = styled_modules.len();
         if !setup.stylised.is_empty() {
-            styled_modules.extend(default_modules.iter().map(Program::stylised_module));
+            styled_modules.extend({
+                let ink = setup.stylised.iter().any(|(_, style)| style.inked());
+                default_modules
+                    .iter()
+                    .map(move |stock| Program::stylised_module(stock, ink))
+            });
         }
         let tag = setup
             .reflections

@@ -179,7 +179,7 @@ pub fn engine_shaders() -> Result<Vec<Shader>, String> {
         &crate::geometry::Program::emissive_module(&stock),
     )?);
     out.extend(material_shaders(
-        &crate::geometry::Program::stylised_module(&stock),
+        &crate::geometry::Program::stylised_module(&stock, true),
     )?);
     out.extend(material_shaders(&crate::primitives::lit_material(
         [1.0; 3],

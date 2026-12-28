@@ -27,6 +27,12 @@ pub struct Stylised {
     pub band_width: f32,
     /// Moves the band along the strands, −1 to 1.
     pub band_shift: f32,
+    /// Linear RGB of the line where one form of the figure lies over another.
+    pub ink: Rgb,
+    /// Width of that line in pixels. Zero turns it off. It draws the model a second time.
+    pub ink_pixels: f32,
+    /// How many metres one form must stand above the other before a line is drawn.
+    pub ink_gap: f32,
     /// Take the shadow of a face from a map instead of its normals.
     pub face: Option<FaceShadow>,
     /// Show the base colour as it is, without light, shadow or rim. For eyes and drawn lines.
@@ -57,6 +63,9 @@ impl Default for Stylised {
             band: [0.3, 0.27, 0.22],
             band_width: 0.,
             band_shift: 0.,
+            ink: [0.05, 0.02, 0.02],
+            ink_pixels: 0.,
+            ink_gap: 0.01,
             face: None,
             unlit: false,
         }
@@ -73,7 +82,7 @@ impl Default for FaceShadow {
     }
 }
 
-pub(crate) const VALUES: usize = 6;
+pub(crate) const VALUES: usize = 7;
 
 impl Stylised {
     /// The fields that `FIELDS` adds to the material uniform, in the same order.
@@ -93,11 +102,12 @@ impl Stylised {
                 self.ignore_casters.max(0.),
                 kind,
             ],
-            with(self.shadow, 0.),
+            with(self.shadow, self.ink_gap),
             with(self.rim, self.rim_pixels.max(0.)),
             with(self.band, self.band_width.max(0.)),
             face.forward.extend(joint).to_array(),
             face.right.extend(self.band_shift).to_array(),
+            with(self.ink, self.ink_pixels.max(0.)),
         ]
     }
 }
@@ -110,6 +120,11 @@ pub(crate) struct StylisedModel {
 }
 
 impl StylisedModel {
+    pub fn inked(&self) -> bool {
+        let mut styles = self.named.iter().map(|(_, style)| style);
+        self.every.ink_pixels > 0. || styles.any(|style| style.ink_pixels > 0.)
+    }
+
     pub fn of(&self, material: Option<&str>) -> &Stylised {
         self.named
             .iter()
@@ -119,11 +134,12 @@ impl StylisedModel {
 }
 
 const FIELDS: &str = "toon: vec4<f32>, // step, half its width, skipped caster distance, kind
-    toon_shadow: vec4<f32>,
+    toon_shadow: vec4<f32>, // colour, gap of the ink line
     toon_rim: vec4<f32>, // colour, pixels
     toon_band: vec4<f32>, // colour, half width
     face_forward: vec4<f32>, // axis, joint
     face_right: vec4<f32>, // axis, shift of the band
+    toon_ink: vec4<f32>, // colour, pixels
 ";
 
 /// Adds the uniform fields and the head axes to the shared geometry code of a stylised module.
