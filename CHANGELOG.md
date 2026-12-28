@@ -9,6 +9,10 @@ change a JSON key.
 
 ### Added
 
+- `RenderSetup::smooth_cutouts` gives stock cut-out materials such as hair cards,
+  leaves and fences an edge one pixel wide on High. Off by default.
+- `Lobes::weave`, `weave_threads`, `twill` and `sheen` draw woven cloth without a
+  texture. The threads fade before they shimmer.
 - `PostProcess::smooth_ao` removes the woven pattern from ambient occlusion,
   `PostProcess::smooth_edges` smooths jagged edges, drawn outlines and glowing
   shapes without history, and `PostProcess::dither` hides rings in dark

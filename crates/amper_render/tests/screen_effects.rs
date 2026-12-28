@@ -4377,6 +4377,201 @@ fn dither_shows_values_between_two_steps_and_keeps_black_and_white() -> Result<(
     Ok(())
 }
 
+/// A card that faces the camera. Its opacity rises across a slanted line, or stays full.
+fn card(
+    preset: Preset,
+    slanted: bool,
+    smooth: bool,
+    lobes: amper_assets::Lobes,
+) -> Result<Vec<u8>, Error> {
+    turned_card(preset, slanted, smooth, lobes, (0., false))
+}
+
+fn turned_card(
+    preset: Preset,
+    slanted: bool,
+    smooth: bool,
+    lobes: amper_assets::Lobes,
+    (turn, sun): (f32, bool),
+) -> Result<Vec<u8>, Error> {
+    use amper_assets::{
+        AlphaMode, Material, Mip, Shading, Texture, TextureRef, TextureUsage, Wrap,
+    };
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let id = ModelId(0xff03);
+    let corner = |x: f32, y: f32| {
+        Vertex::with_tangent(
+            Vec3::new(4. * x - 2., 4. * y - 2., 0.),
+            Vec3::Z,
+            Vec3::X.extend(1.),
+            glam::Vec2::new(x, 1. - y),
+            [0; 4],
+            [0; 4],
+        )
+    };
+    let mut model = amper_render::primitives::model(
+        vec![
+            corner(0., 0.),
+            corner(1., 0.),
+            corner(1., 1.),
+            corner(0., 1.),
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+    );
+    let mut bytes = Vec::new();
+    for y in 0..64 {
+        for x in 0..64 {
+            let rise = (x as f32 - 32. + 0.3 * (y as f32 - 32.)) * 0.25 + 0.5;
+            let alpha = if slanted { rise } else { 1. };
+            // The cast keeps it between 0 and 255.
+            bytes.extend([255, 255, 255, (alpha * 255.) as u8]);
+        }
+    }
+    model.textures.push(Texture {
+        name: "card".into(),
+        usage: TextureUsage::Color,
+        format: amper_assets::TextureFormat::Rgba8Srgb,
+        mips: vec![Mip {
+            width: 64,
+            height: 64,
+            bytes,
+        }],
+    });
+    model.materials.push(Material {
+        shading: Shading::Pbr,
+        base_color: [0.5, 0.5, 0.5, 1.],
+        base_color_texture: Some(TextureRef {
+            texture: 0,
+            uv_set: 0,
+            wrap: [Wrap::Clamp; 2],
+            min_filter: None,
+            mag_filter: None,
+        }),
+        alpha: if slanted {
+            AlphaMode::Mask(0.5)
+        } else {
+            AlphaMode::Opaque
+        },
+        double_sided: true,
+        metallic: 0.,
+        roughness: 0.9,
+        lobes,
+        ..Default::default()
+    });
+    model.meshes[0].primitives[0].material = Some(0);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0., 0., 0., 1.]);
+    setup.smooth_cutouts = smooth;
+    setup.register_model(id, model);
+    let mut scene = Scene::default();
+    scene.mesh(id, Affine3A::from_rotation_y(turn), &Look::default());
+    if sun {
+        scene.set_frame_inputs(amper_render::FrameInputs {
+            lighting: Some(amper_render::LightingFrame {
+                sun: amper_render::DirectionalLight {
+                    direction: Vec3::new(0.9, 0.2, 0.4).normalize(),
+                    color: Vec3::splat(0.6),
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+    capture(&gpu, &mut renderer, &scene, SceneOverlays::default())
+}
+
+#[test]
+fn smooth_cutouts_grade_the_edge_on_high_and_change_nothing_else() -> Result<(), Error> {
+    let plain = amper_assets::Lobes::default();
+    // Pixels along the middle rows that are neither the card nor what is behind it.
+    let between = |image: &[u8]| {
+        let full = (0..SIDE).map(|x| pixel(image, x, 32)[1]).max().unwrap();
+        assert!(full > 40, "the card is lit: {full}");
+        (20..44)
+            .flat_map(|y| (24..40).map(move |x| (x, y)))
+            .filter(|(x, y)| {
+                let v = u32::from(pixel(image, *x, *y)[1]) * 100 / u32::from(full);
+                (12..88).contains(&v)
+            })
+            .count()
+    };
+    let hard = card(Preset::High, true, false, plain)?;
+    let soft = card(Preset::High, true, true, plain)?;
+    let (before, after) = (between(&hard), between(&soft));
+    assert!(before <= 2 && after >= 12, "{before} to {after}");
+    // The edge stays where it was.
+    let light = |image: &[u8]| -> f64 { image.iter().map(|v| f64::from(*v)).sum() };
+    let moved = light(&soft) / light(&hard);
+    assert!((moved - 1.).abs() < 0.01, "{moved}");
+    for (preset, slanted) in [
+        (Preset::High, false),
+        (Preset::Medium, true),
+        (Preset::Mobile, true),
+    ] {
+        assert!(
+            card(preset, slanted, true, plain)? == card(preset, slanted, false, plain)?,
+            "{preset:?} {slanted}"
+        );
+    }
+    Ok(())
+}
+
+fn woven(threads: f32) -> amper_assets::Lobes {
+    amper_assets::Lobes {
+        weave: 1.,
+        weave_threads: threads,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_weave_shows_near_and_fades_before_its_threads_are_too_small() -> Result<(), Error> {
+    // Mean and spread of the green channel over the middle of the card.
+    let middle = |image: &[u8]| {
+        let values: Vec<f64> = (24..40)
+            .flat_map(|y| (24..40).map(move |x| (x, y)))
+            .map(|(x, y)| f64::from(pixel(image, x, y)[1]))
+            .collect();
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        let spread = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64;
+        (mean, spread.sqrt())
+    };
+    for preset in [Preset::High, Preset::Medium] {
+        let (flat, still) = middle(&card(preset, false, false, Default::default())?);
+        let (_, near) = middle(&card(preset, false, false, woven(4.))?);
+        let (far, calm) = middle(&card(preset, false, false, woven(400.))?);
+        assert!(near > still + 3., "{preset:?} {still} to {near}");
+        assert!(calm < still + 0.5, "{preset:?} {still} to {calm}");
+        assert!((far / flat - 1.).abs() < 0.12, "{preset:?} {flat} to {far}");
+    }
+    assert!(
+        card(Preset::Mobile, false, false, woven(4.))?
+            == card(Preset::Mobile, false, false, Default::default())?
+    );
+    let sheen = amper_assets::Lobes {
+        sheen: 1.,
+        ..Default::default()
+    };
+    // Fibres light up where the cloth turns away from the camera.
+    let gain = |at| -> Result<f64, Error> {
+        let (flat, _) = middle(&turned_card(
+            Preset::High,
+            false,
+            false,
+            Default::default(),
+            at,
+        )?);
+        let (lit, _) = middle(&turned_card(Preset::High, false, false, sheen, at)?);
+        Ok(lit - flat)
+    };
+    let gains = [gain((0., false))?, gain((1.1, false))?, gain((1.1, true))?];
+    let [front, side, sunny] = gains;
+    assert!(side > front + 2. && sunny > side + 2., "{gains:?}");
+    Ok(())
+}
+
 /// Bless with `AMPER_BLESS=1` after looking at the change.
 #[test]
 fn look_switches_match_their_golden_pictures() -> Result<(), Error> {
@@ -4393,6 +4588,11 @@ fn look_switches_match_their_golden_pictures() -> Result<(), Error> {
         ("smooth-contact", smoothed_contact(true)?),
         ("smooth-edges", smoothed_slope(Preset::Medium, true, 0.85)?),
         ("dither", flat_grey(Preset::High, 100.5 / 255., true)?),
+        (
+            "smooth-cutouts",
+            card(Preset::High, true, true, Default::default())?,
+        ),
+        ("weave", card(Preset::High, false, false, woven(6.))?),
     ] {
         let file = path.join(format!("{name}.rgba"));
         if std::env::var_os("AMPER_BLESS").is_some() {

@@ -21,6 +21,7 @@ struct Surface {
     grain: vec4<f32>,
     scatter: vec4<f32>,
     uv1_scale: vec4<f32>,
+    cloth: vec4<f32>, // weave depth, threads per UV unit, sheen, twill
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -221,6 +222,28 @@ fn point_illumination(world: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
 fn linear_to_display(c: vec3<f32>) -> vec3<f32> {
     let power = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
     return select(power, 12.92 * c, c <= vec3(0.0031308));
+}
+
+// Which of four samples a cut-out surface covers, as a value for `@builtin(sample_mask)`. The
+// edge is one pixel wide at any distance. Small mips average thin strands away, so their
+// opacity is raised a little with every level.
+fn cutout_samples(alpha: f32, cutoff: f32, uv: vec2<f32>) -> u32 {
+    let texels = uv * vec2<f32>(textureDimensions(base_map));
+    let across = dpdx(texels);
+    let down = dpdy(texels);
+    // The short side of the pixel's footprint: its area over its long side.
+    let long = sqrt(max(dot(across, across), dot(down, down)));
+    let short = abs(across.x * down.y - across.y * down.x) / max(long, 1e-6);
+    let level = clamp(log2(max(short, 1e-6)), 0.0, 8.0);
+    // On a card seen from its edge the sampler returns the average of the card. Leave that alone.
+    let followed = saturate(16.0 * short / max(long, 1e-6));
+    let opacity = alpha * (1.0 + 0.25 * level * followed);
+    // Nearly clear texels stay clear, however fast the opacity changes on a card seen from its edge.
+    let ramp = clamp(fwidth(opacity), 1e-4, max(1e-4, min(cutoff, 1.0 - cutoff)));
+    let coverage = saturate((opacity - cutoff) / ramp + 0.5);
+    if cutoff < 0.0 { return 15u; }
+    var masks = array<u32, 5>(0u, 8u, 9u, 11u, 15u);
+    return masks[u32(coverage * 4.0 + 0.5)];
 }
 
 fn shadow_tap(uv: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>, z: f32) -> f32 {

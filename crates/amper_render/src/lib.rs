@@ -1758,6 +1758,10 @@ pub struct RenderSetup {
     pub volumetric_fog: bool,
     /// Customize stock asset passes, retaining alpha mode and sidedness.
     pub stock_material: Option<fn(MaterialModule) -> MaterialModule>,
+    /// Give stock cut-out materials such as hair cards, leaves and fences an edge one pixel wide
+    /// instead of a hard one. It needs the four samples of High and does nothing elsewhere. A
+    /// game's own shader can call `cutout_samples`. Off by default.
+    pub smooth_cutouts: bool,
     /// Default image effects and colour grading.
     pub post: PostProcess,
     /// Camera effects until a scene sets its own with [`Scene::set_camera_effects`].
@@ -1828,6 +1832,7 @@ impl Default for RenderSetup {
             volumetric_fog: true,
             stock_material: None,
             highlights: Highlights::default(),
+            smooth_cutouts: false,
             post: PostProcess::default(),
             camera_effects: CameraEffects::default(),
             film_grain: None,

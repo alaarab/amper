@@ -1488,6 +1488,7 @@ impl Renderer {
             } else {
                 TextureFormat::Depth32Float
             },
+            soft_cutouts: setup.smooth_cutouts,
             shadow_bias: DepthBiasState {
                 constant: settings.raster_depth_bias,
                 slope_scale: settings.raster_slope_bias,

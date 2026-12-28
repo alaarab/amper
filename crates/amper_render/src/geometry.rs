@@ -486,12 +486,21 @@ pub(crate) fn is_solid(fragment: &str) -> bool {
     SOLID_TWINS.iter().any(|(_, solid)| *solid == fragment)
 }
 
+/// The stock cut-out fragment and its twin that keeps or leaves out single samples.
+const SOFT_TWIN: (&str, &str) = ("forward", "amper_soft_forward");
+
 /// The fragment `solid` stands in for, or the name itself.
 pub(crate) fn cut_out_twin(fragment: &'static str) -> &'static str {
     SOLID_TWINS
         .iter()
+        .chain([&SOFT_TWIN])
         .find(|(_, solid)| *solid == fragment)
         .map_or(fragment, |(cut_out, _)| *cut_out)
+}
+
+/// Whether the soft cut-out entry belongs with `source`: it calls the stock paths by name.
+fn has_soft_cutout(source: &str, preset: Preset, texture_palette: bool) -> bool {
+    !texture_palette && preset.samples() > 1 && source.contains("fn amper_solid_forward(")
 }
 
 /// The part of the stock material that the solid path leaves out.
@@ -574,6 +583,11 @@ fn joint(index: u32) -> mat4x4<f32> { return joint_matrices[index]; }"
     } else {
         ""
     };
+    let soft_cutout = if has_soft_cutout(source, preset, texture_palette) {
+        include_str!("../shaders/soft_cutout.wgsl")
+    } else {
+        ""
+    };
     // Keep the stock vertex interface for materials without graph stages.
     // Both mesh_vertex and shadow_vertex pass through world_vertex.
     let mut geometry = Cow::Borrowed(include_str!("../shaders/geometry.wgsl"));
@@ -595,7 +609,7 @@ fn joint(index: u32) -> mat4x4<f32> { return joint_matrices[index]; }"
         );
     }
     format!(
-        "const MEDIUM: bool = {};\nconst MATERIAL_LOBES: bool = {};\n{}\n{geometry}\n{}\n{}\n{}\n{palette}\n{filter}\n{sky}\n{source}",
+        "const MEDIUM: bool = {};\nconst MATERIAL_LOBES: bool = {};\n{}\n{geometry}\n{}\n{}\n{}\n{palette}\n{filter}\n{sky}\n{source}\n{soft_cutout}",
         preset.reduced(),
         !texture_palette && !matches!(preset, Preset::Mobile),
         include_str!("../shaders/frame.wgsl"),
@@ -647,6 +661,8 @@ pub(crate) struct GeometryFormat {
     /// Default rasterizer bias for shadow casters; game materials may override it per pass.
     pub shadow_bias: DepthBiasState,
     pub texture_palette: bool,
+    /// Cut-out edges cover single samples of a pixel.
+    pub soft_cutouts: bool,
     pub depth_normals: bool,
     pub capture_mask: bool,
     pub capture_vfx: bool,
@@ -1514,7 +1530,9 @@ impl Pipeline {
     fn diffusion_fragment(&self) -> Option<&'static str> {
         let source = &self.variants.as_ref()?.source;
         match self.state.fragment? {
-            "forward" | "amper_opaque_forward" if source.contains("fn stock_diffusion(") => {
+            "forward" | "amper_opaque_forward" | "amper_soft_forward"
+                if source.contains("fn stock_diffusion(") =>
+            {
                 Some("stock_diffusion")
             }
             "studio_forward" if source.contains("fn studio_diffusion(") => Some("studio_diffusion"),
@@ -3133,6 +3151,17 @@ impl Program {
 /// its opaque passes, and none the format does not draw.
 fn pass_states(module: &MaterialModule, format: &GeometryFormat) -> Vec<MaterialPass> {
     let mut states = module.passes.clone();
+    if format.soft_cutouts && has_soft_cutout(&module.source, format.preset, format.texture_palette)
+    {
+        for state in &mut states {
+            if state.phase == MaterialPhase::Opaque
+                && state.blend.is_none()
+                && state.fragment == Some(SOFT_TWIN.0)
+            {
+                state.fragment = Some(SOFT_TWIN.1);
+            }
+        }
+    }
     let terrain = module.material_layout() == MaterialLayout::Terrain;
     if format.depth_normals
         && !states
@@ -4106,6 +4135,9 @@ impl GpuPrimitive {
     pub(crate) fn preview_layers(&mut self, queue: &wgpu::Queue, m: &amper_assets::Material) {
         let values = layer_values(m.lobes.active(), m.alpha != AlphaMode::Blend);
         self.bindings.values[5..8].copy_from_slice(&values);
+        let cloth = cloth_values(m.lobes.active());
+        self.bindings.values[9] = cloth;
+        queue.write_buffer(&self.bindings.uniform, 160, bytemuck::cast_slice(&cloth));
         if m.shading != amper_assets::Shading::Pbr {
             self.bindings.values[7][0] = 0.;
         }
@@ -4301,7 +4333,7 @@ struct MaterialBindings {
     team: TeamChannel,
     active_team: TeamChannel,
     uniform: Buffer,
-    values: [[f32; 4]; 9],
+    values: [[f32; 4]; 10],
     sampler: Sampler,
     emission_sampler: Option<Sampler>,
     pbr_samplers: [Option<Sampler>; 5],
@@ -4379,7 +4411,10 @@ impl MaterialBindings {
         let l = material.map(|m| m.lobes.active()).unwrap_or_default();
         let [coat, grain, scatter] =
             layer_values(l, material.is_some_and(|m| m.alpha != AlphaMode::Blend));
-        let values = [color, uv, params, glow_ao, mode, coat, grain, scatter, uv1];
+        let cloth = cloth_values(l);
+        let values = [
+            color, uv, params, glow_ao, mode, coat, grain, scatter, uv1, cloth,
+        ];
         let textures = maps.map(|reference| reference.map(|r| r.texture));
         let team = material.map_or(TeamChannel::Off, |m| TeamChannel::new(m, emissive));
         let active_team = if team == TeamChannel::Off {
@@ -4415,7 +4450,18 @@ impl MaterialBindings {
 
     fn uniform(
         gpu: &GpuCx<'_>,
-        [color, uv, params, glow_ao, mode, coat, grain, scatter, uv1]: [[f32; 4]; 9],
+        [
+            color,
+            uv,
+            params,
+            glow_ao,
+            mode,
+            coat,
+            grain,
+            scatter,
+            uv1,
+            cloth,
+        ]: [[f32; 4]; 10],
         bc5_normal: bool,
         edge: [f32; 2],
         team: TeamChannel,
@@ -4428,7 +4474,7 @@ impl MaterialBindings {
         ];
         amper_client_core::heap_scope!(Wgpu);
         let data = [
-            color, uv, params, flags, glow_ao, mode, coat, grain, scatter, uv1,
+            color, uv, params, flags, glow_ao, mode, coat, grain, scatter, uv1, cloth,
         ];
         let buffer = gpu.device.create_buffer(&BufferDescriptor {
             label: Some("material parameters"),
@@ -5444,6 +5490,7 @@ fn checked_workers_isolate_errors_and_share_repeated_sources() -> Result<(), Err
         shadow: TextureFormat::Depth32Float,
         shadow_bias: DepthBiasState::default(),
         texture_palette: false,
+        soft_cutouts: false,
         depth_normals: false,
         capture_mask: false,
         capture_vfx: false,
@@ -5952,6 +5999,7 @@ mod tests {
             shadow: TextureFormat::Depth32Float,
             shadow_bias: DepthBiasState::default(),
             texture_palette: false,
+            soft_cutouts: false,
             depth_normals: true,
             capture_mask: false,
             capture_vfx: false,
@@ -6850,6 +6898,10 @@ mod tests {
             Cow::Borrowed(_)
         ));
     }
+}
+
+fn cloth_values(l: amper_assets::Lobes) -> [f32; 4] {
+    [l.weave, l.weave_threads, l.sheen, f32::from(l.twill)]
 }
 
 fn layer_values(l: amper_assets::Lobes, opaque: bool) -> [[f32; 4]; 3] {

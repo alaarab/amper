@@ -783,6 +783,11 @@ mod tests {
         layers.anisotropy = 0.95;
         layers.scattering = 0.6;
         capture(&settings)?;
+        let layers = &mut settings.material.as_mut().unwrap().lobes;
+        layers.weave = 0.8;
+        layers.weave_threads = 12.;
+        layers.sheen = 0.6;
+        capture(&settings)?;
         settings.material.as_mut().unwrap().lobes.flow_degrees = 1.5;
         capture(&settings)?;
         settings.material.as_mut().unwrap().alpha = amper_assets::AlphaMode::Blend;

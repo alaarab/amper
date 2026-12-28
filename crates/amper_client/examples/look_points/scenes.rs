@@ -23,6 +23,10 @@ const BALL: u32 = 4;
 const LAMP: u32 = 5;
 const BRICK: u32 = 6;
 const INKED: u32 = 7;
+const HAIR: u32 = 0x201;
+const LINEN: u32 = 0x202;
+const DENIM: u32 = 0x203;
+const WOOL: u32 = 0x204;
 const LEAF: u32 = 8;
 const GLOSS: u32 = 10;
 
@@ -40,10 +44,12 @@ pub enum Point {
     Texture,
     Outline,
     Foliage,
+    Hair,
+    Cloth,
 }
 
 impl Point {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::Occlusion,
         Self::Edges,
         Self::Shadows,
@@ -55,6 +61,8 @@ impl Point {
         Self::Texture,
         Self::Outline,
         Self::Foliage,
+        Self::Hair,
+        Self::Cloth,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -69,6 +77,8 @@ impl Point {
             Self::Texture => "texture",
             Self::Outline => "outline",
             Self::Foliage => "foliage",
+            Self::Hair => "hair",
+            Self::Cloth => "cloth",
         }
     }
     pub fn named(name: &str) -> Result<Self, Error> {
@@ -80,13 +90,15 @@ impl Point {
 }
 
 /// Options that a run can compare with the plain scene.
-pub const SWITCHES: [&str; 10] = [
+pub const SWITCHES: [&str; 12] = [
     "ssao",
     "gtao",
     "taa",
     "contact",
     "round-shadows",
     "sun-size",
+    "soft-cutouts",
+    "weave",
     "upscale",
     "smooth-ao",
     "smooth-edges",
@@ -146,6 +158,100 @@ fn tile() -> amper_assets::Model {
             Vec3::Y,
             Vec3::X.extend(1.),
             amper_client::glam::Vec2::new(x, z),
+            [0; 4],
+            [0; 4],
+        )
+    };
+    primitives::model(
+        vec![
+            corner(0., 0.),
+            corner(0., 1.),
+            corner(1., 1.),
+            corner(1., 0.),
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+    )
+}
+
+/// Strands on a clear card, drawn as streaks that thin out towards the tips.
+fn strands() -> amper_assets::Texture {
+    const SIDE: u32 = 512;
+    let mut rgba = Vec::with_capacity((SIDE * SIDE * 4) as usize);
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let along = y as f32 / SIDE as f32;
+            let across = x as f32 / SIDE as f32 * 34. + 0.5 * (along * 5.).sin();
+            let id = across.floor();
+            let seed = (id * 12.9898).sin().abs() * 43.758;
+            let tip = 0.72 + 0.28 * seed.fract();
+            let width = 0.42 * (1. - (along / tip).powi(4)).max(0.);
+            let edge = (width - (across - id - 0.5).abs()) * SIDE as f32 / 34.;
+            let shade = 0.55 + 0.45 * (seed * 7.).fract();
+            let c = |v: f32| (255. * v * shade) as u8;
+            rgba.extend([
+                c(0.62),
+                c(0.40),
+                c(0.24),
+                (255. * (edge + 0.5).clamp(0., 1.)) as u8,
+            ]);
+        }
+    }
+    let mut texture = amper_assets::Texture {
+        name: "strands".into(),
+        usage: amper_assets::TextureUsage::Color,
+        format: amper_assets::TextureFormat::Rgba8Srgb,
+        mips: vec![amper_assets::Mip {
+            width: SIDE,
+            height: SIDE,
+            bytes: rgba,
+        }],
+    };
+    texture.generate_mips();
+    texture
+}
+
+/// A curtain one unit wide and high that hangs in folds.
+fn drape() -> amper_assets::Model {
+    const N: u16 = 96;
+    let at = |u: f32, w: f32| {
+        let deep = 0.035 + 0.05 * w;
+        let fold = (u * 19. + 0.8 * (w * 3.).sin()).sin() + 0.35 * (u * 41. + w * 2.).sin();
+        Vec3::new(u - 0.5, 1. - w, deep * fold)
+    };
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for j in 0..=N {
+        for i in 0..=N {
+            let (u, w) = (f32::from(i) / f32::from(N), f32::from(j) / f32::from(N));
+            let e = 1e-3;
+            let along = (at(u + e, w) - at(u - e, w)).normalize();
+            let down = (at(u, w + e) - at(u, w - e)).normalize();
+            vertices.push(amper_assets::Vertex::with_tangent(
+                at(u, w),
+                down.cross(along).normalize(),
+                along.extend(1.),
+                amper_client::glam::Vec2::new(u, w),
+                [0; 4],
+                [0; 4],
+            ));
+            if i < N && j < N {
+                let a = j * (N + 1) + i;
+                let b = a + N + 1;
+                indices.extend([a, b, b + 1, a, b + 1, a + 1]);
+            }
+        }
+    }
+    primitives::model(vertices, indices)
+}
+
+/// A hanging card, one unit wide and high.
+fn card() -> amper_assets::Model {
+    let corner = |x: f32, y: f32| {
+        amper_assets::Vertex::with_tangent(
+            Vec3::new(x - 0.5, -y, 0.),
+            Vec3::Z,
+            Vec3::NEG_Y.extend(1.),
+            amper_client::glam::Vec2::new(x, y),
             [0; 4],
             [0; 4],
         )
@@ -262,6 +368,57 @@ impl Points {
             ModelId(INKED),
             MaterialModule::stock_opaque().with_screen_outline(1.5, [0.02, 0.02, 0.03]),
         );
+        cx.render.smooth_cutouts = on.on("soft-cutouts");
+        let mut hair = card();
+        hair.textures.push(strands());
+        hair.materials.push(Material {
+            shading: Shading::Pbr,
+            base_color_texture: Some(amper_assets::TextureRef {
+                texture: 0,
+                uv_set: 0,
+                wrap: [amper_assets::Wrap::Clamp; 2],
+                min_filter: None,
+                mag_filter: None,
+            }),
+            alpha: amper_assets::AlphaMode::Mask(0.5),
+            double_sided: true,
+            roughness: 0.42,
+            metallic: 0.,
+            lobes: amper_assets::Lobes {
+                anisotropy: 0.9,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        hair.meshes[0].primitives[0].material = Some(0);
+        cx.render.register_model(ModelId(HAIR), hair);
+        for (id, color, twill, threads) in [
+            (LINEN, [0.62, 0.55, 0.42], false, 150.),
+            (DENIM, [0.10, 0.17, 0.36], true, 190.),
+            (WOOL, [0.42, 0.05, 0.07], false, 90.),
+        ] {
+            let mut model = drape();
+            model.materials.push(Material {
+                shading: Shading::Pbr,
+                base_color: [color[0], color[1], color[2], 1.],
+                roughness: 0.85,
+                metallic: 0.,
+                lobes: if on.on("weave") {
+                    amper_assets::Lobes {
+                        weave: 0.6,
+                        weave_threads: threads,
+                        twill,
+                        sheen: 0.7,
+                        ..Default::default()
+                    }
+                } else {
+                    Default::default()
+                },
+                ..Default::default()
+            });
+            model.meshes[0].primitives[0].material = Some(0);
+            cx.render.register_model(ModelId(id), model);
+        }
         let night = matches!(point, Point::Room | Point::Gradient);
         let k = if night { 0.02 } else { 1. };
         let sky = sky::Sky::Procedural {
@@ -424,6 +581,36 @@ impl Points {
                     );
                 }
                 (v(0., 2.6, 5.6), v(0., 0.3, 0.), 0.7)
+            }
+            Point::Hair => {
+                // Heads of hair near, at game distance and far, from cards in three layers.
+                for (at, size) in [
+                    (v(-0.42, 1.62, 2.9), 0.62),
+                    (v(0.62, 1.62, 1.2), 0.62),
+                    (v(2.3, 1.7, -4.), 0.62),
+                    (v(-2.6, 1.8, -9.), 0.62),
+                ] {
+                    put(s, BALL, at - v(0., 0.36, 0.), Vec3::splat(0.36), q);
+                    for i in 0..42 {
+                        let layer = (i % 3) as f32;
+                        let turn = Quat::from_rotation_y(i as f32 * 0.4488 + layer * 0.15)
+                            * Quat::from_rotation_x(-0.32 - 0.1 * layer + 0.03 * (t * 2.).sin());
+                        let out = Quat::from_rotation_y(i as f32 * 0.4488 + layer * 0.15)
+                            * v(0., 0.02 * layer, 0.12 + 0.02 * layer);
+                        put(s, HAIR, at + out, v(0.17, size + 0.05 * layer, 1.), turn);
+                    }
+                }
+                (v(0., 1.5, 5.2), v(0.1, 1.32, 0.), 0.5)
+            }
+            Point::Cloth => {
+                for (i, id) in [LINEN, DENIM, WOOL].into_iter().enumerate() {
+                    let x = (i as f32 - 1.) * 1.05;
+                    let turn = Quat::from_rotation_y(0.3 * (t * 0.8).sin());
+                    put(s, id, v(x, 0.02, 1.4), Vec3::splat(0.95), turn);
+                    put(s, id, v(x * 1.4, 0.02, -2.4), Vec3::splat(0.95), turn);
+                    put(s, id, v(x * 2.4, 0.02, -9.), Vec3::splat(0.95), turn);
+                }
+                (v(0., 1.15, 3.7), v(0., 0.45, 0.), 0.62)
             }
         }
     }
