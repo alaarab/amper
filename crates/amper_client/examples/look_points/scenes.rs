@@ -46,10 +46,11 @@ pub enum Point {
     Foliage,
     Hair,
     Cloth,
+    Drawn,
 }
 
 impl Point {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Occlusion,
         Self::Edges,
         Self::Shadows,
@@ -63,6 +64,7 @@ impl Point {
         Self::Foliage,
         Self::Hair,
         Self::Cloth,
+        Self::Drawn,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -79,6 +81,7 @@ impl Point {
             Self::Foliage => "foliage",
             Self::Hair => "hair",
             Self::Cloth => "cloth",
+            Self::Drawn => "drawn",
         }
     }
     pub fn named(name: &str) -> Result<Self, Error> {
@@ -90,7 +93,7 @@ impl Point {
 }
 
 /// Options that a run can compare with the plain scene.
-pub const SWITCHES: [&str; 12] = [
+pub const SWITCHES: [&str; 13] = [
     "ssao",
     "gtao",
     "taa",
@@ -99,6 +102,7 @@ pub const SWITCHES: [&str; 12] = [
     "sun-size",
     "soft-cutouts",
     "weave",
+    "stylised",
     "upscale",
     "smooth-ao",
     "smooth-edges",
@@ -419,6 +423,9 @@ impl Points {
             model.meshes[0].primitives[0].material = Some(0);
             cx.render.register_model(ModelId(id), model);
         }
+        if point == Point::Drawn {
+            super::drawn::register(cx, on.on("stylised"));
+        }
         let night = matches!(point, Point::Room | Point::Gradient);
         let k = if night { 0.02 } else { 1. };
         let sky = sky::Sky::Procedural {
@@ -602,6 +609,12 @@ impl Points {
                 }
                 (v(0., 1.5, 5.2), v(0.1, 1.32, 0.), 0.5)
             }
+            Point::Drawn => {
+                for (x, yaw) in [(-0.95, 0.63), (0., 0.), (0.95, -0.63)] {
+                    super::drawn::bust(s, v(x, 1.45, 0.), yaw);
+                }
+                (v(0., 1.5, 3.4), v(0., 1.35, 0.), 0.5)
+            }
             Point::Cloth => {
                 for (i, id) in [LINEN, DENIM, WOOL].into_iter().enumerate() {
                     let x = (i as f32 - 1.) * 1.05;
@@ -627,12 +640,19 @@ impl Game for Points {
             Point::Room | Point::Gradient => Vec3::ZERO,
             Point::Occlusion => Vec3::splat(0.6),
             Point::Glow => Vec3::splat(0.4),
+            Point::Drawn => Vec3::new(2.3, 2.05, 1.75),
             _ => Vec3::new(3.4, 3., 2.5),
         };
         cx.scene.set_frame_inputs(FrameInputs {
             lighting: Some(LightingFrame {
                 sun: DirectionalLight {
-                    direction: Vec3::new(-0.55, 0.75, 0.4).normalize(),
+                    direction: if self.point == Point::Drawn {
+                        // Swing from one side of the faces to the other.
+                        let (sin, cos) = (1.2 * (0.45 + t * 0.7).cos()).sin_cos();
+                        Vec3::new(sin, 0.35, cos).normalize()
+                    } else {
+                        Vec3::new(-0.55, 0.75, 0.4).normalize()
+                    },
                     color,
                 },
                 ..Default::default()

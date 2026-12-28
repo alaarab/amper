@@ -3,6 +3,7 @@
 #![allow(clippy::disallowed_methods)] // Presentation trigonometry.
 #[cfg(not(target_arch = "wasm32"))]
 mod capture;
+mod drawn;
 mod scenes;
 
 fn main() -> Result<(), amper_client::Error> {

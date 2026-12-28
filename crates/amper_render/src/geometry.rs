@@ -503,6 +503,10 @@ fn has_soft_cutout(source: &str, preset: Preset, texture_palette: bool) -> bool 
     !texture_palette && preset.samples() > 1 && source.contains("fn amper_solid_forward(")
 }
 
+fn stylised_pass(state: &MaterialPass) -> bool {
+    matches!(state.fragment, Some("stylised_forward" | "stylised_solid"))
+}
+
 /// The part of the stock material that the solid path leaves out.
 fn cut_out_path() -> &'static str {
     let (_, path) = DEFAULT_MATERIAL_WGSL
@@ -607,6 +611,9 @@ fn joint(index: u32) -> mat4x4<f32> { return joint_matrices[index]; }"
                 .replace("/* graph values */", &values)
                 .replace("/* graph end */", ")"),
         );
+    }
+    if source.contains("fn toon_axis(") {
+        geometry = Cow::Owned(crate::stylised::geometry(&geometry));
     }
     format!(
         "const MEDIUM: bool = {};\nconst MATERIAL_LOBES: bool = {};\n{}\n{geometry}\n{}\n{}\n{}\n{palette}\n{filter}\n{sky}\n{source}\n{soft_cutout}",
@@ -3112,6 +3119,32 @@ impl Program {
         }
     }
 
+    /// The stock passes with the shading of drawn characters.
+    pub fn stylised_module(stock: &MaterialModule) -> MaterialModule {
+        let cut_out = (stock.passes.iter())
+            .any(|pass| pass.phase == MaterialPhase::Shadow && pass.fragment.is_none());
+        let mut passes = stock.passes.clone();
+        for pass in &mut passes {
+            if matches!(pass.fragment, Some("forward" | "amper_opaque_forward")) {
+                pass.fragment = Some(if cut_out {
+                    "stylised_solid"
+                } else {
+                    "stylised_forward"
+                });
+                pass.debug_terms = None;
+            }
+        }
+        MaterialModule {
+            label: "stylised asset material".into(),
+            source: Cow::Borrowed(concat!(
+                include_str!("../shaders/default_material.wgsl"),
+                include_str!("../shaders/stylised.wgsl"),
+            )),
+            passes,
+            textures: Vec::new(),
+        }
+    }
+
     /// Builds the stock mesh material for the requested sidedness and alpha mode.
     pub fn default_module(double_sided: bool, alpha: AlphaMode) -> MaterialModule {
         let blended = matches!(alpha, AlphaMode::Blend);
@@ -3172,7 +3205,8 @@ fn pass_states(module: &MaterialModule, format: &GeometryFormat) -> Vec<Material
             module
                 .passes
                 .iter()
-                .filter(|state| state.phase == MaterialPhase::Opaque)
+                // Ambient occlusion would draw soft grey shapes over a drawn figure.
+                .filter(|state| state.phase == MaterialPhase::Opaque && !stylised_pass(state))
                 .map(|state| MaterialPass {
                     phase: MaterialPhase::DepthNormals,
                     instance_filter: state.instance_filter,
@@ -3618,10 +3652,11 @@ enum UploadTextures<'a> {
     Streamed,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ModelStyle {
     pub program: Option<usize>,
     pub edge: [f32; 2],
+    pub stylised: Option<Arc<crate::stylised::StylisedModel>>,
 }
 
 impl GpuModel {
@@ -3702,6 +3737,7 @@ impl GpuModel {
                             bc5,
                             bindings.edge,
                             team.active(&maps),
+                            bindings.stylised,
                         );
                         bindings.bind_views(
                             gpu,
@@ -3868,7 +3904,15 @@ impl GpuModel {
                             ),
                             mat,
                             textures,
-                            (program_index, &programs[program_index], custom.edge),
+                            (
+                                program_index,
+                                &programs[program_index],
+                                custom.edge,
+                                custom
+                                    .stylised
+                                    .as_ref()
+                                    .map(|s| s.of(mat.map(|m| m.name.as_str())).values()),
+                            ),
                             defaults,
                             smoothed.as_ref().map(|p| p[index].as_slice()),
                         )
@@ -4177,12 +4221,12 @@ impl GpuPrimitive {
         (raw, skinned, lods): (&Primitive, bool, &[amper_assets::MeshLod]),
         material: Option<&Material>,
         textures: UploadTextures<'_>,
-        program: (usize, &Program, [f32; 2]),
+        program: (usize, &Program, [f32; 2], Option<StylisedValues>),
         defaults: &AssetDefaults,
         smoothed: Option<&[[i16; 2]]>,
     ) -> Result<Self, Error> {
         let gpu = uploads.gpu;
-        let (program_index, program, edge) = program;
+        let (program_index, program, edge, stylised) = program;
         let vertices = uploads.buffer(
             "mesh vertices",
             bytemuck::cast_slice(&raw.vertices),
@@ -4259,6 +4303,7 @@ impl GpuPrimitive {
             get,
             program.emissive,
             edge,
+            stylised,
         );
         let material = bindings.bind(gpu, program, defaults, get);
         Ok(Self {
@@ -4328,6 +4373,8 @@ fn normal_mode(material: &Material) -> f32 {
     f32::from(material.normal_texture.is_some()) + f32::from(material.lobes.packed_coat)
 }
 
+type StylisedValues = [[f32; 4]; crate::stylised::VALUES];
+
 #[derive(Clone)]
 struct MaterialBindings {
     team: TeamChannel,
@@ -4340,6 +4387,7 @@ struct MaterialBindings {
     textures: [Option<u32>; 5],
     bc5_normal: bool,
     edge: [f32; 2],
+    stylised: Option<StylisedValues>,
 }
 
 impl MaterialBindings {
@@ -4361,6 +4409,7 @@ impl MaterialBindings {
         get: impl Fn(u32) -> Option<&'a ModelTexture>,
         emissive: bool,
         edge: [f32; 2],
+        stylised: Option<StylisedValues>,
     ) -> Self {
         let device = gpu.device;
         let color = material.map_or([1.0; 4], |m| m.base_color);
@@ -4376,7 +4425,8 @@ impl MaterialBindings {
         let normal = material.and_then(|m| m.normal_texture);
         // Stock shading only needs the cutoff. Reuse its remaining slots so
         // streaming, white fallback and variant rebinding use the same layout.
-        let pbr = material.is_some_and(|m| m.shading == amper_assets::Shading::Pbr);
+        let pbr =
+            stylised.is_some() || material.is_some_and(|m| m.shading == amper_assets::Shading::Pbr);
         let emissive = emissive && !pbr;
         let (params, mask) = if emissive {
             let [r, g, b] =
@@ -4422,7 +4472,7 @@ impl MaterialBindings {
         } else {
             team.active(&textures.map(|index| index.and_then(&get)))
         };
-        let uniform = Self::uniform(gpu, values, bc5_normal, edge, active_team);
+        let uniform = Self::uniform(gpu, values, bc5_normal, edge, active_team, stylised);
         let wrap = |r: amper_assets::TextureRef| {
             r.wrap.map(|mode| match mode {
                 Wrap::Repeat => AddressMode::Repeat,
@@ -4445,6 +4495,7 @@ impl MaterialBindings {
             textures,
             bc5_normal,
             edge,
+            stylised,
         }
     }
 
@@ -4465,6 +4516,7 @@ impl MaterialBindings {
         bc5_normal: bool,
         edge: [f32; 2],
         team: TeamChannel,
+        stylised: Option<StylisedValues>,
     ) -> Buffer {
         let flags = [
             f32::from(bc5_normal),
@@ -4478,12 +4530,19 @@ impl MaterialBindings {
         ];
         let buffer = gpu.device.create_buffer(&BufferDescriptor {
             label: Some("material parameters"),
-            size: std::mem::size_of_val(&data) as u64,
+            size: (std::mem::size_of_val(&data)
+                + stylised.map_or(0, |values| std::mem::size_of_val(&values)))
+                as u64,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         gpu.queue
             .write_buffer(&buffer, 0, bytemuck::cast_slice(&data));
+        if let Some(values) = stylised {
+            let after = std::mem::size_of_val(&data) as u64;
+            gpu.queue
+                .write_buffer(&buffer, after, bytemuck::cast_slice(&values));
+        }
         buffer
     }
 

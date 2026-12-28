@@ -4572,6 +4572,179 @@ fn a_weave_shows_near_and_fades_before_its_threads_are_too_small() -> Result<(),
     Ok(())
 }
 
+/// A ball, or a flat face whose map lets the sun in further towards +X.
+fn drawn(
+    preset: Preset,
+    style: Option<amper_render::Stylised>,
+    flat: bool,
+    sun: Vec3,
+) -> Result<Vec<u8>, Error> {
+    use amper_assets::{Material, Mip, Shading, Texture, TextureRef, TextureUsage, Wrap};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let id = ModelId(0xff04);
+    let mut model = if flat {
+        let corner = |x: f32, y: f32| {
+            Vertex::with_tangent(
+                Vec3::new(2. * x - 1., 2. * y - 1., 0.),
+                Vec3::Z,
+                Vec3::X.extend(1.),
+                glam::Vec2::new(x, 1. - y),
+                [0; 4],
+                [0; 4],
+            )
+        };
+        amper_render::primitives::model(
+            vec![
+                corner(0., 0.),
+                corner(1., 0.),
+                corner(1., 1.),
+                corner(0., 1.),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+        )
+    } else {
+        amper_render::primitives::sphere_radius(0.8, 64, 32)
+    };
+    model.textures.push(Texture {
+        name: "map".into(),
+        usage: TextureUsage::Data,
+        format: amper_assets::TextureFormat::Rgba8,
+        mips: vec![Mip {
+            width: 256,
+            height: 1,
+            bytes: (0..=255).flat_map(|x| [x, 0, 0, 255]).collect(),
+        }],
+    });
+    model.materials.push(Material {
+        name: "skin".into(),
+        shading: Shading::Pbr,
+        base_color: [0.5, 0.5, 0.5, 1.],
+        metallic: 0.,
+        roughness: 0.8,
+        occlusion_texture: flat.then_some(TextureRef {
+            texture: 0,
+            uv_set: 0,
+            wrap: [Wrap::Clamp; 2],
+            min_filter: None,
+            mag_filter: None,
+        }),
+        ..Default::default()
+    });
+    model.meshes[0].primitives[0].material = Some(0);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0., 0., 0., 1.]);
+    setup.register_model(id, model);
+    if let Some(style) = style {
+        // The name picks the material's own settings over the ones of the model.
+        setup.set_stylised(id, Default::default());
+        setup.set_stylised_material(id, "skin", style);
+    }
+    let mut scene = Scene::default();
+    let down = if flat { 0. } else { -0.8 };
+    scene.mesh(
+        id,
+        Affine3A::from_translation(Vec3::new(0., down, 0.)),
+        &Look::default(),
+    );
+    scene.set_frame_inputs(amper_render::FrameInputs {
+        lighting: Some(amper_render::LightingFrame {
+            sun: amper_render::DirectionalLight {
+                direction: sun.normalize(),
+                color: Vec3::ONE,
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+    capture(&gpu, &mut renderer, &scene, SceneOverlays::default())
+}
+
+#[test]
+fn a_stylised_model_has_one_step_into_its_painted_shadow() -> Result<(), Error> {
+    let style = amper_render::Stylised {
+        shadow: [0.8, 0.3, 0.3],
+        ..Default::default()
+    };
+    for preset in PRESETS {
+        let image = drawn(preset, Some(style), false, Vec3::new(1., 0.1, 0.2))?;
+        let (light, dark) = (pixel(&image, 48, 32), pixel(&image, 16, 32));
+        assert_eq!(light[0], light[1], "{preset:?} neutral light {light:?}");
+        assert!(dark[0] > dark[1] + 20, "{preset:?} painted shadow {dark:?}");
+        // Only a narrow edge lies between the two flat tones.
+        let between = (16..48)
+            .filter(|x| {
+                let green = pixel(&image, *x, 32)[1];
+                green > dark[1] + 4 && green + 4 < light[1]
+            })
+            .count();
+        assert!(between <= 4, "{preset:?} {between} pixels of edge");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_face_map_follows_the_sun_and_mirrors_with_it() -> Result<(), Error> {
+    let style = amper_render::Stylised {
+        face: Some(amper_render::FaceShadow {
+            right: Vec3::X,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // Lit pixels along the middle row.
+    let row = |x: f32, z: f32| -> Result<Vec<bool>, Error> {
+        let image = drawn(Preset::High, Some(style), true, Vec3::new(x, 0.2, z))?;
+        let brightest = (0..SIDE).map(|x| pixel(&image, x, 32)[1]).max().unwrap();
+        Ok((8..56)
+            .map(|x| pixel(&image, x, 32)[1] + 20 > brightest)
+            .collect())
+    };
+    let count = |row: &[bool]| row.iter().filter(|lit| **lit).count();
+    let right = row(1., 0.3)?;
+    let left = row(-1., 0.3)?;
+    assert!(right[40] && !right[4] && left[4] && !left[40]);
+    let moved = (0..48).filter(|x| right[*x] != left[47 - x]).count();
+    assert!(moved <= 2, "{moved} pixels are not mirrored");
+    // The light closes in evenly as the sun goes round, without a jump at the centre.
+    let front = count(&row(0.01, 1.)?);
+    assert!(front.abs_diff(count(&row(-0.01, 1.)?)) <= 1);
+    assert!(front > count(&row(1., 1.)?));
+    assert!(count(&row(1., 1.)?) > count(&right));
+    assert!(count(&right) > count(&row(1., -1.)?));
+    Ok(())
+}
+
+#[test]
+fn unlit_materials_ignore_the_sun_and_other_models_stay_as_they_are() -> Result<(), Error> {
+    let unlit = amper_render::Stylised {
+        unlit: true,
+        rim_pixels: 3.,
+        ..Default::default()
+    };
+    let from = |sun| drawn(Preset::High, Some(unlit), false, sun);
+    assert!(from(Vec3::X)? == from(Vec3::new(-1., 0.2, 1.))?);
+    let rim = |pixels| {
+        let style = amper_render::Stylised {
+            rim_pixels: pixels,
+            rim: [1.; 3],
+            ..Default::default()
+        };
+        drawn(Preset::High, Some(style), false, Vec3::new(1., 0.1, 0.5))
+    };
+    let (bare, lined) = (rim(0.)?, rim(2.)?);
+    let gain: Vec<_> = (32..SIDE)
+        .map(|x| pixel(&lined, x, 32)[1] - pixel(&bare, x, 32)[1])
+        .collect();
+    let most = *gain.iter().max().unwrap();
+    assert!(most > 40);
+    let brighter = gain.iter().filter(|g| **g > most / 2).count();
+    assert!((1..=3).contains(&brighter), "a rim of {brighter} pixels");
+    assert_eq!(pixel(&lined, 48, 32), pixel(&bare, 48, 32));
+    Ok(())
+}
+
 /// Bless with `AMPER_BLESS=1` after looking at the change.
 #[test]
 fn look_switches_match_their_golden_pictures() -> Result<(), Error> {
@@ -4593,6 +4766,19 @@ fn look_switches_match_their_golden_pictures() -> Result<(), Error> {
             card(Preset::High, true, true, Default::default())?,
         ),
         ("weave", card(Preset::High, false, false, woven(6.))?),
+        (
+            "stylised",
+            drawn(
+                Preset::High,
+                Some(amper_render::Stylised {
+                    rim_pixels: 1.5,
+                    band_width: 0.1,
+                    ..Default::default()
+                }),
+                false,
+                Vec3::new(1., 0.6, 0.6),
+            )?,
+        ),
     ] {
         let file = path.join(format!("{name}.rgba"));
         if std::env::var_os("AMPER_BLESS").is_some() {

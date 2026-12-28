@@ -22,6 +22,7 @@ struct Surface {
     scatter: vec4<f32>,
     uv1_scale: vec4<f32>,
     cloth: vec4<f32>, // weave depth, threads per UV unit, sheen, twill
+    /* stylised fields */
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;

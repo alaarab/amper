@@ -1418,17 +1418,21 @@ impl Renderer {
         .flat_map(|alpha| [false, true].map(|sided| Program::default_module(sided, alpha)))
         .collect();
         // Keep the same alpha/sidedness order in both sets of built-in programs.
-        let mut emissive_modules: Vec<_> = default_modules
+        let mut styled_modules: Vec<_> = default_modules
             .iter()
             .filter(|_| !setup.emissive_models.is_empty())
             .map(Program::emissive_module)
             .collect();
+        let emissive_count = styled_modules.len();
+        if !setup.stylised.is_empty() {
+            styled_modules.extend(default_modules.iter().map(Program::stylised_module));
+        }
         let tag = setup
             .reflections
             .as_ref()
             .and_then(|r| r.stock_material(device));
         if let Some(tag) = tag {
-            for module in default_modules.iter_mut().chain(&mut emissive_modules) {
+            for module in default_modules.iter_mut().chain(&mut styled_modules) {
                 *module = tag(module.clone());
             }
         }
@@ -1437,7 +1441,7 @@ impl Renderer {
         let customized = setup.stock_material.map(|customize| {
             default_modules
                 .iter()
-                .chain(&emissive_modules)
+                .chain(&styled_modules)
                 .cloned()
                 .map(customize)
                 .collect::<Vec<_>>()
@@ -1459,14 +1463,10 @@ impl Renderer {
                 .collect::<Vec<_>>()
         });
         let default_modules: Vec<_> = default_modules.into_iter().enumerate().map(solid).collect();
-        let emissive_modules: Vec<_> = emissive_modules
-            .into_iter()
-            .enumerate()
-            .map(solid)
-            .collect();
+        let styled_modules: Vec<_> = styled_modules.into_iter().enumerate().map(solid).collect();
         let needs_stencil = default_modules
             .iter()
-            .chain(&emissive_modules)
+            .chain(&styled_modules)
             .chain(customized.iter().flatten())
             .chain(setup.modules.iter().map(|entry| entry.module.as_ref()))
             .chain(setup.static_models.iter().map(|model| &model.module))
@@ -1596,7 +1596,7 @@ impl Renderer {
                 &format,
                 default_modules
                     .iter()
-                    .chain(&emissive_modules)
+                    .chain(&styled_modules)
                     .map(|module| (module, 0)),
                 workers,
             );
@@ -1633,9 +1633,14 @@ impl Renderer {
         for id in &setup.emissive_models {
             custom.entry(id.0).or_default().program = Some(programs.len());
         }
-        for module in &emissive_modules {
+        for (id, style) in &setup.stylised {
+            let entry = custom.entry(id.0).or_default();
+            entry.program = Some(programs.len() + emissive_count);
+            entry.stylised = Some(style.clone());
+        }
+        for (index, module) in styled_modules.iter().enumerate() {
             let mut program = stock(module, programs.len())?;
-            program.emissive = true;
+            program.emissive = index < emissive_count;
             program.variants = true;
             programs.push(program);
         }
@@ -1698,7 +1703,7 @@ impl Renderer {
             match GpuModel::upload(
                 &uploads,
                 model,
-                custom.get(&id.0).copied().unwrap_or_default(),
+                custom.get(&id.0).cloned().unwrap_or_default(),
                 &programs,
                 &defaults,
             ) {
@@ -2520,7 +2525,7 @@ impl Renderer {
         let model = GpuModel::upload(
             &AssetUploads::new(gpu, &self.asset_upload_budget),
             model,
-            self.custom.get(&id.0).copied().unwrap_or_default(),
+            self.custom.get(&id.0).cloned().unwrap_or_default(),
             &self.programs,
             &self.defaults,
         );
@@ -2619,7 +2624,7 @@ impl Renderer {
             }
             if let Some(bytes) = meshes {
                 self.model_upload_bytes += bytes;
-                let style = self.custom.get(&half.id.0).copied().unwrap_or_default();
+                let style = self.custom.get(&half.id.0).cloned().unwrap_or_default();
                 let HalfModel {
                     id,
                     revision,
@@ -2827,7 +2832,7 @@ impl Renderer {
                 let model = GpuModel::begin_stream(
                     &AssetUploads::new(gpu, &self.asset_upload_budget),
                     &model,
-                    self.custom.get(&id.0).copied().unwrap_or_default(),
+                    self.custom.get(&id.0).cloned().unwrap_or_default(),
                     &self.programs,
                     &self.defaults,
                 )
@@ -11445,7 +11450,7 @@ pub(crate) mod shared_texture_tests {
 fn pack_programs_cover_stock_emissive_and_custom_without_duplicates() {
     let program = |i| ModelStyle {
         program: Some(i),
-        edge: [0.0; 2],
+        ..Default::default()
     };
     let custom = BTreeMap::from([
         (2, program(6)),
@@ -11456,6 +11461,7 @@ fn pack_programs_cover_stock_emissive_and_custom_without_duplicates() {
             ModelStyle {
                 program: None,
                 edge: [0.5, 0.0],
+                ..Default::default()
             },
         ),
     ]);

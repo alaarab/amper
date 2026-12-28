@@ -57,6 +57,20 @@ fn default_and_stand_in_materials_compile_for_each_backend() {
         textures: vec![],
     };
 
+    let stylised = MaterialModule {
+        label: "stylised".into(),
+        source: concat!(
+            include_str!("../shaders/default_material.wgsl"),
+            include_str!("../shaders/stylised.wgsl"),
+        )
+        .into(),
+        passes: ["stylised_forward", "stylised_solid"]
+            .map(|fragment| MaterialPass::new(Opaque, "mesh_vertex", Some(fragment)))
+            .into(),
+        textures: vec![],
+    };
+    compiles(&stylised, Preset::Mobile);
+
     for (preset, terrain_source) in [
         (
             Preset::High,
@@ -73,7 +87,7 @@ fn default_and_stand_in_materials_compile_for_each_backend() {
             passes: vec![MaterialPass::new(Opaque, "mesh_vertex", Some("terrain"))],
             textures: vec![],
         };
-        for descriptor in [&default, &emissive, &actor, &terrain, &marker] {
+        for descriptor in [&default, &emissive, &stylised, &actor, &terrain, &marker] {
             compiles(descriptor, preset);
         }
 
