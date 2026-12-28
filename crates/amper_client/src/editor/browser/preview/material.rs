@@ -62,7 +62,7 @@ pub(in crate::editor::browser) struct Controls {
     pub(super) invalidated: bool,
     cutoff: Option<f32>,
     groups: ResourceGroups,
-    closed: [bool; 11],
+    closed: [bool; 12],
     scroll: usize,
     edit: Option<(usize, String)>,
     drag: Option<(usize, f32, f32, Vec<u8>)>,
@@ -92,7 +92,7 @@ impl Controls {
     pub(super) fn new() -> Self {
         Self {
             closed: [
-                false, false, true, true, true, true, true, true, true, true, true,
+                false, false, true, true, true, true, true, true, true, true, true, true,
             ],
             ..Default::default()
         }
@@ -253,6 +253,15 @@ fn rows(m: &Material, s: &studio::Surface, c: &Controls) -> Vec<Line> {
                 ("Radius (m)", Number(24, l.scattering_radius)),
             ],
         );
+        group(
+            11,
+            "Cloth",
+            &[
+                ("Weave", Number(25, l.weave)),
+                ("Threads per UV", Number(26, l.weave_threads)),
+                ("Sheen", Number(27, l.sheen)),
+            ],
+        );
     }
     let mut options = vec![("Transparency", Alpha), ("Cull mode", Cull)];
     if let AlphaMode::Mask(t) = m.alpha {
@@ -276,7 +285,7 @@ fn rows(m: &Material, s: &studio::Surface, c: &Controls) -> Vec<Line> {
 fn decimal(v: f32) -> serde_json::Value {
     json!(v.to_string().parse::<f64>().unwrap())
 }
-const LOBE_KEYS: [&str; 11] = [
+const LOBE_KEYS: [&str; 14] = [
     "clearcoat",
     "coat_roughness",
     "coat_x",
@@ -288,10 +297,13 @@ const LOBE_KEYS: [&str; 11] = [
     "wax_mix",
     "transmission_depth",
     "scattering_radius",
+    "weave",
+    "weave_threads",
+    "sheen",
 ];
 fn write_number(draft: &[u8], id: usize, value: f32) -> io::Result<Vec<u8>> {
     let v = match id {
-        6 | 7 => value.max(0.),
+        6 | 7 | 26 => value.max(0.),
         10..=13 | 19 => value,
         22 => value.clamp(0., 2.),
         16 | 17 => value.clamp(-1., 1.),
@@ -758,7 +770,7 @@ impl Preview {
                     if hover {
                         label(cx.frame, at(294.), "R", true);
                     }
-                    if id < 6 || matches!(id, 8 | 9 | 14 | 15 | 18 | 20..=21 | 23 | 24) {
+                    if id < 6 || matches!(id, 8 | 9 | 14 | 15 | 18 | 20..=21 | 23..=25 | 27) {
                         fill(cx.frame, at(24.) + Vec2::Y * 22., 124., 3., 0x344154ff);
                         fill(
                             cx.frame,

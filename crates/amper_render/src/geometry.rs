@@ -486,12 +486,25 @@ pub(crate) fn is_solid(fragment: &str) -> bool {
     SOLID_TWINS.iter().any(|(_, solid)| *solid == fragment)
 }
 
+/// The stock cut-out fragment and its twin that keeps or leaves out single samples.
+const SOFT_TWIN: (&str, &str) = ("forward", "amper_soft_forward");
+
 /// The fragment `solid` stands in for, or the name itself.
 pub(crate) fn cut_out_twin(fragment: &'static str) -> &'static str {
     SOLID_TWINS
         .iter()
+        .chain([&SOFT_TWIN])
         .find(|(_, solid)| *solid == fragment)
         .map_or(fragment, |(cut_out, _)| *cut_out)
+}
+
+/// Whether the soft cut-out entry belongs with `source`: it calls the stock paths by name.
+fn has_soft_cutout(source: &str, preset: Preset, texture_palette: bool) -> bool {
+    !texture_palette && preset.samples() > 1 && source.contains("fn amper_solid_forward(")
+}
+
+fn stylised_pass(state: &MaterialPass) -> bool {
+    matches!(state.fragment, Some("stylised_forward" | "stylised_solid"))
 }
 
 /// The part of the stock material that the solid path leaves out.
@@ -574,6 +587,11 @@ fn joint(index: u32) -> mat4x4<f32> { return joint_matrices[index]; }"
     } else {
         ""
     };
+    let soft_cutout = if has_soft_cutout(source, preset, texture_palette) {
+        include_str!("../shaders/soft_cutout.wgsl")
+    } else {
+        ""
+    };
     // Keep the stock vertex interface for materials without graph stages.
     // Both mesh_vertex and shadow_vertex pass through world_vertex.
     let mut geometry = Cow::Borrowed(include_str!("../shaders/geometry.wgsl"));
@@ -594,8 +612,11 @@ fn joint(index: u32) -> mat4x4<f32> { return joint_matrices[index]; }"
                 .replace("/* graph end */", ")"),
         );
     }
+    if source.contains("fn toon_axis(") {
+        geometry = Cow::Owned(crate::stylised::geometry(&geometry));
+    }
     format!(
-        "const MEDIUM: bool = {};\nconst MATERIAL_LOBES: bool = {};\n{}\n{geometry}\n{}\n{}\n{}\n{palette}\n{filter}\n{sky}\n{source}",
+        "const MEDIUM: bool = {};\nconst MATERIAL_LOBES: bool = {};\n{}\n{geometry}\n{}\n{}\n{}\n{palette}\n{filter}\n{sky}\n{source}\n{soft_cutout}",
         preset.reduced(),
         !texture_palette && !matches!(preset, Preset::Mobile),
         include_str!("../shaders/frame.wgsl"),
@@ -647,6 +668,8 @@ pub(crate) struct GeometryFormat {
     /// Default rasterizer bias for shadow casters; game materials may override it per pass.
     pub shadow_bias: DepthBiasState,
     pub texture_palette: bool,
+    /// Cut-out edges cover single samples of a pixel.
+    pub soft_cutouts: bool,
     pub depth_normals: bool,
     pub capture_mask: bool,
     pub capture_vfx: bool,
@@ -1514,7 +1537,9 @@ impl Pipeline {
     fn diffusion_fragment(&self) -> Option<&'static str> {
         let source = &self.variants.as_ref()?.source;
         match self.state.fragment? {
-            "forward" | "amper_opaque_forward" if source.contains("fn stock_diffusion(") => {
+            "forward" | "amper_opaque_forward" | "amper_soft_forward"
+                if source.contains("fn stock_diffusion(") =>
+            {
                 Some("stock_diffusion")
             }
             "studio_forward" if source.contains("fn studio_diffusion(") => Some("studio_diffusion"),
@@ -1676,8 +1701,23 @@ pub(crate) type SharedTextures = BTreeMap<usize, (Weak<amper_assets::Texture>, T
 
 type MaterialLayouts = BTreeMap<(usize, MaterialLayout), BindGroupLayout>;
 
+/// One graph can build several programs. Report the first rejection for each
+/// material label, including failures received after the initial upload.
+#[derive(Default)]
+pub(crate) struct MaterialErrors(std::collections::BTreeSet<String>);
+
+impl MaterialErrors {
+    /// Logs the first shader or pipeline rejection for this material label.
+    pub fn report(&mut self, label: &str, message: impl std::fmt::Display) {
+        if self.0.insert(label.to_owned()) {
+            log::error!("{message}");
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ProgramCache {
+    pub errors: MaterialErrors,
     #[cfg(test)]
     warnings: Vec<String>,
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -1690,7 +1730,7 @@ pub(crate) struct ProgramCache {
     pub check_on_use: bool,
     /// Leave a material's shader to its first pipeline too, so nothing is checked before then.
     pub shaders_on_use: bool,
-    pub fallbacks: Vec<(usize, Program)>,
+    pub fallbacks: Vec<(usize, Program, String)>,
     pub batched: bool,
     shaders: MaterialShaders,
     plain_shaders: MaterialShaders,
@@ -2727,7 +2767,7 @@ impl Program {
         Self::finish_checked(gpu, layouts, format, module, cache, fallback, result, index)
     }
 
-    // A pending browser check needs stock too, but has no warning yet.
+    // A pending browser check needs stock too, but has no error yet.
     fn validate(
         gpu: &GpuCx<'_>,
         layouts: &Layouts,
@@ -2816,7 +2856,7 @@ impl Program {
         outcome
     }
 
-    // Publish warnings and bind stock in registration order on the renderer thread.
+    // Report rejections and bind stock in registration order on the renderer thread.
     #[allow(clippy::too_many_arguments)]
     fn finish_checked(
         gpu: &GpuCx<'_>,
@@ -2835,7 +2875,7 @@ impl Program {
             Ok(None) => {}
             Err(error) => {
                 let message = format!("{}: {error}, using stock material", module.label);
-                log::warn!("{message}");
+                cache.errors.report(&module.label, &message);
                 #[cfg(test)]
                 cache.warnings.push(message);
             }
@@ -2849,7 +2889,7 @@ impl Program {
             .any(|p| p.phase == MaterialPhase::Outline);
         Ok(match unproven {
             Some(program) => {
-                cache.fallbacks.push((index, stock));
+                cache.fallbacks.push((index, stock, module.label.clone()));
                 program
             }
             None => stock,
@@ -3094,6 +3134,58 @@ impl Program {
         }
     }
 
+    /// The stock passes with the shading of drawn characters.
+    pub fn stylised_module(stock: &MaterialModule, ink: bool) -> MaterialModule {
+        let cut_out = (stock.passes.iter())
+            .any(|pass| pass.phase == MaterialPhase::Shadow && pass.fragment.is_none());
+        let mut passes = stock.passes.clone();
+        for pass in &mut passes {
+            if matches!(pass.fragment, Some("forward" | "amper_opaque_forward")) {
+                pass.fragment = Some(if cut_out {
+                    "stylised_solid"
+                } else {
+                    "stylised_forward"
+                });
+                pass.debug_terms = None;
+            }
+        }
+        // Only a figure with ink reads the scene depth, which costs a copy.
+        if ink && let Some(paint) = passes.iter().find(|p| p.phase == MaterialPhase::Opaque) {
+            let line = MaterialPass {
+                blend: Some(BlendState::ALPHA_BLENDING),
+                cull: paint.cull,
+                vertex_slack: paint.vertex_slack,
+                depth_bias: DepthBiasState {
+                    constant: -2,
+                    ..Default::default()
+                },
+                ..MaterialPass::new(
+                    MaterialPhase::Transparent,
+                    "toon_ink_vertex",
+                    Some("toon_ink"),
+                )
+            };
+            passes.push(line);
+        }
+        MaterialModule {
+            label: "stylised asset material".into(),
+            source: Cow::Borrowed(if ink {
+                concat!(
+                    include_str!("../shaders/default_material.wgsl"),
+                    include_str!("../shaders/stylised.wgsl"),
+                    include_str!("../shaders/stylised_ink.wgsl"),
+                )
+            } else {
+                concat!(
+                    include_str!("../shaders/default_material.wgsl"),
+                    include_str!("../shaders/stylised.wgsl"),
+                )
+            }),
+            passes,
+            textures: Vec::new(),
+        }
+    }
+
     /// Builds the stock mesh material for the requested sidedness and alpha mode.
     pub fn default_module(double_sided: bool, alpha: AlphaMode) -> MaterialModule {
         let blended = matches!(alpha, AlphaMode::Blend);
@@ -3133,6 +3225,17 @@ impl Program {
 /// its opaque passes, and none the format does not draw.
 fn pass_states(module: &MaterialModule, format: &GeometryFormat) -> Vec<MaterialPass> {
     let mut states = module.passes.clone();
+    if format.soft_cutouts && has_soft_cutout(&module.source, format.preset, format.texture_palette)
+    {
+        for state in &mut states {
+            if state.phase == MaterialPhase::Opaque
+                && state.blend.is_none()
+                && state.fragment == Some(SOFT_TWIN.0)
+            {
+                state.fragment = Some(SOFT_TWIN.1);
+            }
+        }
+    }
     let terrain = module.material_layout() == MaterialLayout::Terrain;
     if format.depth_normals
         && !states
@@ -3143,7 +3246,8 @@ fn pass_states(module: &MaterialModule, format: &GeometryFormat) -> Vec<Material
             module
                 .passes
                 .iter()
-                .filter(|state| state.phase == MaterialPhase::Opaque)
+                // Ambient occlusion would draw soft grey shapes over a drawn figure.
+                .filter(|state| state.phase == MaterialPhase::Opaque && !stylised_pass(state))
                 .map(|state| MaterialPass {
                     phase: MaterialPhase::DepthNormals,
                     instance_filter: state.instance_filter,
@@ -3589,10 +3693,11 @@ enum UploadTextures<'a> {
     Streamed,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ModelStyle {
     pub program: Option<usize>,
     pub edge: [f32; 2],
+    pub stylised: Option<Arc<crate::stylised::StylisedModel>>,
 }
 
 impl GpuModel {
@@ -3673,6 +3778,7 @@ impl GpuModel {
                             bc5,
                             bindings.edge,
                             team.active(&maps),
+                            bindings.stylised.as_deref(),
                         );
                         bindings.bind_views(
                             gpu,
@@ -3708,7 +3814,13 @@ impl GpuModel {
                         + mesh
                             .primitives
                             .iter()
-                            .map(|p| vec_bytes(&p.levels))
+                            .map(|p| {
+                                vec_bytes(&p.levels)
+                                    + p.bindings
+                                        .stylised
+                                        .as_deref()
+                                        .map_or(0, std::mem::size_of_val)
+                            })
                             .sum::<usize>()
                 })
                 .sum::<usize>()
@@ -3839,7 +3951,15 @@ impl GpuModel {
                             ),
                             mat,
                             textures,
-                            (program_index, &programs[program_index], custom.edge),
+                            (
+                                program_index,
+                                &programs[program_index],
+                                custom.edge,
+                                custom
+                                    .stylised
+                                    .as_ref()
+                                    .map(|s| s.of(mat.map(|m| m.name.as_str())).values()),
+                            ),
                             defaults,
                             smoothed.as_ref().map(|p| p[index].as_slice()),
                         )
@@ -4106,6 +4226,9 @@ impl GpuPrimitive {
     pub(crate) fn preview_layers(&mut self, queue: &wgpu::Queue, m: &amper_assets::Material) {
         let values = layer_values(m.lobes.active(), m.alpha != AlphaMode::Blend);
         self.bindings.values[5..8].copy_from_slice(&values);
+        let cloth = cloth_values(m.lobes.active());
+        self.bindings.values[8][2..].copy_from_slice(&cloth);
+        queue.write_buffer(&self.bindings.uniform, 152, bytemuck::cast_slice(&cloth));
         if m.shading != amper_assets::Shading::Pbr {
             self.bindings.values[7][0] = 0.;
         }
@@ -4145,12 +4268,12 @@ impl GpuPrimitive {
         (raw, skinned, lods): (&Primitive, bool, &[amper_assets::MeshLod]),
         material: Option<&Material>,
         textures: UploadTextures<'_>,
-        program: (usize, &Program, [f32; 2]),
+        program: (usize, &Program, [f32; 2], Option<StylisedValues>),
         defaults: &AssetDefaults,
         smoothed: Option<&[[i16; 2]]>,
     ) -> Result<Self, Error> {
         let gpu = uploads.gpu;
-        let (program_index, program, edge) = program;
+        let (program_index, program, edge, stylised) = program;
         let vertices = uploads.buffer(
             "mesh vertices",
             bytemuck::cast_slice(&raw.vertices),
@@ -4226,7 +4349,7 @@ impl GpuPrimitive {
             defaults,
             get,
             program.emissive,
-            edge,
+            (edge, stylised),
         );
         let material = bindings.bind(gpu, program, defaults, get);
         Ok(Self {
@@ -4296,6 +4419,8 @@ fn normal_mode(material: &Material) -> f32 {
     f32::from(material.normal_texture.is_some()) + f32::from(material.lobes.packed_coat)
 }
 
+type StylisedValues = [[f32; 4]; crate::stylised::VALUES];
+
 #[derive(Clone)]
 struct MaterialBindings {
     team: TeamChannel,
@@ -4308,6 +4433,7 @@ struct MaterialBindings {
     textures: [Option<u32>; 5],
     bc5_normal: bool,
     edge: [f32; 2],
+    stylised: Option<Box<StylisedValues>>,
 }
 
 impl MaterialBindings {
@@ -4328,7 +4454,7 @@ impl MaterialBindings {
         defaults: &AssetDefaults,
         get: impl Fn(u32) -> Option<&'a ModelTexture>,
         emissive: bool,
-        edge: [f32; 2],
+        (edge, stylised): ([f32; 2], Option<StylisedValues>),
     ) -> Self {
         let device = gpu.device;
         let color = material.map_or([1.0; 4], |m| m.base_color);
@@ -4344,7 +4470,8 @@ impl MaterialBindings {
         let normal = material.and_then(|m| m.normal_texture);
         // Stock shading only needs the cutoff. Reuse its remaining slots so
         // streaming, white fallback and variant rebinding use the same layout.
-        let pbr = material.is_some_and(|m| m.shading == amper_assets::Shading::Pbr);
+        let pbr =
+            stylised.is_some() || material.is_some_and(|m| m.shading == amper_assets::Shading::Pbr);
         let emissive = emissive && !pbr;
         let (params, mask) = if emissive {
             let [r, g, b] =
@@ -4379,6 +4506,8 @@ impl MaterialBindings {
         let l = material.map(|m| m.lobes.active()).unwrap_or_default();
         let [coat, grain, scatter] =
             layer_values(l, material.is_some_and(|m| m.alpha != AlphaMode::Blend));
+        let mut uv1 = uv1;
+        uv1[2..].copy_from_slice(&cloth_values(l));
         let values = [color, uv, params, glow_ao, mode, coat, grain, scatter, uv1];
         let textures = maps.map(|reference| reference.map(|r| r.texture));
         let team = material.map_or(TeamChannel::Off, |m| TeamChannel::new(m, emissive));
@@ -4387,7 +4516,14 @@ impl MaterialBindings {
         } else {
             team.active(&textures.map(|index| index.and_then(&get)))
         };
-        let uniform = Self::uniform(gpu, values, bc5_normal, edge, active_team);
+        let uniform = Self::uniform(
+            gpu,
+            values,
+            bc5_normal,
+            edge,
+            active_team,
+            stylised.as_ref(),
+        );
         let wrap = |r: amper_assets::TextureRef| {
             r.wrap.map(|mode| match mode {
                 Wrap::Repeat => AddressMode::Repeat,
@@ -4410,6 +4546,7 @@ impl MaterialBindings {
             textures,
             bc5_normal,
             edge,
+            stylised: stylised.map(Box::new),
         }
     }
 
@@ -4419,6 +4556,7 @@ impl MaterialBindings {
         bc5_normal: bool,
         edge: [f32; 2],
         team: TeamChannel,
+        stylised: Option<&StylisedValues>,
     ) -> Buffer {
         let flags = [
             f32::from(bc5_normal),
@@ -4432,12 +4570,17 @@ impl MaterialBindings {
         ];
         let buffer = gpu.device.create_buffer(&BufferDescriptor {
             label: Some("material parameters"),
-            size: std::mem::size_of_val(&data) as u64,
+            size: (std::mem::size_of_val(&data) + stylised.map_or(0, std::mem::size_of_val)) as u64,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         gpu.queue
             .write_buffer(&buffer, 0, bytemuck::cast_slice(&data));
+        if let Some(values) = stylised {
+            let after = std::mem::size_of_val(&data) as u64;
+            gpu.queue
+                .write_buffer(&buffer, after, bytemuck::cast_slice(values));
+        }
         buffer
     }
 
@@ -5444,6 +5587,7 @@ fn checked_workers_isolate_errors_and_share_repeated_sources() -> Result<(), Err
         shadow: TextureFormat::Depth32Float,
         shadow_bias: DepthBiasState::default(),
         texture_palette: false,
+        soft_cutouts: false,
         depth_normals: false,
         capture_mask: false,
         capture_vfx: false,
@@ -5899,6 +6043,27 @@ mod tests {
         ))?)
     }
 
+    #[test]
+    fn stock_materials_keep_their_uniform_size() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let defaults = AssetDefaults::new(&gpu, 16, &Default::default())?;
+        for style in [None, Some(crate::Stylised::default().values())] {
+            let bindings = MaterialBindings::new(
+                &gpu,
+                [[1., 1., 0., 0.]; 2],
+                None,
+                &defaults,
+                |_| None,
+                false,
+                ([0.; 2], style),
+            );
+            let extra = style.as_ref().map_or(0, std::mem::size_of_val);
+            assert_eq!(bindings.uniform.size(), (160 + extra) as u64);
+        }
+        Ok(())
+    }
+
     fn texture() -> amper_assets::Texture {
         amper_assets::Texture {
             name: "shared".into(),
@@ -5952,6 +6117,7 @@ mod tests {
             shadow: TextureFormat::Depth32Float,
             shadow_bias: DepthBiasState::default(),
             texture_palette: false,
+            soft_cutouts: false,
             depth_normals: true,
             capture_mask: false,
             capture_vfx: false,
@@ -6850,6 +7016,19 @@ mod tests {
             Cow::Borrowed(_)
         ));
     }
+}
+
+// Use the unused half of uv1_scale. Two 12-bit strengths fit exactly in one float.
+// The sign selects twill. Keep the thread count at full precision for tiled UVs.
+fn cloth_values(l: amper_assets::Lobes) -> [f32; 2] {
+    if l.weave == 0. && l.sheen == 0. {
+        return [0.; 2];
+    }
+    let strengths = (l.weave * 4095.).round() + 4096. * (l.sheen * 4095.).round();
+    [
+        if l.twill { -strengths } else { strengths },
+        l.weave_threads,
+    ]
 }
 
 fn layer_values(l: amper_assets::Lobes, opaque: bool) -> [[f32; 4]; 3] {

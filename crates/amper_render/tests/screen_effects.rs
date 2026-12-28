@@ -4124,3 +4124,916 @@ fn camera_effect_perspective_shutter() -> Result<(), Error> {
     check_post_budget(&device, &mut times);
     Ok(())
 }
+
+/// Mean absolute step between neighbours on the left plane, where the light changes slowly.
+fn roughness(image: &[u8], side: u32) -> f64 {
+    let at = |x, y| image[((y * side + x) * 4) as usize];
+    let (mut sum, mut count) = (0u32, 0u32);
+    for y in side / 4..side * 3 / 4 {
+        for x in side / 5..side * 7 / 16 {
+            sum += u32::from(at(x, y).abs_diff(at(x, y + 1)));
+            count += 1;
+        }
+    }
+    f64::from(sum) / f64::from(count)
+}
+
+fn smoothed_corner(
+    preset: Preset,
+    ao: amper_render::Ao,
+    smooth: bool,
+    side: u32,
+) -> Result<Vec<u8>, Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, scene) = corner();
+    setup.post.ao = ao;
+    setup.post.smooth_ao = smooth;
+    let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+    capture_camera::<true>(
+        &gpu,
+        &mut renderer,
+        &scene,
+        SceneOverlays::default(),
+        0.,
+        [side; 2],
+        Vec3::ZERO,
+    )
+}
+
+#[test]
+fn smoothing_takes_the_noise_out_of_occlusion_and_keeps_its_depth() -> Result<(), Error> {
+    // Large enough for the filter to be small beside the crease, as in a real frame.
+    const LARGE: u32 = 256;
+    for preset in [Preset::High, Preset::Medium] {
+        for ao in [amper_render::Ao::Ssao, amper_render::Ao::Gtao] {
+            let raw = smoothed_corner(preset, ao, false, LARGE)?;
+            let smooth = smoothed_corner(preset, ao, true, LARGE)?;
+            let (before, after) = (roughness(&raw, LARGE), roughness(&smooth, LARGE));
+            // The horizon search is nearly free of noise on an open plane. What is left there
+            // comes from rounding, far below one 8-bit step.
+            assert!(
+                after < (0.6 * before).max(0.05),
+                "{preset:?}/{ao:?} roughness {before} to {after}"
+            );
+            let mean = |image: &[u8], columns: std::ops::Range<u32>| {
+                let count = f64::from(128 * columns.len() as u32);
+                (64..192)
+                    .flat_map(|y| columns.clone().map(move |x| (y * LARGE + x) * 4))
+                    .map(|at| f64::from(image[at as usize]))
+                    .sum::<f64>()
+                    / count
+            };
+            let (wide, wide_smooth) = (mean(&raw, 100..156), mean(&smooth, 100..156));
+            assert!(
+                (wide - wide_smooth).abs() < 1.5,
+                "{preset:?}/{ao:?} around the crease {wide} to {wide_smooth}"
+            );
+            // The filter rounds the bottom of the dip by a few percent of its depth.
+            let clear = smoothed_corner(preset, amper_render::Ao::Off, false, LARGE)?;
+            let depth = |image: &[u8]| mean(&clear, 122..126) - mean(image, 122..126);
+            assert!(
+                depth(&smooth) > 0.94 * depth(&raw),
+                "{preset:?}/{ao:?} crease depth {} to {}",
+                depth(&raw),
+                depth(&smooth)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn smoothed_occlusion_stays_off_a_foreground_plane() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, mut scene) = corner();
+    setup.post.smooth_ao = true;
+    scene.mesh(
+        ModelId(0xff01),
+        Affine3A::from_translation(Vec3::new(0.0, 1.0, 1.5))
+            * Affine3A::from_scale(Vec3::new(1.0, 1.0, 0.001)),
+        &Look::default(),
+    );
+    for method in [amper_render::Ao::Ssao, amper_render::Ao::Gtao] {
+        let mut draw = |ao| {
+            setup.post.ao = ao;
+            let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+            capture(&gpu, &mut renderer, &scene, SceneOverlays::default())
+        };
+        let off = draw(amper_render::Ao::Off)?;
+        let on = draw(method)?;
+        let delta = |y| pixel(&off, 30, y)[0].abs_diff(pixel(&on, 30, y)[0]);
+        assert!(
+            delta(31) <= 1 && delta(33) > 5,
+            "{method:?} {} {}",
+            delta(31),
+            delta(33)
+        );
+    }
+    Ok(())
+}
+
+fn smoothed_contact(smooth: bool) -> Result<Vec<u8>, Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, scene) = corner();
+    setup.contacts = Some(amper_render::ContactSettings::for_preset(Preset::High, 0.4));
+    setup.post.smooth_ao = smooth;
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    capture(&gpu, &mut renderer, &scene, SceneOverlays::default())
+}
+
+#[test]
+fn smoothing_keeps_the_weight_of_contact_shading() -> Result<(), Error> {
+    let (raw, smooth) = (smoothed_contact(false)?, smoothed_contact(true)?);
+    assert!(raw != smooth, "the filter did not run");
+    let (before, after) = (moments(&raw).0, moments(&smooth).0);
+    assert!((before - after).abs() < 1., "{before} became {after}");
+    Ok(())
+}
+
+/// White above a shallow slope, black below it.
+fn slope() -> (RenderSetup, Scene) {
+    let id = ModelId(0xff02);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0., 0., 0., 1.]);
+    setup.register_model(id, amper_render::primitives::cuboid());
+    setup.set_material_module(
+        id,
+        MaterialModule {
+            label: "slope".into(),
+            source:
+                "@fragment fn slope(v: Fragment) -> @location(0) vec4<f32> { return vec4(1.0); }"
+                    .into(),
+            passes: vec![MaterialPass::new(
+                MaterialPhase::Opaque,
+                "mesh_vertex",
+                Some("slope"),
+            )],
+            textures: vec![],
+        },
+    );
+    let mut scene = Scene::default();
+    scene.mesh(
+        id,
+        Affine3A::from_scale_rotation_translation(
+            Vec3::new(6., 4., 0.2),
+            glam::Quat::from_rotation_z(0.18),
+            Vec3::ZERO,
+        ),
+        &Look::default(),
+    );
+    (setup, scene)
+}
+
+fn smoothed_slope(preset: Preset, smooth: bool, scale: f32) -> Result<Vec<u8>, Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, scene) = slope();
+    setup.post.smooth_edges = smooth;
+    let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+    capture_scaled::<false>(
+        &gpu,
+        &mut renderer,
+        &scene,
+        SceneOverlays::default(),
+        0.,
+        [SIDE; 2],
+        (Vec3::ZERO, scale),
+    )
+}
+
+#[test]
+fn smoothing_grades_a_slanted_edge_and_leaves_flat_colour_alone() -> Result<(), Error> {
+    for preset in [Preset::Medium, Preset::Mobile] {
+        let raw = smoothed_slope(preset, false, preset.scale())?;
+        let smooth = smoothed_slope(preset, true, preset.scale())?;
+        // Height of the edge in each column, from the light the column holds, and how far
+        // those heights stray from the straight line through them.
+        let stray = |image: &[u8]| {
+            let height = |x| -> f64 {
+                (0..SIDE)
+                    .map(|y| f64::from(pixel(image, x, y)[0]) / 255.)
+                    .sum()
+            };
+            let points: Vec<_> = (10..50).map(|x| (f64::from(x) - 29.5, height(x))).collect();
+            let count = points.len() as f64;
+            let mean = points.iter().map(|p| p.1).sum::<f64>() / count;
+            let rise = points.iter().map(|p| p.0 * (p.1 - mean)).sum::<f64>()
+                / points.iter().map(|p| p.0 * p.0).sum::<f64>();
+            let error = |p: &(f64, f64)| (p.1 - mean - rise * p.0).powi(2);
+            (points.iter().map(error).sum::<f64>() / count).sqrt()
+        };
+        let (before, after) = (stray(&raw), stray(&smooth));
+        assert!(after < 0.65 * before, "{preset:?} {before} to {after}");
+        for (x, y) in [(4, 4), (60, 4), (4, 60), (60, 60)] {
+            assert_eq!(
+                pixel(&raw, x, y),
+                pixel(&smooth, x, y),
+                "{preset:?} {x} {y}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn flat_grey(preset: Preset, grey: f64, dither: bool) -> Result<Vec<u8>, Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([grey, grey, grey, 1.]);
+    setup.post.dither = dither;
+    let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+    capture(
+        &gpu,
+        &mut renderer,
+        &Scene::default(),
+        SceneOverlays::default(),
+    )
+}
+
+#[test]
+fn dither_shows_values_between_two_steps_and_keeps_black_and_white() -> Result<(), Error> {
+    for step in [40.25, 100.5, 200.75] {
+        let (rounded, variance) = moments(&flat_grey(Preset::High, step / 255., false)?);
+        assert!((rounded - step).abs() >= 0.2 && variance == 0.);
+        let image = flat_grey(Preset::High, step / 255., true)?;
+        let (mean, _) = moments(&image);
+        assert!((mean - step).abs() < 0.06, "{step} became {mean}");
+        assert!(
+            image
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| (f64::from(p[0]) - step).abs() <= 1.5)
+        );
+    }
+    for preset in PRESETS {
+        for end in [0., 1.] {
+            assert!(flat_grey(preset, end, true)? == flat_grey(preset, end, false)?);
+        }
+    }
+    Ok(())
+}
+
+/// A card that faces the camera. Its opacity rises across a slanted line, or stays full.
+fn card(
+    preset: Preset,
+    slanted: bool,
+    smooth: bool,
+    lobes: amper_assets::Lobes,
+) -> Result<Vec<u8>, Error> {
+    turned_card(preset, slanted, smooth, lobes, (0., false))
+}
+
+fn turned_card(
+    preset: Preset,
+    slanted: bool,
+    smooth: bool,
+    lobes: amper_assets::Lobes,
+    (turn, sun): (f32, bool),
+) -> Result<Vec<u8>, Error> {
+    use amper_assets::{
+        AlphaMode, Material, Mip, Shading, Texture, TextureRef, TextureUsage, Wrap,
+    };
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let id = ModelId(0xff03);
+    let corner = |x: f32, y: f32| {
+        Vertex::with_tangent(
+            Vec3::new(4. * x - 2., 4. * y - 2., 0.),
+            Vec3::Z,
+            Vec3::X.extend(1.),
+            glam::Vec2::new(x, 1. - y),
+            [0; 4],
+            [0; 4],
+        )
+    };
+    let mut model = amper_render::primitives::model(
+        vec![
+            corner(0., 0.),
+            corner(1., 0.),
+            corner(1., 1.),
+            corner(0., 1.),
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+    );
+    let mut bytes = Vec::new();
+    for y in 0..64 {
+        for x in 0..64 {
+            let rise = (x as f32 - 32. + 0.3 * (y as f32 - 32.)) * 0.25 + 0.5;
+            let alpha = if slanted { rise } else { 1. };
+            // The cast keeps it between 0 and 255.
+            bytes.extend([255, 255, 255, (alpha * 255.) as u8]);
+        }
+    }
+    model.textures.push(Texture {
+        name: "card".into(),
+        usage: TextureUsage::Color,
+        format: amper_assets::TextureFormat::Rgba8Srgb,
+        mips: vec![Mip {
+            width: 64,
+            height: 64,
+            bytes,
+        }],
+    });
+    model.materials.push(Material {
+        shading: Shading::Pbr,
+        base_color: [0.5, 0.5, 0.5, 1.],
+        base_color_texture: Some(TextureRef {
+            texture: 0,
+            uv_set: 0,
+            wrap: [Wrap::Clamp; 2],
+            min_filter: None,
+            mag_filter: None,
+        }),
+        alpha: if slanted {
+            AlphaMode::Mask(0.5)
+        } else {
+            AlphaMode::Opaque
+        },
+        double_sided: true,
+        metallic: 0.,
+        roughness: 0.9,
+        lobes,
+        ..Default::default()
+    });
+    model.meshes[0].primitives[0].material = Some(0);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0., 0., 0., 1.]);
+    setup.smooth_cutouts = smooth;
+    setup.register_model(id, model);
+    let mut scene = Scene::default();
+    scene.mesh(id, Affine3A::from_rotation_y(turn), &Look::default());
+    if sun {
+        scene.set_frame_inputs(amper_render::FrameInputs {
+            lighting: Some(amper_render::LightingFrame {
+                sun: amper_render::DirectionalLight {
+                    direction: Vec3::new(0.9, 0.2, 0.4).normalize(),
+                    color: Vec3::splat(0.6),
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+    capture(&gpu, &mut renderer, &scene, SceneOverlays::default())
+}
+
+#[test]
+fn smooth_cutouts_grade_the_edge_on_high_and_change_nothing_else() -> Result<(), Error> {
+    let plain = amper_assets::Lobes::default();
+    // Pixels along the middle rows that are neither the card nor what is behind it.
+    let between = |image: &[u8]| {
+        let full = (0..SIDE).map(|x| pixel(image, x, 32)[1]).max().unwrap();
+        assert!(full > 40, "the card is lit: {full}");
+        (20..44)
+            .flat_map(|y| (24..40).map(move |x| (x, y)))
+            .filter(|(x, y)| {
+                let v = u32::from(pixel(image, *x, *y)[1]) * 100 / u32::from(full);
+                (12..88).contains(&v)
+            })
+            .count()
+    };
+    let hard = card(Preset::High, true, false, plain)?;
+    let soft = card(Preset::High, true, true, plain)?;
+    let (before, after) = (between(&hard), between(&soft));
+    assert!(before <= 2 && after >= 12, "{before} to {after}");
+    // The edge stays where it was.
+    let light = |image: &[u8]| -> f64 { image.iter().map(|v| f64::from(*v)).sum() };
+    let moved = light(&soft) / light(&hard);
+    assert!((moved - 1.).abs() < 0.01, "{moved}");
+    for (preset, slanted) in [
+        (Preset::High, false),
+        (Preset::Medium, true),
+        (Preset::Mobile, true),
+    ] {
+        assert!(
+            card(preset, slanted, true, plain)? == card(preset, slanted, false, plain)?,
+            "{preset:?} {slanted}"
+        );
+    }
+    Ok(())
+}
+
+fn woven(threads: f32) -> amper_assets::Lobes {
+    amper_assets::Lobes {
+        weave: 1.,
+        weave_threads: threads,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_weave_shows_near_and_fades_before_its_threads_are_too_small() -> Result<(), Error> {
+    // Mean and spread of the green channel over the middle of the card.
+    let middle = |image: &[u8]| {
+        let values: Vec<f64> = (24..40)
+            .flat_map(|y| (24..40).map(move |x| (x, y)))
+            .map(|(x, y)| f64::from(pixel(image, x, y)[1]))
+            .collect();
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        let spread = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64;
+        (mean, spread.sqrt())
+    };
+    for preset in [Preset::High, Preset::Medium] {
+        let (flat, still) = middle(&card(preset, false, false, Default::default())?);
+        let (_, near) = middle(&card(preset, false, false, woven(4.))?);
+        let (far, calm) = middle(&card(preset, false, false, woven(400.))?);
+        assert!(near > still + 3., "{preset:?} {still} to {near}");
+        assert!(calm < still + 0.5, "{preset:?} {still} to {calm}");
+        assert!((far / flat - 1.).abs() < 0.12, "{preset:?} {flat} to {far}");
+    }
+    assert!(
+        card(Preset::Mobile, false, false, woven(4.))?
+            == card(Preset::Mobile, false, false, Default::default())?
+    );
+    let sheen = amper_assets::Lobes {
+        sheen: 1.,
+        ..Default::default()
+    };
+    // Fibres light up where the cloth turns away from the camera.
+    let gain = |at| -> Result<f64, Error> {
+        let (flat, _) = middle(&turned_card(
+            Preset::High,
+            false,
+            false,
+            Default::default(),
+            at,
+        )?);
+        let (lit, _) = middle(&turned_card(Preset::High, false, false, sheen, at)?);
+        Ok(lit - flat)
+    };
+    let gains = [gain((0., false))?, gain((1.1, false))?, gain((1.1, true))?];
+    let [front, side, sunny] = gains;
+    assert!(side > front + 2. && sunny > side + 2., "{gains:?}");
+    Ok(())
+}
+
+/// A ball, or a flat face whose map lets the sun in further towards +X.
+fn drawn(
+    preset: Preset,
+    style: Option<amper_render::Stylised>,
+    flat: bool,
+    sun: Vec3,
+) -> Result<Vec<u8>, Error> {
+    drawn_as(preset, style, flat, sun, Drawn::Once)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Drawn {
+    Once,
+    /// With a smaller copy in front.
+    Twice,
+    /// A few pixels wide.
+    Thin,
+    /// Skinned to a joint that rests, beside a second one in this pose.
+    Skinned(Mat4),
+}
+
+fn drawn_as(
+    preset: Preset,
+    style: Option<amper_render::Stylised>,
+    flat: bool,
+    sun: Vec3,
+    how: Drawn,
+) -> Result<Vec<u8>, Error> {
+    use amper_assets::{Material, Mip, Shading, Texture, TextureRef, TextureUsage, Wrap};
+    use amper_client_core::RigId;
+    use amper_render::Lod;
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let id = ModelId(0xff04);
+    let mut model = if flat {
+        let corner = |x: f32, y: f32| {
+            Vertex::with_tangent(
+                Vec3::new(2. * x - 1., 2. * y - 1., 0.),
+                Vec3::Z,
+                Vec3::X.extend(1.),
+                glam::Vec2::new(x, 1. - y),
+                [0; 4],
+                [0; 4],
+            )
+        };
+        amper_render::primitives::model(
+            vec![
+                corner(0., 0.),
+                corner(1., 0.),
+                corner(1., 1.),
+                corner(0., 1.),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+        )
+    } else {
+        amper_render::primitives::sphere_radius(0.8, 64, 32)
+    };
+    model.textures.push(Texture {
+        name: "map".into(),
+        usage: TextureUsage::Data,
+        format: amper_assets::TextureFormat::Rgba8,
+        mips: vec![Mip {
+            width: 256,
+            height: 1,
+            bytes: (0..=255).flat_map(|x| [x, 0, 0, 255]).collect(),
+        }],
+    });
+    model.materials.push(Material {
+        name: "skin".into(),
+        shading: Shading::Pbr,
+        base_color: [0.5, 0.5, 0.5, 1.],
+        metallic: 0.,
+        roughness: 0.8,
+        occlusion_texture: flat.then_some(TextureRef {
+            texture: 0,
+            uv_set: 0,
+            wrap: [Wrap::Clamp; 2],
+            min_filter: None,
+            mag_filter: None,
+        }),
+        ..Default::default()
+    });
+    if let Drawn::Skinned(_) = how {
+        model.meshes[0].skinned = true;
+        for vertex in &mut model.meshes[0].primitives[0].vertices {
+            vertex.weights = [255, 0, 0, 0];
+        }
+    }
+    model.meshes[0].primitives[0].material = Some(0);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0., 0., 0., 1.]);
+    setup.register_model(id, model);
+    if let Some(style) = style {
+        // The name picks the material's own settings over the ones of the model.
+        setup.set_stylised(id, Default::default());
+        setup.set_stylised_material(id, "skin", style);
+    }
+    let mut scene = Scene::default();
+    let down = if flat { 0. } else { -0.8 };
+    let size = Vec3::splat(if how == Drawn::Thin { 0.12 } else { 1. });
+    if let Drawn::Skinned(_) = how {
+        scene.skinned(id, Lod::Lod0, RigId(0), &Look::default());
+    } else {
+        scene.mesh(
+            id,
+            Affine3A::from_translation(Vec3::new(0., down, 0.)) * Affine3A::from_scale(size),
+            &Look::default(),
+        );
+    }
+    if how == Drawn::Twice {
+        let half = Affine3A::from_scale(Vec3::splat(0.4));
+        scene.mesh(
+            id,
+            Affine3A::from_translation(Vec3::new(0., 0.4 * down, 0.7)) * half,
+            &Look::default(),
+        );
+    }
+    scene.set_frame_inputs(amper_render::FrameInputs {
+        lighting: Some(amper_render::LightingFrame {
+            sun: amper_render::DirectionalLight {
+                direction: sun.normalize(),
+                color: Vec3::ONE,
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+    let mut poses = PaletteArena::new(1, 2);
+    if let Drawn::Skinned(head) = how {
+        poses.write_rig(RigId(0)).unwrap()[1] = head;
+    }
+    capture_pose::<false, 10>(
+        &gpu,
+        &mut renderer,
+        &scene,
+        SceneOverlays::default(),
+        0.,
+        [SIDE; 2],
+        (Vec3::ZERO, 1.),
+        &poses,
+    )
+}
+
+#[test]
+fn a_stylised_model_has_one_step_into_its_painted_shadow() -> Result<(), Error> {
+    let style = amper_render::Stylised {
+        shadow: [0.8, 0.3, 0.3],
+        ..Default::default()
+    };
+    for preset in PRESETS {
+        let image = drawn(preset, Some(style), false, Vec3::new(1., 0.1, 0.2))?;
+        let (light, dark) = (pixel(&image, 48, 32), pixel(&image, 16, 32));
+        assert_eq!(light[0], light[1], "{preset:?} neutral light {light:?}");
+        assert!(dark[0] > dark[1] + 20, "{preset:?} painted shadow {dark:?}");
+        // Only a narrow edge lies between the two flat tones.
+        let between = (16..48)
+            .filter(|x| {
+                let green = pixel(&image, *x, 32)[1];
+                green > dark[1] + 4 && green + 4 < light[1]
+            })
+            .count();
+        assert!(between <= 4, "{preset:?} {between} pixels of edge");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_face_map_follows_the_sun_and_mirrors_with_it() -> Result<(), Error> {
+    let style = amper_render::Stylised {
+        face: Some(amper_render::FaceShadow {
+            right: Vec3::X,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // Lit pixels along the middle row.
+    let row = |x: f32, z: f32| -> Result<Vec<bool>, Error> {
+        let image = drawn(Preset::High, Some(style), true, Vec3::new(x, 0.2, z))?;
+        let brightest = (0..SIDE).map(|x| pixel(&image, x, 32)[1]).max().unwrap();
+        Ok((8..56)
+            .map(|x| pixel(&image, x, 32)[1] + 20 > brightest)
+            .collect())
+    };
+    let count = |row: &[bool]| row.iter().filter(|lit| **lit).count();
+    let right = row(1., 0.3)?;
+    let left = row(-1., 0.3)?;
+    assert!(right[40] && !right[4] && left[4] && !left[40]);
+    let moved = (0..48).filter(|x| right[*x] != left[47 - x]).count();
+    assert!(moved <= 2, "{moved} pixels are not mirrored");
+    // The light closes in evenly as the sun goes round, without a jump at the centre.
+    let front = count(&row(0.01, 1.)?);
+    assert!(front.abs_diff(count(&row(-0.01, 1.)?)) <= 1);
+    assert!(front > count(&row(1., 1.)?));
+    assert!(count(&row(1., 1.)?) > count(&right));
+    assert!(count(&right) > count(&row(1., -1.)?));
+    Ok(())
+}
+
+#[test]
+fn a_rim_fades_out_on_a_thin_form() -> Result<(), Error> {
+    let render = |preset, rim_pixels, how| {
+        let style = amper_render::Stylised {
+            rim: [2.; 3],
+            rim_pixels,
+            ..Default::default()
+        };
+        drawn_as(preset, Some(style), false, Vec3::new(1., 0.2, 0.3), how)
+    };
+    for preset in PRESETS {
+        let lit = |how| -> Result<usize, Error> {
+            let (bare, rimmed) = (render(preset, 0., how)?, render(preset, 1., how)?);
+            let brighter = |i: &usize| rimmed[*i] > bare[*i].saturating_add(48);
+            Ok((0..bare.len()).filter(brighter).count())
+        };
+        assert!(lit(Drawn::Once)? > 20, "{preset:?}");
+        assert_eq!(lit(Drawn::Thin)?, 0, "{preset:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_face_map_follows_the_head_joint() -> Result<(), Error> {
+    let style = amper_render::Stylised {
+        face: Some(amper_render::FaceShadow {
+            right: Vec3::X,
+            joint: Some(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // The face itself stays. Turning the head's axes is the same as turning the sun back.
+    let sun = Vec3::new(1., 0.2, 0.3);
+    let shot = |turn: f32, sun: Vec3| {
+        let head = Drawn::Skinned(Mat4::from_rotation_y(turn));
+        drawn_as(Preset::High, Some(style), true, sun, head)
+    };
+    let still = shot(0., sun)?;
+    let turned = shot(1.2, sun)?;
+    let instead = shot(0., glam::Quat::from_rotation_y(-1.2) * sun)?;
+    let apart = |a: &[u8], b: &[u8]| {
+        (0..SIDE)
+            .filter(|x| pixel(a, *x, 32)[1].abs_diff(pixel(b, *x, 32)[1]) > 12)
+            .count()
+    };
+    assert!(apart(&still, &turned) > 4);
+    assert!(apart(&turned, &instead) <= 1);
+    Ok(())
+}
+
+#[test]
+fn unlit_materials_ignore_the_sun_and_other_models_stay_as_they_are() -> Result<(), Error> {
+    let unlit = amper_render::Stylised {
+        unlit: true,
+        rim_pixels: 3.,
+        ..Default::default()
+    };
+    let from = |sun| drawn(Preset::High, Some(unlit), false, sun);
+    assert!(from(Vec3::X)? == from(Vec3::new(-1., 0.2, 1.))?);
+    let rim = |pixels| {
+        let style = amper_render::Stylised {
+            rim_pixels: pixels,
+            rim: [1.; 3],
+            ..Default::default()
+        };
+        drawn(Preset::High, Some(style), false, Vec3::new(1., 0.1, 0.5))
+    };
+    let (bare, lined) = (rim(0.)?, rim(2.)?);
+    let gain: Vec<_> = (32..SIDE)
+        .map(|x| pixel(&lined, x, 32)[1] - pixel(&bare, x, 32)[1])
+        .collect();
+    let most = *gain.iter().max().unwrap();
+    assert!(most > 40);
+    let brighter = gain.iter().filter(|g| **g > most / 2).count();
+    assert!((1..=3).contains(&brighter), "a rim of {brighter} pixels");
+    assert_eq!(pixel(&lined, 48, 32), pixel(&bare, 48, 32));
+    Ok(())
+}
+
+#[test]
+fn ink_lies_where_forms_overlap_and_not_round_the_figure() -> Result<(), Error> {
+    let render = |preset, ink_pixels| {
+        let style = amper_render::Stylised {
+            ink: [0.; 3],
+            ink_pixels,
+            ..Default::default()
+        };
+        drawn_as(
+            preset,
+            Some(style),
+            false,
+            Vec3::new(0.1, 0.2, 1.),
+            Drawn::Twice,
+        )
+    };
+    for preset in PRESETS {
+        let (bare, inked) = (render(preset, 0.)?, render(preset, 1.5)?);
+        let dark: Vec<u32> = (0..SIDE)
+            .filter(|x| pixel(&inked, *x, 32)[1] + 30 < pixel(&bare, *x, 32)[1])
+            .collect();
+        // One line on each side of the ball in front, and none at the edge of the one behind.
+        let left = dark.iter().filter(|x| (12..24).contains(*x)).count();
+        let right = dark.iter().filter(|x| (40..52).contains(*x)).count();
+        assert!(
+            (1..=4).contains(&left) && (1..=4).contains(&right) && left + right == dark.len(),
+            "{preset:?} {dark:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Bless with `AMPER_BLESS=1` after looking at the change.
+#[test]
+fn look_switches_match_their_golden_pictures() -> Result<(), Error> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/look");
+    for (name, image) in [
+        (
+            "smooth-ssao",
+            smoothed_corner(Preset::High, amper_render::Ao::Ssao, true, SIDE)?,
+        ),
+        (
+            "smooth-gtao",
+            smoothed_corner(Preset::High, amper_render::Ao::Gtao, true, SIDE)?,
+        ),
+        ("smooth-contact", smoothed_contact(true)?),
+        ("smooth-edges", smoothed_slope(Preset::Medium, true, 0.85)?),
+        ("dither", flat_grey(Preset::High, 100.5 / 255., true)?),
+        (
+            "smooth-cutouts",
+            card(Preset::High, true, true, Default::default())?,
+        ),
+        ("weave", card(Preset::High, false, false, woven(6.))?),
+        (
+            "stylised",
+            drawn(
+                Preset::High,
+                Some(amper_render::Stylised {
+                    rim_pixels: 1.5,
+                    band_width: 0.1,
+                    ..Default::default()
+                }),
+                false,
+                Vec3::new(1., 0.6, 0.6),
+            )?,
+        ),
+        (
+            "stylised-ink",
+            drawn_as(
+                Preset::High,
+                Some(amper_render::Stylised {
+                    ink_pixels: 1.5,
+                    ..Default::default()
+                }),
+                false,
+                Vec3::new(1., 0.6, 0.6),
+                Drawn::Twice,
+            )?,
+        ),
+    ] {
+        let file = path.join(format!("{name}.rgba"));
+        if std::env::var_os("AMPER_BLESS").is_some() {
+            std::fs::create_dir_all(&path)?;
+            std::fs::write(&file, &image)?;
+        }
+        let golden = std::fs::read(&file)?;
+        assert_eq!(golden.len(), image.len(), "{name}");
+        let off = golden
+            .iter()
+            .zip(&image)
+            .filter(|(a, b)| a.abs_diff(**b) > 3)
+            .count();
+        assert!(off * 100 <= image.len(), "{name}: {off} channels differ");
+    }
+    Ok(())
+}
+
+#[test]
+fn ink_respects_the_material_cutoff() -> Result<(), Error> {
+    use amper_render::{Stylised, primitives};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([1.; 4]);
+    let behind = ModelId(1);
+    let front = ModelId(2);
+    let mut card = primitives::quad();
+    card.materials.push(amper_assets::Material {
+        alpha: amper_assets::AlphaMode::Mask(0.5),
+        base_color: [1., 1., 1., 0.],
+        ..Default::default()
+    });
+    card.meshes[0].primitives[0].material = Some(0);
+    setup.register_model(behind, card);
+    setup.set_stylised(
+        behind,
+        Stylised {
+            ink_pixels: 1.5,
+            ink: [0.; 3],
+            ..Default::default()
+        },
+    );
+    setup.register_model(front, primitives::quad());
+    let mut scene = Scene::default();
+    scene.mesh(
+        front,
+        Affine3A::from_translation(Vec3::Z * 0.1),
+        &Look::default(),
+    );
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let bare = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    // A fully cut out card provides no surface for ink around the square in front.
+    scene.mesh(
+        behind,
+        Affine3A::from_scale(Vec3::splat(2.)),
+        &Look::default(),
+    );
+    let masked = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    let changed = masked.iter().zip(&bare).filter(|(a, b)| a != b).count();
+    assert_eq!(changed, 0);
+    Ok(())
+}
+
+#[test]
+fn bloom_clears_on_an_empty_frame_after_resize() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0., 0., 0., 1.]);
+    setup.post.bloom = Some(amper_render::BloomSettings {
+        intensity: 1.,
+        iterations: 8,
+        ..Default::default()
+    });
+    let mut bright = Scene::default();
+    bright.set_background([8., 0., 4.]);
+    let dark = Scene::default();
+    for preset in [Preset::High, Preset::Medium] {
+        let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+        for size in [[SIDE; 2], [2 * SIDE, 33], [SIDE, 1], [SIDE; 2]] {
+            let mut draw = |scene| {
+                capture_size(
+                    &gpu,
+                    &mut renderer,
+                    scene,
+                    SceneOverlays::default(),
+                    0.,
+                    size,
+                )
+            };
+            let empty = draw(&dark)?;
+            assert_eq!(empty.len(), (size[0] * size[1] * 4) as usize);
+            assert!(
+                empty
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| *p == [0, 0, 0, 255])
+            );
+            assert!(draw(&bright)?[0] > 0);
+            assert!(draw(&dark)? == empty);
+            assert!(draw(&bright)?[0] > 0);
+        }
+    }
+    Ok(())
+}

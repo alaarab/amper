@@ -273,3 +273,78 @@ fn native_renderer_stays_send_and_sync() {
     fn shared<T: Send + Sync>() {}
     shared::<amper_render::Renderer>();
 }
+
+#[test]
+fn stylised_warmup_binds_the_full_material_on_every_preset() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+        for (warmup, ink_pixels) in [(Warmup::Now, 0.), (Warmup::Batched, 2.)] {
+            let mut setup = RenderSetup::default();
+            let mut assets = Assets::default();
+            let id = assets.reserve_terrain()?;
+            setup.set_stylised(
+                id,
+                amper_render::Stylised {
+                    ink_pixels,
+                    ..Default::default()
+                },
+            );
+            setup.prewarm(&[]);
+            let mut renderer = Renderer::new_with_warmup(
+                &gpu,
+                FORMAT,
+                preset,
+                &setup,
+                None,
+                PipelineCollector::default(),
+                warmup,
+            )?;
+            while renderer.warm_step(&gpu, 3)?.is_some() {}
+            assert!(
+                renderer
+                    .pipeline_warmup()
+                    .is_some_and(|(draws, _)| draws > 0)
+            );
+            // The second publication warms the replacement while the first is still resident.
+            for revision in 1..=2 {
+                assets.publish_terrain(id, plane());
+                renderer.asset_event(&gpu, amper_assets::AssetEvent::Ready { id, revision })?;
+                assert!(renderer.prepare_model(&gpu, &assets, id)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rejected_material_reports_its_label_once() -> Result<(), Error> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Errors(AtomicUsize);
+    const LABEL: &str = "broken preview fabric";
+    impl log::Log for Errors {
+        fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
+            meta.level() == log::Level::Error
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) && record.args().to_string().contains(LABEL) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    static ERRORS: Errors = Errors(AtomicUsize::new(0));
+    log::set_logger(&ERRORS).unwrap();
+    log::set_max_level(log::LevelFilter::Error);
+    let mut material = unit_module();
+    material.label = LABEL.into();
+    material.source = "invalid WGSL".into();
+    // A graph builds several programs from the same source.
+    material.passes[0].debug_terms = Some("graph_debug_terms");
+    for warmup in [Warmup::Now, Warmup::Batched] {
+        warmed_pipelines(Preset::Medium, warmup, material.clone())?;
+        assert_eq!(ERRORS.0.swap(0, Ordering::Relaxed), 1);
+    }
+    Ok(())
+}

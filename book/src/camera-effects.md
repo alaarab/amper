@@ -1,5 +1,32 @@
 # Focus, motion and scaling
 
+## Smooth edges and dark gradients
+
+Three switches on `RenderSetup::post` clean up the main view. All start off, so an existing game
+keeps its picture until it asks for them. Set them in the constructor.
+
+```rust,ignore
+let mut setup = RenderSetup::default();
+setup.post.smooth_edges = true;
+setup.post.dither = preset == Preset::High;
+setup.post.smooth_ao = true;
+```
+
+- `smooth_edges` follows each jagged edge to its ends and blends along it. It runs inside the
+  final pass, before the UI is drawn, and needs no history, so nothing trails behind a moving
+  unit. Medium and Mobile gain the most, because they draw without multisampling. High gains
+  on drawn outlines and round glowing shapes, which multisampling leaves stepped. Lines
+  thinner than a pixel stay broken, because the missing parts were never drawn. Temporal
+  anti-aliasing fills those in, at a higher cost and with some blur in motion.
+- `dither` adds noise of one 8-bit step, which hides the rings in dark skies, fog and vignettes.
+  Black and white stay clean. Medium and Mobile store the scene in eight bits, so rings that
+  form before the final pass can remain there.
+- `smooth_ao` removes the pattern from [ambient occlusion](the-frame.md#ambient-occlusion-and-diffuse-bounce).
+
+The [look points](look-bench.md#one-scene-per-point) example shows each switch in its own scene.
+
+## Set up the camera
+
 1. Set the main camera's view matrix in `FrameGpu.view`. Use metres for world
    distances. Set `FrameGpu.render_scale` to 0.75 to draw the scene at three
    quarters of the display width and height. The renderer clamps the scale

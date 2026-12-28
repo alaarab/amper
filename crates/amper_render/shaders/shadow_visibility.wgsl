@@ -28,18 +28,23 @@ fn shadow_visibility(world: vec3<f32>) -> f32 {
     for (var i = 0u; i < count; i++) {
         let r2 = sphere_distance2(world, i);
         if frame.shadow_spheres[i].w <= 0.0 || r2 >= 1.0 { continue; }
-        lit = sample_cascade(world, i);
         let start = frame.shadow_filter.x;
-        if i + 1u < count && r2 > start {
-            let next = i + 1u;
-            let next_r2 = sphere_distance2(world, next);
-            if frame.shadow_spheres[next].w > 0.0 && next_r2 < 1.0 {
+        // Share one filter call site so the forward shader only inlines it once.
+        // Sample the next cascade only where the two spheres overlap.
+        for (var layer = i; layer < count; layer++) {
+            var blend = 0.0;
+            if layer != i {
+                if r2 <= start { break; }
+                let next_r2 = sphere_distance2(world, layer);
+                if frame.shadow_spheres[layer].w <= 0.0 || next_r2 >= 1.0 { break; }
                 // If the second sphere starts inside the band, compress the
                 // transition to the available overlap. Either edge has zero slope.
                 let entering = (r2 - start) * min(1.0, (1.0 - next_r2) / (1.0 - start));
-                let t = entering / (entering + (1.0 - r2));
-                lit = mix(lit, sample_cascade(world, next), smoothstep(0.0, 1.0, t));
+                blend = smoothstep(0.0, 1.0, entering / (entering + (1.0 - r2)));
             }
+            let value = sample_cascade(world, layer);
+            if layer == i { lit = value; }
+            else { lit = mix(lit, value, blend); break; }
         }
         break;
     }

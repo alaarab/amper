@@ -94,6 +94,10 @@ pub struct ShadowSettings {
     pub raster_slope_bias: f32,
     /// Filter the atlas. Independent of screen-space contacts.
     pub soft: bool,
+    /// Weigh the shadow map evenly so that its squares do not show along shadow edges. Costs
+    /// nine lookups instead of four with [`soft`](Self::soft), and four instead of one without.
+    /// A positive [`sun_radius`](Self::sun_radius) has its own filter. Off by default.
+    pub round_edges: bool,
     /// Tangent of the sun's angular radius. Zero selects fixed-width PCF.
     pub sun_radius: f32,
     /// Length in metres of the screen-space ray towards the sun. Zero disables it.
@@ -138,6 +142,7 @@ impl ShadowSettings {
             raster_depth_bias: 1,
             raster_slope_bias: 2.5,
             soft: preset != Preset::Mobile,
+            round_edges: false,
             sun_radius: 0.0,
             contact_length: 0.0,
             world_box: None,
@@ -195,7 +200,12 @@ impl ShadowSettings {
     }
 
     pub(crate) fn filter_parameters(self) -> [f32; 4] {
-        [self.blend_start_squared(), 0.0, 0.0, 0.0]
+        [
+            self.blend_start_squared(),
+            f32::from(self.round_edges),
+            0.0,
+            0.0,
+        ]
     }
 
     pub(crate) fn shader_parameters(self) -> [f32; 4] {

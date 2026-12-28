@@ -12,7 +12,7 @@ struct Frame {
     sh: array<vec4<f32>, 9>,
     shadow_clip: array<mat4x4<f32>, 4>,
     shadow_spheres: array<vec4<f32>, 4>,
-    shadow_filter: vec4<f32>, // squared blend start
+    shadow_filter: vec4<f32>, // squared blend start, round edges
     penumbra_scale: vec4<f32>,
     shadow_settings: vec4<f32>, // strength, fade scale, fade bias, cascade count
     caster_bias: vec4<f32>, // depth, normal, shadow atlas inverse width, soft

@@ -97,6 +97,16 @@ pub struct PostProcess {
     /// Occlusion sampling settings, required to opt into the legacy algorithm without host
     /// overrides.
     pub ssao: Option<crate::SsaoSettings>,
+    /// Average the noise out of ambient occlusion with a depth-aware filter at half resolution.
+    /// It also clears the ragged fringe of contact shading. Off by default.
+    pub smooth_ao: bool,
+    /// Smooth jagged edges of the main view while it is graded, before the UI is drawn. It needs
+    /// no motion vectors, history or extra target, so it suits the tiers without multisampling.
+    /// On High it helps drawn outlines and glowing shapes. Off by default.
+    pub smooth_edges: bool,
+    /// Add noise of one 8-bit step to the main view so dark gradients show no rings. Black and
+    /// white stay clean. Meant for High, whose scene keeps more than eight bits. Off by default.
+    pub dither: bool,
     /// WGSL function `game_grade(color: vec3<f32>, uv: vec2<f32>) -> vec3<f32>`.
     pub ldr_grade: Option<Cow<'static, str>>,
 }
@@ -104,9 +114,18 @@ pub struct PostProcess {
 impl PostProcess {
     /// Assembles the post-process shader with the LDR grade for offline validation.
     pub fn wgsl_source(&self, preset: Preset) -> String {
+        self.source_for(preset, true)
+    }
+
+    /// `encodes` tells whether the output format turns linear colour into sRGB on write.
+    fn source_for(&self, preset: Preset, encodes: bool) -> String {
         format!(
-            "const MEDIUM: bool = {};\n{}\n{}\n{}",
+            "const MEDIUM: bool = {};\nconst SMOOTH_EDGES: bool = {};\nconst EDGE_STEPS: i32 = {};\nconst DITHER: bool = {};\nconst OUTPUT_ENCODES: bool = {encodes};\n{}\n{}\n{}",
             preset.reduced(),
+            self.smooth_edges,
+            // Phones show an edge smaller, and pay more for each lookup.
+            if preset == Preset::Mobile { 5 } else { 8 },
+            self.dither,
             include_str!("../shaders/fullscreen.wgsl"),
             self.ldr_grade.as_deref().unwrap_or(
                 "fn game_grade(color: vec3<f32>, uv: vec2<f32>) -> vec3<f32> { return color; }"
@@ -133,6 +152,9 @@ impl Default for PostProcess {
             ao: crate::Ao::Ssao,
             ssgi: false,
             ssao: None,
+            smooth_ao: false,
+            smooth_edges: false,
+            dither: false,
         }
     }
 }
@@ -321,7 +343,9 @@ impl Post {
                 texture(5, TextureSampleType::Float { filterable: false }),
             ],
         });
-        let source = gpu.collector.assemble(|| config.wgsl_source(preset));
+        let source = gpu
+            .collector
+            .assemble(|| config.source_for(preset, output.is_srgb()));
         let pipeline = fullscreen(
             crate::pipeline_stats::PipelineCtx::with_cache(device, &gpu.collector, gpu.cache),
             "post",

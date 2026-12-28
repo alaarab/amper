@@ -50,6 +50,8 @@ jobs:
           echo "$dir/bin" >> "$GITHUB_PATH"
       - run: python3 ci/test-ios-intro.py
       - run: node --test ci/browser/launcher_tests.mjs
+      - name: Compile assembled shaders on WebGPU
+        run: node ci/browser/shaders.mjs
       - run: python3 -m unittest discover -s crates/amper_tools/src
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Recording and the agent's half of a game are off by default, so the line above does not see them.

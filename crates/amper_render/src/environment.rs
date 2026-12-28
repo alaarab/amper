@@ -220,6 +220,7 @@ struct Build {
     bloom: crate::BloomSettings,
     exposure: crate::AutoExposure,
     fog: Option<crate::FogSettings>,
+    smooth_ao: bool,
     /// GL compiles beside the frames, and the build is repeated until it has finished.
     repeats: bool,
 }
@@ -258,7 +259,7 @@ impl Build {
                 Ssao::new(
                     device,
                     mode.normals,
-                    mode.horizon,
+                    (mode.horizon, self.smooth_ao),
                     preset.color_format(),
                     (preset.samples(), self.depth),
                     &gpu.collector,
@@ -376,6 +377,7 @@ pub(crate) struct Live {
     bloom: crate::BloomSettings,
     exposure: crate::AutoExposure,
     fog: Option<crate::FogSettings>,
+    smooth_ao: bool,
     #[cfg(not(target_arch = "wasm32"))]
     threaded: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -431,6 +433,7 @@ impl Live {
             bloom: setup.post.bloom.unwrap_or_default(),
             exposure: setup.post.auto_exposure.unwrap_or_default(),
             fog: setup.fog.clone(),
+            smooth_ao: setup.post.smooth_ao,
             #[cfg(not(target_arch = "wasm32"))]
             threaded: _workers > 1 && device.adapter_info().backend != wgpu::Backend::Gl,
             #[cfg(not(target_arch = "wasm32"))]
@@ -598,6 +601,7 @@ impl Live {
             return Ok(Some(Passes::default()));
         }
         let build = Build {
+            smooth_ao: self.smooth_ao,
             missing,
             preset: self.preset,
             depth: self.depth,

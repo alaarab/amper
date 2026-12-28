@@ -274,6 +274,11 @@ fn direct_brdf(b: Brdf, l: vec3<f32>, radiance: vec3<f32>) -> Lobes {
     return layered_direct(b, l, radiance, radiance);
 }
 
+// The upper twelve bits of the packed strengths hold sheen.
+fn cloth_sheen() -> f32 {
+    return floor(abs(surface.uv1_scale.z) / 4096.0) / 4095.0;
+}
+
 fn layered_direct(b: Brdf, l: vec3<f32>, radiance: vec3<f32>, transmitted: vec3<f32>) -> Lobes {
     var result = base_brdf(b, l, radiance);
     if !MATERIAL_LOBES || (all(radiance == vec3(0.0)) && all(transmitted == vec3(0.0))) { return result; }
@@ -287,6 +292,14 @@ fn layered_direct(b: Brdf, l: vec3<f32>, radiance: vec3<f32>, transmitted: vec3<
         let tint = profile_tint(b.scatter.z);
         result.diffuse += transmitted * b.base * tint * (1.0 - b.metal)
             * (saturate(-dot(b.n, l)) * saturate(b.scatter.y) / 3.14159265);
+    }
+    if abs(surface.uv1_scale.z) >= 4096.0 {
+        // Fibres stand up from the cloth and light up at its rim, most of all against the light.
+        let nl = saturate(dot(b.n, l));
+        let sum = l + b.view;
+        let nh = saturate(dot(b.n, sum) * inverseSqrt(max(dot(sum, sum), 1e-10)));
+        let fuzz = 0.63661977 * (1.0 - nh * nh) * 0.25 / max(nl + b.nv - nl * b.nv, 0.05);
+        result.specular += radiance * sqrt(max(b.base, vec3(0.0))) * (nl * fuzz * cloth_sheen());
     }
     if b.coat.x > 0.0 {
         let n = b.coat_n;
@@ -398,7 +411,12 @@ fn environment_brdf(b: Brdf, world: vec3<f32>, baked: vec3<f32>) -> vec3<f32> {
     }
     // Negative disables sky specular. Zero uses SH and positive values select cube mips.
     let sky = select(reflected * single + irradiance * multiple, vec3(0.0), frame.sh[0].w < 0.0);
-    let base = local.rgb * (single + multiple) + sky * (1.0 - local.a) + (irradiance + baked + gi_sample(world,b.n)) * diffuse;
+    var base = local.rgb * (single + multiple) + sky * (1.0 - local.a) + (irradiance + baked + gi_sample(world,b.n)) * diffuse;
+    if MATERIAL_LOBES && abs(surface.uv1_scale.z) >= 4096.0 {
+        // The same fibres under an even sky.
+        let rim = 1.0 - b.nv;
+        base += irradiance * sqrt(max(b.base, vec3(0.0))) * (0.3 * rim * rim * rim * cloth_sheen());
+    }
     if MATERIAL_LOBES && !MEDIUM && b.coat.x > 0.0 {
         let r = saturate(b.coat.y);
         let ray = reflect(-b.view, b.coat_n);
@@ -432,6 +450,28 @@ fn material_brdf(v: Fragment, geometric: vec3<f32>, base: vec3<f32>, metal: f32,
         coat_n = normalize(coat_n + tangent * coat.z + bitangent * coat.w);
     }
     return Brdf(base, metal, rough, n, view, max(dot(n, view), 0.0001), axis, coat_n, coat, grain, scatter);
+}
+
+// Threads over and under each other. Returns the slope of the surface, how much lighter or darker
+// the thread is than the cloth on average, and how far the threads are resolved.
+fn woven(at: vec2<f32>, twill: bool) -> vec4<f32> {
+    let across = fwidth(at);
+    let seen = 1.0 - smoothstep(0.1, 0.36, max(across.x, across.y));
+    // Spun yarn is not straight.
+    let yarn = at + 0.09 * sin(at.yx * vec2(0.83, 0.71) + 2.0 * sin(at * 0.137));
+    let cell = floor(yarn);
+    let f = (yarn - cell) * 2.0 - 1.0;
+    let step = cell.x + cell.y;
+    // One thread in two crosses over in plain cloth. In twill it is two in four, shifted.
+    let over = select(fract(step * 0.5) < 0.25, fract(step * 0.25) < 0.45, twill);
+    let round = select(f.yx, f, over);
+    let lift = 1.0 - round * round;
+    // Round across the thread and long along it, and level where two threads meet.
+    let bend = round * lift * vec2(2.2, 0.9);
+    let thread = select(cell.y * 1.7 + 0.37, cell.x, over);
+    let dye = fract(sin(thread * 12.9898) * 43.7585);
+    let shade = 0.5 * lift.x * (0.55 + 0.45 * lift.y) - 0.283 + 0.16 * (dye - 0.5);
+    return vec4(select(bend.yx, bend, over), shade, 1.0) * seen;
 }
 
 fn profile_tint(p:f32)->vec3<f32>{
@@ -479,11 +519,25 @@ fn amper_solid_terms(v: Fragment, front: bool, albedo: vec4<f32>) -> DebugTerms 
         let local = textureSample(normal_map, normal_sampler, material_uv(v, 2u)).xyz * 2.0 - 1.0;
         n = tangent_normal(v, n, local, surface.params.y);
     }
+    var worn = rough;
+    var paint = albedo.rgb;
+    // The low twelve bits are the fractional part after dividing by 4096.
+    // Stay in float throughout so the cut-out shader needs no integer conversion.
+    let weave = fract(abs(surface.uv1_scale.z) / 4096.0) * 4096.0 / 4095.0;
+    if MATERIAL_LOBES && weave > 0.0 {
+        let thread = woven(material_uv(v, 2u) * surface.uv1_scale.w, surface.uv1_scale.z < 0.0);
+        let along = material_axis(n, v.tangent.xyz);
+        let slope = thread.xy * weave;
+        n = normalize(n - along * slope.x - cross(n, along) * (slope.y * v.tangent.w));
+        // What the eye no longer resolves as threads stays as a rougher surface.
+        worn = min(1.0, sqrt(rough * rough + 0.12 * weave * (1.0 - thread.w)));
+        paint *= 1.0 + weave * thread.z;
+    }
     n = select(-n, n, front);
     let view = normalize(frame.eye.xyz - v.world);
     var receiver = v;
     receiver.normal = select(-v.normal,v.normal,front);
-    let stamp = project_decals(receiver, DecalPaint(albedo.rgb, n, rough, glow, ao, metal), true);
+    let stamp = project_decals(receiver, DecalPaint(paint, n, worn, glow, ao, metal), true);
     if SSR_RECEIVER { ssr_roughness = stamp.rough; }
     n = stamp.normal;
     let b = material_brdf(v, receiver.normal, stamp.color, stamp.metal, stamp.rough, n, view,
