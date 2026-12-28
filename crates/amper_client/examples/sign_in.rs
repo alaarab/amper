@@ -42,6 +42,13 @@ fn config() -> AppConfig {
     }
 }
 
+/// The simulator moves away from a filled field and back on successive frames.
+enum Refocus {
+    Leave,
+    Return,
+    Check,
+}
+
 struct SignIn {
     username: SlotId,
     password: SlotId,
@@ -51,6 +58,7 @@ struct SignIn {
     menu: MenuActions,
     fields: String,
     pressed: Option<u32>,
+    refocus: Option<Refocus>,
 }
 
 impl SignIn {
@@ -108,6 +116,7 @@ impl SignIn {
             menu: MenuActions::new(cx.input),
             fields: String::new(),
             pressed: centred.then_some(0),
+            refocus: std::env::var_os("AMPER_SIGN_IN_REFOCUS").map(|_| Refocus::Leave),
         })
     }
 }
@@ -161,14 +170,30 @@ impl Game for SignIn {
             }
             self.fields = fields;
         }
+        let editing_password = cx.ui.editing_password();
         let model = cx.ui.model();
         let user = model.text(self.username).unwrap_or_default().to_owned();
-        let chars = model
-            .text(self.password)
-            .unwrap_or_default()
-            .chars()
-            .count();
-        let mut text = format!("username \"{user}\", password {chars} characters");
+        let value = model.text(self.password).unwrap_or_default();
+        let mut text = format!(
+            "username \"{user}\", password {} characters",
+            value.chars().count()
+        );
+        // The input check types six letters and deletes one. Only report success
+        // after seeing both focus changes and the exact result of one more key.
+        match (&self.refocus, value) {
+            (Some(Refocus::Leave), "amper") => {
+                cx.ui.focus(cx.ui.node(self.screen, "username").unwrap());
+                self.refocus = Some(Refocus::Return);
+            }
+            (Some(Refocus::Return), "amper") if !editing_password => {
+                cx.ui.focus(cx.ui.node(self.screen, "password").unwrap());
+                self.refocus = Some(Refocus::Check);
+            }
+            (Some(Refocus::Check), "amper" | "amperz") if editing_password => {
+                text.push_str(", refocused");
+            }
+            _ => {}
+        }
         if let Some(pressed) = self.pressed {
             text += &format!(", pressed {pressed}");
         }

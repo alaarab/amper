@@ -92,7 +92,9 @@ intro_pass() {
 # sign_in once more: sound stops for an interruption and returns with the player, and the focused
 # text field takes what the on-screen keyboard sends (ci/ios-input.py). The screenshot shows the text.
 input_pass() {
-  xcrun simctl launch "$udid" "$2" >/dev/null; sleep 8
+  SIMCTL_CHILD_AMPER_SIGN_IN_REFOCUS=1 SIMCTL_CHILD_AMPER_SIGN_IN_STATE="$out/$1-state" \
+    xcrun simctl launch "$udid" "$2" >/dev/null
+  sleep 8
   xcrun simctl io "$udid" screenshot "$out/$1-keyboard.png"
   PYTHONPATH=$(xcrun lldb -P) xcrun python3 ci/ios-input.py "$udid" "$2" "$out/$1" 2>&1 | tee "$out/$1-input.txt"
   xcrun simctl terminate "$udid" "$2"

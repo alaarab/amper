@@ -144,6 +144,8 @@ pub struct TextFields {
     delegate: Retained<Delegate>,
     /// Each field's text as last written or read, to notice the player's changes cheaply.
     last: [Retained<NSString>; 2],
+    /// Configured per field. UIKit can forward the secure-entry getter dynamically.
+    masked: [bool; 2],
     read: String,
     frames: [Option<Rect>; 2],
     /// The edited field took the keyboard and nothing here has dropped it.
@@ -185,6 +187,7 @@ impl TextFields {
                 edited: 0,
                 delegate,
                 last: [NSString::new(), NSString::new()],
+                masked: [false; 2],
                 read: String::new(),
                 frames: [None; 2],
                 took_keyboard: false,
@@ -221,6 +224,9 @@ impl TextFields {
         self.frames = [None; 2];
         let password = matches!(field.content, Content::Password | Content::NewPassword);
         self.edited = usize::from(password && partner.is_some());
+        self.masked = [false; 2];
+        self.masked[self.edited] = field.secure;
+        self.masked[self.edited ^ 1] = partner.is_some_and(|other| other.secure);
         // SAFETY: live UITextFields on the main thread.
         unsafe {
             configure(self.edited(), field);
@@ -270,8 +276,7 @@ impl TextFields {
     }
 
     fn keyboard_changed(&mut self, focused: bool) {
-        // SAFETY: the edited field is a live UITextField on the main thread.
-        let masked: bool = unsafe { msg_send![self.edited(), isSecureTextEntry] };
+        let masked = self.masked[self.edited];
         self.first.focus(focused, masked);
         // A switch or a successful retry may already have text and a selection.
         if focused && masked {
