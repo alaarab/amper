@@ -15,7 +15,8 @@ scripts = Path(__file__).resolve().parent
 target = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
 os.environ["CARGO_TARGET_DIR"] = str(target)
 os.environ.setdefault("CARGO_BUILD_JOBS", "4")
-os.environ.setdefault("RUST_TEST_THREADS", "4")
+os.environ.setdefault("RUST_TEST_THREADS", "1")
+os.environ.setdefault("LP_NUM_THREADS", "4")
 lock = os.getenv("AMPER_LOCK_RUNNER")
 heavy = ["scripts/with-sccache"]
 queue = shlex.split(os.getenv("AMPER_HEAVY", ""))

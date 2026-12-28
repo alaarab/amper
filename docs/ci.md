@@ -76,6 +76,16 @@ lavapipe, so they belong to one Mesa version. To change a pin:
    `tests/golden/BLESS.md`.
 4. Set `AMPER_CI_IMAGE` in `.gitboy.yml` to the new tag.
 
+## Measuring gameplay lighting on Linux
+
+The full gate defaults to four software rasterizer threads and one test
+thread. Use an idle runner and the same Mesa image for both runs. Set
+`LP_NUM_THREADS=4` and `RUST_TEST_THREADS=1` for the workspace run, then run
+`LP_NUM_THREADS=4 cargo test --locked -p amper_render --lib gi::tests::gameplay -- --nocapture --test-threads=1`.
+Compare the difference between lighting on and off at each quality.
+The CPU limit remains 100 ms. Record other jobs sharing the machine
+when investigating a miss.
+
 ## The dependency check
 
 For an offline check in the pinned image, run `ci/deny.sh`. It runs `cargo deny check advisories licenses sources` against `deny.toml`. cargo-deny
