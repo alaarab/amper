@@ -1,7 +1,8 @@
 // Compile the renderer's assembled sources in a fresh browser, without a WebGL fallback.
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -83,5 +84,6 @@ try {
   if (!sources.length) throw new Error("No assembled shaders");
   await run(dir, sources);
 } finally {
-  rmSync(dir, { recursive: true, force: true });
+  // A browser process can still finish a profile write just after exit.
+  await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
