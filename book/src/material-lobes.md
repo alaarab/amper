@@ -36,6 +36,8 @@ Give a coat or a banner threads that show when the camera is near.
 
 `weave` is the depth of the threads from 0 to 1. `weave_threads` counts them across one UV unit and starts at 120. The pattern follows the UVs of the normal map and adds to that map. Give the model tangents. `twill` weaves diagonal ribs like denim. Without it threads cross over and under in turn. `sheen` lights the rim of the cloth. It can be used alone for velvet or wool.
 
+The renderer stores weave and sheen at 12 bits each and keeps the full thread count.
+
 The threads fade out while they are still about three pixels wide, so they do not shimmer in the distance. The surface gets a little rougher instead and keeps its colour. In the asset browser the same values are under **Cloth**. High and Medium draw them. Mobile and WebGL2 do not. Three draped cloths near a 1080p camera took 0.03 ms more on a desktop card.
 
 ## Soft edges on hair, leaves and fences

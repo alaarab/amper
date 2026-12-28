@@ -197,6 +197,20 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.32
+
+To upgrade from `v0.3.31`, change all Amper tags to `v0.3.32`, including
+the `wgpu-hal` patch. Existing material files load without changes.
+Complete `PostProcess` and `Lobes` literals need `..Default::default()`
+for the new fields. Add `round_edges: false` to complete `ShadowSettings` literals.
+
+- On iPhone, typing after returning to a password field preserves the previous text.
+- Try [stylised characters](stylised-characters.md) for painted shadows, a rim light,
+  hair highlights and optional ink lines.
+- See [material settings](material-lobes.md) for woven cloth and soft cut-outs on High.
+- [Edge smoothing, dithering and occlusion smoothing](camera-effects.md)
+  and [rounded shadow edges](the-frame.md) start off.
+
 ## 0.3.31
 
 To upgrade from `v0.3.30`, change the Amper tags to `v0.3.31`, including

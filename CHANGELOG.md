@@ -7,6 +7,13 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.32]
+
+### Fixed
+
+- On iPhone, returning to a password field and typing a character keeps
+  the text already entered.
+
 ### Added
 
 - `RenderSetup::set_stylised` draws a model in flat light with one step into a
@@ -19,12 +26,17 @@ change a JSON key.
 - `PostProcess::smooth_ao` removes the woven pattern from ambient occlusion,
   `PostProcess::smooth_edges` smooths jagged edges, drawn outlines and glowing
   shapes without history, and `PostProcess::dither` hides rings in dark
-  gradients on High. All start off. A `PostProcess` literal that names every
-  field needs the three new ones.
+  gradients on High. All start off.
 - `ShadowSettings::round_edges` hides the squares of the shadow map along
   shadow edges on every preset. Off by default.
 - The `look_points` example renders one scene per part of the picture and
   reports GPU times.
+
+### Upgrading
+
+- For complete struct literals, add `..Default::default()` to `PostProcess`
+  and `Lobes`, and `round_edges: false` to `ShadowSettings`. Existing
+  material files keep their settings.
 
 ## [0.3.31]
 

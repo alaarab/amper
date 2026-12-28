@@ -28,7 +28,7 @@ setup.set_stylised_material(hero, "eyes", Stylised { unlit: true, ..Default::def
 
 `shadow` multiplies the base colour where the sun does not reach. Pick a colour, not a grey: red-brown for skin, blue or violet for cloth. `step` moves the edge round the form. `softness` is half its width. The normal map and edited vertex normals both move the edge. An occlusion texture darkens what lies deep first.
 
-The sky, the sun and indirect light are one even tone. Lamps and the extra lights add their own step on top. Ambient occlusion leaves stylised models alone. They still cast shadows and still fall into the shadow of a house. `ignore_casters` skips casters nearer than that many metres, so that hair draws no ragged shadow on a cheek.
+The sky, the sun and indirect light are one even tone. Lamps and the extra lights add their own step on top. Stylised materials skip the normals prepass. Screen-space occlusion reconstructed from depth can still shade the figure. They still cast shadows and still fall into the shadow of a house. `ignore_casters` skips casters nearer than that many metres, so that hair draws no ragged shadow on a cheek.
 
 ## The face
 
@@ -50,7 +50,7 @@ For a sun on the other side the shader mirrors U around 0.5. The two halves of t
 
 `ink_pixels` draws a thin line where one form lies over another: under a chin, along a fringe, round a sleeve in front of a coat. The line lies on the form behind. `ink` is its colour. `ink_gap` is how many metres the front form must stand above the other. Forty times that is too far apart and gets no line. Two forms that meet in a sharp crease get one without a gap.
 
-The line needs the scene depth and a second draw of the model, so leave it off for crowds and small figures. It costs nothing until one material asks for it. The outer edge of the figure gets no ink. Add a line around the figure with [`with_screen_outline`](animated-characters.md) or draw it as an inverted hull in the model.
+The line needs the scene depth and an extra draw for each opaque or masked stylised part. Once one material asks for ink, all stylised models share this pass. Parts with zero width skip rasterisation. Blended materials receive no ink. The outer edge of the figure gets no ink. Add a line around the figure with [`with_screen_outline`](animated-characters.md) or draw it as an inverted hull in the model.
 
 ## Limits
 

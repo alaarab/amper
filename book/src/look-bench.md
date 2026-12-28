@@ -145,9 +145,9 @@ per-frame `used` counts alongside GPU times when comparing arenas.
 
 ## One scene per point
 
-`look_points` holds eleven still scenes, one for each part of the picture: `occlusion`, `edges`,
-`shadows`, `room`, `gloss`, `mist`, `glow`, `gradient`, `texture`, `outline` and `foliage`. It
-renders without a window and writes one PNG per scene and preset.
+`look_points` renders fourteen still scenes. Choose from `occlusion`, `edges`,
+`shadows`, `room`, `gloss`, `mist`, `glow`, `gradient`, `texture`, `outline`, `foliage`,
+`hair`, `cloth` and `drawn`. Each scene renders without a window and produces one PNG per preset.
 
 ```sh
 cargo run --release -p amper_client --example look_points -- \
@@ -157,7 +157,8 @@ cargo run --release -p amper_client --example look_points -- \
 ```
 
 - `--on` takes a list of `ssao`, `gtao`, `taa`, `contact`, `upscale`, `smooth-ao`,
-  `smooth-edges`, `dither`, `round-shadows` and `sun-size`.
+  `smooth-edges`, `dither`, `round-shadows`, `sun-size`, `soft-cutouts`, `weave`, `stylised`
+  and `ink`. Use `ink` together with `stylised`.
 - `--size 2340x1080` sets the output size.
 - `--timing 80` renders 80 frames and prints the adapter and the median GPU time of each pass.
   Check the adapter name. A machine with two cards may pick the other one.
