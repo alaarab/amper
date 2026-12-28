@@ -120,11 +120,13 @@ pub(crate) struct StylisedModel {
 }
 
 impl StylisedModel {
+    /// Whether any part of this model needs the ink pass.
     pub fn inked(&self) -> bool {
         let mut styles = self.named.iter().map(|(_, style)| style);
         self.every.ink_pixels > 0. || styles.any(|style| style.ink_pixels > 0.)
     }
 
+    /// Returns the named material’s style, or the model’s style when there is no match.
     pub fn of(&self, material: Option<&str>) -> &Stylised {
         self.named
             .iter()
