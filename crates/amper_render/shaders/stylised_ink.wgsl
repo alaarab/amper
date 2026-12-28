@@ -27,6 +27,8 @@ fn toon_ink_above(pixel: vec2<f32>, at: vec3<f32>, plane: vec3<f32>) -> f32 {
 
 @fragment fn toon_ink(v: Fragment, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let facet = cross(dpdx(v.world), dpdy(v.world));
+    // A masked card cannot receive ink where its colour and depth were discarded.
+    if surface.params.x >= 0.0 && pbr_base(v).a < surface.params.x { discard; }
     // Derivatives can turn over right at the edge of a form. The normal of the mesh does not.
     let outward = v.normal * select(-1.0, 1.0, front);
     let plane = facet * inverseSqrt(max(dot(facet, facet), 1e-20)) * select(-1.0, 1.0, dot(facet, outward) > 0.0);

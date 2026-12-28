@@ -4947,3 +4947,49 @@ fn look_switches_match_their_golden_pictures() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn ink_respects_the_material_cutoff() -> Result<(), Error> {
+    use amper_render::{Stylised, primitives};
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([1.; 4]);
+    let behind = ModelId(1);
+    let front = ModelId(2);
+    let mut card = primitives::quad();
+    card.materials.push(amper_assets::Material {
+        alpha: amper_assets::AlphaMode::Mask(0.5),
+        base_color: [1., 1., 1., 0.],
+        ..Default::default()
+    });
+    card.meshes[0].primitives[0].material = Some(0);
+    setup.register_model(behind, card);
+    setup.set_stylised(
+        behind,
+        Stylised {
+            ink_pixels: 1.5,
+            ink: [0.; 3],
+            ..Default::default()
+        },
+    );
+    setup.register_model(front, primitives::quad());
+    let mut scene = Scene::default();
+    scene.mesh(
+        front,
+        Affine3A::from_translation(Vec3::Z * 0.1),
+        &Look::default(),
+    );
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let bare = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    // A fully cut out card provides no surface for ink around the square in front.
+    scene.mesh(
+        behind,
+        Affine3A::from_scale(Vec3::splat(2.)),
+        &Look::default(),
+    );
+    let masked = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    let changed = masked.iter().zip(&bare).filter(|(a, b)| a != b).count();
+    assert_eq!(changed, 0);
+    Ok(())
+}
