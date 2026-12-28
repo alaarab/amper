@@ -5022,7 +5022,14 @@ fn bloom_clears_on_an_empty_frame_after_resize() -> Result<(), Error> {
                 )
             };
             let empty = draw(&dark)?;
-            assert!(empty.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
+            assert_eq!(empty.len(), (size[0] * size[1] * 4) as usize);
+            assert!(
+                empty
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| *p == [0, 0, 0, 255])
+            );
             assert!(draw(&bright)?[0] > 0);
             assert!(draw(&dark)? == empty);
             assert!(draw(&bright)?[0] > 0);
