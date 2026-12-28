@@ -148,6 +148,8 @@ from left to right, wrapping as the available width changes.
 ```
 
 Scroll and list nodes can coast after a wheel or drag gesture. Reduced motion skips coasting.
+A drag uses up to 80 ms of recent pointer movement to estimate release speed.
+Hold still for a frame before lifting to stop the list.
 The optional scrollbar shows the visible fraction and position in the node's text colour.
 Use wheel or drag on content to move it. Over a list with nothing to scroll, the wheel
 moves the page around it.

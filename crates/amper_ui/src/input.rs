@@ -1806,6 +1806,85 @@ mod tests {
         assert!(field(&phone), "the list rests");
     }
 
+    /// Swipes 240 pixels up in a fifth of a second, rests for `rest` frames and lifts. Returns how
+    /// far the list coasted after the lift.
+    fn swipe(rate: f64, rest: usize) -> f32 {
+        let mut ui = Ui::default();
+        let screen = ui.load_screen(&DataPath::from_bytes(
+            "list.json",
+            &br#"{"screen":"list","layer":"menu","root":{"scroll":{"momentum":true,"style":{"size":[1000,1000]},"children":[
+                {"box":{"id":"long","style":{"size":[1000,9000],"shrink":0}}}
+            ]}}}"#[..], 0)).unwrap();
+        ui.push(screen);
+        ui.layout([1280, 720]);
+        let mut input = Input::default();
+        input.load_actions(&DataPath::from_bytes(
+            "actions.json",
+            &br#"{"contexts":{"menu":{"actions":{"ui_pointer":{"kind":"button","bindings":[{"device":"keyboard_mouse","control":"MouseLeft"}]}}}}}"#[..], 0)).unwrap();
+        let actions = MenuActions::new(&input);
+        let mut index = 0;
+        let mut frame = |events: &[(TouchPhase, f32)]| {
+            for &(phase, y) in events {
+                input.queue_touch(1, phase, Vec2::new(50., y));
+            }
+            index += 1;
+            let time = FrameTime {
+                now: f64::from(index) / rate,
+                dt: (1. / rate) as f32,
+                ..FrameTime::default()
+            };
+            input.sample(time);
+            actions.dispatch(&input, &mut ui);
+            ui.update(time, &NoRigs, glam::Mat4::IDENTITY);
+            ui.layout([1280, 720]);
+            ui.node_rect(ui.node(screen, "long").unwrap())
+                .unwrap()
+                .min
+                .y
+        };
+        let moves = (rate / 5.).round() as usize;
+        let at = |step: usize| 400. - 240. * step as f32 / moves as f32;
+        frame(&[(TouchPhase::Started, at(0))]);
+        let mut top = 0.;
+        for step in 1..moves {
+            top = frame(&[(TouchPhase::Moved, at(step))]);
+        }
+        // The list follows the finger through the last move.
+        let let_go = top - 240. / moves as f32;
+        let last = (TouchPhase::Moved, at(moves));
+        let lift = (TouchPhase::Ended, at(moves));
+        if rest == 0 {
+            frame(&[last, lift]);
+        } else {
+            frame(&[last]);
+            for _ in 1..rest {
+                frame(&[]);
+            }
+            frame(&[lift]);
+        }
+        for _ in 0..rate as usize * 2 {
+            top = frame(&[]);
+        }
+        let_go - top
+    }
+
+    #[test]
+    fn a_swipe_coasts_as_far_at_every_frame_rate() {
+        // 1,200 pixels a second carry a list 1,200 / 9 pixels.
+        for rate in [30., 60., 120.] {
+            for rest in [0, 1] {
+                let far = swipe(rate, rest);
+                assert!(
+                    (far - 133.).abs() < 14.,
+                    "{far} at {rate}, lifted {rest} frames after the last move"
+                );
+            }
+            let rested = (rate / 5.) as usize;
+            let far = swipe(rate, rested);
+            assert!(far.abs() < 1.5, "{far} after a rest of 0.2 s at {rate}");
+        }
+    }
+
     #[test]
     fn a_list_coasts_when_the_last_move_and_the_lift_share_a_frame() {
         let mut ui = Ui::default();

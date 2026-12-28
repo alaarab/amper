@@ -1950,6 +1950,49 @@ struct Finger {
     away: bool,
 }
 
+/// At most 80 ms of pointer history at 360 Hz, in the list's local coordinates.
+/// Sampling per frame keeps a burst of input events from changing the estimate.
+#[derive(Default)]
+struct DragTrack {
+    samples: arrayvec::ArrayVec<(f64, f32), 32>,
+}
+
+impl DragTrack {
+    fn start(&mut self, now: f64, y: f32) {
+        self.samples.clear();
+        self.samples.push((now, y));
+    }
+
+    fn moving_at_lift(&self, now: f64) -> bool {
+        // Allow the lift to arrive one frame after the last motion.
+        self.samples.last().is_some_and(|&(at, _)| now - at <= 0.05)
+    }
+
+    fn speed(&mut self, now: f64, y: f32) -> f32 {
+        let samples = &mut self.samples;
+        if samples.last().is_some_and(|&(at, _)| at >= now) {
+            samples.pop();
+        }
+        if samples.is_full() {
+            samples.remove(0);
+        }
+        let previous = samples.last().copied();
+        samples.push((now, y));
+        let Some((time, last)) = previous else {
+            return 0.;
+        };
+        // A stationary frame before the lift deliberately stops the list.
+        if (last - y).abs() < 0.01 {
+            return 0.;
+        }
+        let &(at, from) = samples[..samples.len() - 1]
+            .iter()
+            .find(|&&(at, _)| at >= now - 0.08)
+            .unwrap_or(&(time, last));
+        (from - y) / (now - at) as f32
+    }
+}
+
 /// Loaded screens and the retained UI runtime. Load a screen, push it on a layer, feed input
 /// and bind the model, then lay out and compose once per frame.
 pub struct Ui {
@@ -2020,6 +2063,7 @@ pub struct Ui {
     touched: Option<Vec2>,
     pointer_captured: bool,
     scroll_drag: Option<ScrollDrag>,
+    drag_track: DragTrack,
     /// The finger that moves the pointer this frame, if it is one.
     finger: Option<Finger>,
     stats: UiStats,
@@ -2095,6 +2139,7 @@ impl Default for Ui {
             touched: None,
             pointer_captured: false,
             scroll_drag: None,
+            drag_track: DragTrack::default(),
             finger: None,
             stats: UiStats::default(),
             #[cfg(feature = "dev")]
@@ -4903,7 +4948,9 @@ impl Ui {
     pub(crate) fn input_at_lift(&mut self, event: UiInput) -> bool {
         let dragged = self
             .scroll_drag
-            .filter(|drag| drag.finger != Some(false))
+            .filter(|drag| {
+                drag.finger != Some(false) && self.drag_track.moving_at_lift(self.time.now)
+            })
             .and_then(|drag| Some((self.placed_node(drag.node)?, drag.y)))
             .filter(|(list, y)| {
                 // Only the way along the list counts. The rest is rounding on a turned one.
@@ -4918,11 +4965,10 @@ impl Ui {
         consumed
     }
 
-    fn fling(&mut self, p: Placed, pixels: f32, speed: f32) {
+    fn fling(&mut self, p: Placed, pixels: f32, velocity: f32) {
         self.scroll_by(p, pixels);
         if self.spec(p).momentum && !self.reduce_motion {
-            self.screen_mut(p.screen).dom.instances[p.i].velocity =
-                (pixels * speed).clamp(-4500., 4500.);
+            self.screen_mut(p.screen).dom.instances[p.i].velocity = velocity.clamp(-4500., 4500.);
         }
     }
     /// How far the content of `p` can scroll, in its own units.
@@ -4999,7 +5045,8 @@ impl Ui {
                         }
                         self.pressed = Some(drag.node);
                     }
-                    self.fling(p, delta, 30.);
+                    let speed = self.drag_track.speed(self.time.now, y);
+                    self.fling(p, delta, speed);
                     self.scroll_drag = Some(ScrollDrag { y, ..drag });
                     return true;
                 }
@@ -5052,9 +5099,11 @@ impl Ui {
                     self.focus_on_lift = false;
                     self.pressed = Some(node);
                     self.held = None;
+                    let y = list.rotation.inverse(self.pointer.unwrap()).y;
+                    self.drag_track.start(self.time.now, y);
                     self.scroll_drag = Some(ScrollDrag {
                         node,
-                        y: list.rotation.inverse(self.pointer.unwrap()).y,
+                        y,
                         finger: Some(true),
                         left: None,
                     });
@@ -5081,9 +5130,11 @@ impl Ui {
                 }
                 if let Some(container) = target {
                     self.screen_mut(container.screen).dom.instances[container.i].velocity = 0.;
+                    let y = container.rotation.inverse(self.pointer.unwrap()).y;
+                    self.drag_track.start(self.time.now, y);
                     self.scroll_drag = Some(ScrollDrag {
                         node: self.instance(container).id,
-                        y: container.rotation.inverse(self.pointer.unwrap()).y,
+                        y,
                         finger: self.finger.map(|_| false),
                         left: None,
                     });
@@ -5132,7 +5183,7 @@ impl Ui {
             }
             UiInput::Scroll(amount) => {
                 if let Some(p) = self.pointer.and_then(|point| self.scroll_target(point)) {
-                    self.fling(p, amount, 6.);
+                    self.fling(p, amount, amount * 6.);
                     true
                 } else {
                     modal
