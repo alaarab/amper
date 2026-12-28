@@ -52,6 +52,10 @@ impl crate::Audio {
             && let offline::Render::Device(speaker) = output.manager.backend_mut()
         {
             speaker.interrupt(interrupted);
+            // A call also ends the grace period of an already disconnected device.
+            if interrupted && self.cut_at.is_finite() {
+                self.cut_one_shots(false);
+            }
         }
     }
 

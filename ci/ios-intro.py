@@ -8,9 +8,11 @@ import time
 
 
 def check_resume(text):
+    if "amper:intro start " in text:
+        raise RuntimeError("intro restarted after resume")
     geometry = [line for line in text.splitlines() if "amper ios geometry (resumed)" in line]
     for line in geometry:
-        if line.count(" metal drawable ") != 1:
+        if len(re.findall(r"\bmetal drawable\b", line)) != 1:
             raise RuntimeError(f"expected one Metal layer in {line}")
     end = re.search(r"amper:intro end elapsed=([0-9.]+) reason=(\w+)", text)
     if end and (float(end[1]) < 2.60 or end[2] != "played"):
@@ -65,15 +67,28 @@ def run(udid, bundle, prefix):
             launched = wait_for("launch PID", pid)
             print(f"intro launch PID {launched}", flush=True)
             wait_for("first intro presentation", lambda: "amper:intro start " in output())
-            # One screenshot catches the forge; a simulator screenshot takes most of a
-            # second, so background straight after it while the 2.6 s intro still plays.
-            sim("io", "screenshot", prefix + "-playing.png")
-            same_process()
-            if "amper:intro end" in output():
-                raise RuntimeError("intro ended before backgrounding")
+            # Only the foreground switch belongs in the playback window.
+            requested = time.monotonic()
             sim("launch", "com.apple.Preferences")
+            print(f"background command took {time.monotonic() - requested:.3f}s", flush=True)
+            wait_for("suspension or intro end", lambda: any(
+                event in output() for event in ("amper:suspended ", "amper:intro end ")
+            ))
+            same_process()
             time.sleep(5)
-            offset = len(output())
+            before = output()
+            start = re.search(r"amper:intro start ([0-9.]+)ms", before)
+            pause = re.search(r"amper:suspended ([0-9.]+)ms", before)
+            if "amper:intro end " in before:
+                check_resume(before[before.index("amper:intro end "):])
+                raise TimeoutError("missed playback window before resume")
+            if not start or not pause:
+                raise RuntimeError("missing intro or suspension timing")
+            elapsed = float(pause[1]) - float(start[1])
+            print(f"suspended {elapsed:.3f}ms after first presentation", flush=True)
+            if not 0 <= elapsed < 2600:
+                raise TimeoutError("missed playback window at suspension")
+            offset = len(before)
             sim("launch", bundle)
             wait_for("resumed geometry and completed intro", lambda: check_resume(output()[offset:]))
             same_process()

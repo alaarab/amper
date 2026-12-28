@@ -217,6 +217,19 @@ should see, and `PredictReplication` for the client half that maps a view back i
 native client speaks both; a browser uses `web-transport-wasm` or the page's `WebSocket`. Both sides are polled,
 never awaited, from the thread that owns the game. IO runs on a separate task or thread and meets the poller
 through bounded queues. `amper_net::transport::MemServer` provides an in-process transport for practice and tests.
+Keep advancing its clock after a server close so clients can receive any delayed frames and the close reason.
+
+For a longer headless check, run
+`AMPER_NET_SOAK=1 cargo test -p amper_net --lib soak_ -- --test-threads=1 --nocapture`.
+It simulates an hour at 60 Hz and then 3,000 joins and departures on one seat.
+After warming up, each test checks that allocations and frees balance in count and bytes on its thread.
+
+To repeat connections on native loopback, run
+`AMPER_NET_EXTRA_BATCHES=248 cargo test -p amper_net --features server,client-native --lib native_server_polling_does_not_allocate_or_free_on_loopback`.
+Each of the two initial batches and every extra batch joins and closes two WebTransport and two WebSocket clients.
+
+When a sender reaches a control budget, later control frames wait behind that frame, even across a
+long gap between polls. A normal close follows the queued frames.
 
 **Channels.** Snapshots and inputs travel as datagrams. Small reliable messages and large keyframes travel on
 streams. A datagram stays under the session's `max_datagram_size` and under 1,100 bytes; the codec never fragments
@@ -224,7 +237,12 @@ a datagram.
 
 **Snapshots.** The server keeps a ring of recent quantised views per client. Every input datagram acknowledges the
 newest snapshot the client holds. The server encodes the next snapshot against the newest acknowledged view, or
-sends a keyframe when there is no usable baseline. An entity gets a per-connection slot when it enters view, so an
+sends a keyframe when there is no usable baseline. Resetting the baseline history drops
+the old entity values and keeps the storage for the next snapshots. When a player or spectator
+leaves, the server releases their history, pending events and cues. The final connection counters
+remain available until the slot is reused.
+
+An entity gets a per-connection slot when it enters view, so an
 unchanged entity costs nothing and a changed one costs its slot, a mask and the changed fields.
 
 **Match completion.** When `Replicate::ended` returns true, players receive the final view on the keyframe
@@ -287,6 +305,10 @@ then Ready or Failed. Show “Loading 2 of 5” for known totals and the task
 alone for unknown totals. Keep the overlay until InMatch. Give each wait a
 countdown from your clock, or pass `Duration::MAX` for an open-ended lobby.
 On Error keep the reason visible and stop driving that attempt.
+
+If the connection closes in the same poll as Welcome, the close reason wins.
+A blocking `Join::wait` returns `JoinError::Protocol` if the buffer fills
+before Welcome, even with an unlimited wait.
 
 When both players are ready, forward join progress to `Flow::observe`. Keep the assigned seat in the session.
 
@@ -570,7 +592,8 @@ directions.
 that is already dialling, `Join::connect(config, protocol)` dials first, and `with_body` appends the game's join
 bytes after the version and kind bytes, such as a room code or a defs digest. `poll` moves the handshake one step
 and returns a `JoinState`: `Connecting`, `Waiting`, `Seat(seat)` or `Closed(close)`. `wait` is the native blocking
-form of that loop with a deadline. Once a seat is known the game builds its session and calls `ready`, which sends
+form of that loop. Pass `Duration::MAX` to wait without a deadline. Once a seat is known the game builds its
+session and calls `ready`, which sends
 `Ready` and returns the connection for `ClientSession::frame` or `MatchLink::connect`.
 
 The handshake consumes no message except `Welcome`: reliable frames are held, datagrams keep the newest 64, and

@@ -197,6 +197,19 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.31
+
+To upgrade from `v0.3.30`, change the Amper tags to `v0.3.31`, including
+the `wgpu-hal` patch. No source or data changes are required.
+
+- Check [text and scrolling](ui.md) in narrow panels. Text wraps at the
+  assigned width and the same swipe coasts about as far at 30, 60 or 120 Hz.
+- Sun shadows cover larger roofs. A custom raster depth bias can cover
+  more world space in a wide cascade. See [the frame](the-frame.md).
+- Old save menu cards are rebuilt from the save when needed.
+- On disconnect the server releases per-seat history and pending events.
+  Update both ends to get the join and disconnect fixes.
+
 ## 0.3.30
 
 To upgrade from `v0.3.29`, change all Amper tags to `v0.3.30`, including the `wgpu-hal` entry

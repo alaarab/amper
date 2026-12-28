@@ -7,6 +7,25 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.31]
+
+### Fixed
+
+- Large roofs cast continuous sun shadows. Captions wrap to their box and
+  lists coast according to pointer speed across different refresh rates.
+- A new controller can use its first press. A pause or an interruption
+  during an audio device change no longer brings back an expired sound.
+- Joining respects unlimited waits and a close received with the welcome.
+  The simulation keeps delayed controls in order through disconnects.
+  Vacant seats release their snapshot payloads and queued events.
+- A damaged menu title falls back to the save. Failed renderer startup
+  preserves the suspend hook. An update that fails to restart no longer
+  blocks an unrelated installation.
+
+### Added
+
+- The Linux `load_peak` example measures memory during model uploads.
+
 ## [0.3.30] - 2026-12-27
 
 Amper tries every server address, restores input and sound after interruptions, and recovers from a start

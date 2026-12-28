@@ -196,6 +196,29 @@ fn republish(dir: &Dir, files: &[(&str, &str)], version: &str) -> Manifest {
 }
 
 #[test]
+fn a_failed_hand_over_still_allows_another_install() {
+    let exe = std::env::current_exe().unwrap();
+    if std::env::var_os("AMPER_UPDATE_FAILED").is_none() {
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tests::a_failed_hand_over_still_allows_another_install",
+            ])
+            .env("AMPER_UPDATE_FAILED", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    assert!(swap::hand_over_failed(exe.parent().unwrap()));
+    let (release, _) = release(&[("data.pak", "new")], "2");
+    let other = Dir::new();
+    update(&other.0, &release.0).unwrap();
+    assert_eq!(other.read("data.pak"), "new");
+}
+
+#[test]
 fn an_update_downloads_only_changed_files_and_records_the_release() {
     let (release_dir, _) = release(
         &[

@@ -533,10 +533,12 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerMatch<R,
     fn remove(&mut self, conn: ConnId, why: Detach) -> bool {
         match self.role(conn) {
             Some(Role::Seat(seat)) => {
-                self.seats[usize::from(seat)].peer = None;
+                self.seats[usize::from(seat)].detach();
                 self.replicator.detached(&mut self.world, seat, why);
             }
-            Some(Role::Spectator(slot)) => self.spectators[slot].connection.peer = None,
+            Some(Role::Spectator(slot)) => {
+                self.spectators[slot].connection.detach();
+            }
             None => return false,
         }
         true

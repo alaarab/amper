@@ -84,9 +84,8 @@ run_one() {
   [ "$example" = sign_in ] && input_pass "$example" "$id"
   return 0
 }
-# hello_window again with the startup intro on: a screenshot while the intro plays, then a
-# background and foreground in the middle of it. The resumed screenshot must show the sample
-# and the geometry lines a single Metal sublayer.
+# Background the intro on first presentation. Capture only after the same process
+# resumes, finishes playing and reports one Metal layer.
 intro_pass() {
   python3 ci/ios-intro.py "$udid" "$2" "$out/$1-intro"
 }
@@ -107,14 +106,27 @@ put_away() {
   python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["game"]["put_away"])' \
     "$home/Library/Application Support/amper-touch-controls/settings.json"
 }
+# Start the sample and wait until it draws its interface. A slow Mac needs longer than any fixed
+# pause, and a game that has not started yet has nothing to save.
+start_and_wait() {
+  local text="$out/$1-save-$3-stdout.txt" try
+  xcrun simctl launch --terminate-running-process --console-pty "$udid" "$2" > "$text" 2>&1 < /dev/null &
+  for try in $(seq 1 120); do
+    grep -q "$1 ready" "$text" && { echo "$1 $3 start: ready after ${try} s"; sleep 3; return; }
+    sleep 1
+  done
+  echo "$1 did not start within 120 s" >&2
+  cat "$text" >&2
+  return 1
+}
 save_pass() {
   local before first second
   before=$(put_away "$2") || { echo "$1 saved nothing when it was suspended" >&2; return 1; }
-  xcrun simctl launch "$udid" "$2" >/dev/null; sleep 8
+  start_and_wait "$1" "$2" first || return 1
   background
   first=$(put_away "$2")
   xcrun simctl terminate "$udid" "$2"
-  xcrun simctl launch "$udid" "$2" >/dev/null; sleep 8
+  start_and_wait "$1" "$2" second || return 1
   xcrun simctl io "$udid" screenshot "$out/$1-after-closing.png"
   background
   second=$(put_away "$2")
@@ -161,6 +173,6 @@ run_sim() {
   for example in "$@"; do run_one "$example"; done
 }
 export SIMCTL_CHILD_RUST_BACKTRACE=1 SIMCTL_CHILD_RUST_LOG=info
-export -f run_sim run_one intro_pass input_pass save_pass put_away alive background; export udid out CARGO_TARGET_DIR
+export -f run_sim run_one intro_pass input_pass save_pass start_and_wait put_away alive background; export udid out CARGO_TARGET_DIR
 ${AMPER_SIM_WRAPPER:-} bash -c 'run_sim "$@"' run_sim "${examples[@]}"
 echo "ios-sim: ${examples[*]} launched and resumed; screenshots in $out"

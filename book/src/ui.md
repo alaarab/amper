@@ -148,6 +148,8 @@ from left to right, wrapping as the available width changes.
 ```
 
 Scroll and list nodes can coast after a wheel or drag gesture. Reduced motion skips coasting.
+A drag uses up to 80 ms of recent pointer movement to estimate release speed.
+Hold still for a frame before lifting to stop the list.
 The optional scrollbar shows the visible fraction and position in the node's text colour.
 Use wheel or drag on content to move it. Over a list with nothing to scroll, the wheel
 moves the page around it.
@@ -494,6 +496,10 @@ At 1280×720 the default layout scale halves a 22-unit font to 11 physical pixel
 On a display with a scale factor of 2, that floor is 32 physical pixels. The UI applies the floor
 after layout and user scaling, so a label can wrap onto more lines. The theme's `min_font_size`
 still sets the minimum in reference units.
+
+A text with `wrap` breaks its lines at its width in units or percent, or at the width a column with
+`"align":"stretch"` gives it. Without any of these it breaks them at the width of the window. So give a text beside
+others in a row, or in a grid, a width in units.
 
 A style can set its own floor from 0 to 256. Zero turns off the theme floor for that node.
 `Ui::set_letter_spacing` sets the gap between glyphs in reference units and follows the font of the current size class.

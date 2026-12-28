@@ -264,11 +264,16 @@ renderer fits up to two cascades to the view, out to `distance` from the near pl
 `border` of that distance from the eye. That suits a camera that moves through a world.
 
 `ShadowSettings::world_box: Some([corner, opposite])` fits the map to a world box instead, for a camera that always
-shows the same ground (fixed, top-down or orthographic, however far away it stands). The box is everything that casts
-or receives. The whole atlas becomes one cascade: the light's view of the box fills the tile, each way across it
-scaled on its own, with a two-texel margin. Casters up to 12 m outside the box on the sun's side still shadow it.
+shows the same ground (fixed, top-down or orthographic, however far away it stands). Include everything that casts
+or receives in the box. The whole atlas becomes one cascade: the light's view of the box fills the tile, each way across it
+scaled on its own, with a two-texel margin.
 `count`, `distance`, `split` and `border` are unused and shadows do not fade with distance from the eye. A box with
 no size, or one that is not finite, is ignored and the view fit runs.
+
+For both view and box fits, each tile extends towards the sun by 12 times its longer fitted side in metres,
+with a minimum extension of 12 m and a maximum of 1 km. This keeps large triangles inside the depth range
+while preserving depth precision for small fits. Surfaces outside a world box can also receive shadows where
+the extended shadow map overlaps the box's bounding sphere.
 
 `ShadowFrame::fit_box(a, b, toward_sun, settings)` is the same fit as a function, for a game that moves the box:
 pass the result in `FrameInputs::shadows` each frame (and still set `world_box`, which turns the distance fade off).

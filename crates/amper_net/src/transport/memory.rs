@@ -4,7 +4,7 @@ use super::{
 };
 use arrayvec::ArrayVec;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     net::{Ipv4Addr, SocketAddrV4},
     rc::Rc,
@@ -163,6 +163,7 @@ impl Inbox {
         }
         if let Some((due, close)) = self.close
             && due <= now
+            && self.pending.is_empty()
         {
             self.close = None;
             sink((due, u64::MAX), Received::Closed(close))?;
@@ -174,7 +175,7 @@ impl Inbox {
 
 struct Link {
     conn: ConnId,
-    now: Duration,
+    now: Rc<Cell<Duration>>,
     sequence: u64,
     opened: bool,
     open_time: Duration,
@@ -235,8 +236,8 @@ impl Link {
                     .then_some(Close::from_code(3)),
                 Direction::ToClient => {
                     // The server's send queue empties as the clock moves on.
-                    if self.burst_at != self.now {
-                        (self.burst_at, self.burst_bytes) = (self.now, 0);
+                    if self.burst_at != self.now.get() {
+                        (self.burst_at, self.burst_bytes) = (self.now.get(), 0);
                     }
                     self.burst_bytes += frame_cost;
                     let held = inbox.frame_bytes + frame_cost;
@@ -260,12 +261,12 @@ impl Link {
         }
 
         if direction == Direction::ToServer && channel.is_none() {
-            self.client_sent = self.now;
+            self.client_sent = self.now.get();
         }
         let action = (self.impair)(MemPacket {
             conn: self.conn,
             direction,
-            now: self.now,
+            now: self.now.get(),
             sequence: self.sequence,
             channel,
             payload,
@@ -281,7 +282,7 @@ impl Link {
             MemAction::Duplicate { first, second } => (first, channel.is_none().then_some(second)),
         };
 
-        let mut due = self.now.saturating_add(delay);
+        let mut due = self.now.get().saturating_add(delay);
         if channel == Some(Channel::Control) {
             due = due.max(inbox.control_due);
             inbox.control_due = due;
@@ -290,7 +291,7 @@ impl Link {
         self.sequence += 1;
         if let Some(delay) = duplicate.filter(|_| !inbox.free.is_empty()) {
             inbox.schedule(
-                (self.now.saturating_add(delay), self.sequence),
+                (self.now.get().saturating_add(delay), self.sequence),
                 None,
                 payload,
             );
@@ -304,8 +305,8 @@ impl Link {
     fn keep_alive(&mut self) {
         if !self.closed
             && !self.keepalive.is_empty()
-            && self.now.saturating_sub(self.client_sent) >= self.keepalive_interval
-            && self.now.saturating_sub(self.client_polled) <= self.keepalive_limit
+            && self.now.get().saturating_sub(self.client_sent) >= self.keepalive_interval
+            && self.now.get().saturating_sub(self.client_polled) <= self.keepalive_limit
         {
             let payload = self.keepalive.clone();
             let _ = self.send(Direction::ToServer, None, &payload);
@@ -320,16 +321,16 @@ impl Link {
                 let due = inbox
                     .pending
                     .first()
-                    .map_or(self.now, |packet| packet.order.0);
-                inbox.close = Some((due.max(self.now), close));
+                    .map_or(self.now.get(), |packet| packet.order.0);
+                inbox.close = Some((due.max(self.now.get()), close));
             }
         }
     }
 
     fn poll_client(&mut self, sink: &mut dyn FnMut(Received<'_>, Duration)) {
-        self.client_polled = self.now;
+        self.client_polled = self.now.get();
         let stats = &mut self.client;
-        let now = self.now;
+        let now = self.now.get();
         let _ = self.to_client.drain(now, |(arrival, _), event| {
             match event {
                 Received::Datagram(bytes) => stats.received(bytes.len(), true),
@@ -343,10 +344,10 @@ impl Link {
 
     fn poll_server(&mut self, sink: &mut dyn FnMut(ConnId, ServerEvent<'_>)) -> bool {
         let conn = self.conn;
-        let now = self.now;
+        let now = self.now.get();
         let mut replies = Vec::new();
         let drained = self.to_server.drain(now, |(arrival, sequence), event| {
-            let mut elapsed = arrival - self.open_time;
+            let elapsed = arrival - self.open_time;
             if !matches!(event, Received::Closed(_)) && self.control.expired(elapsed) {
                 return Err(PROTOCOL_ERROR);
             }
@@ -359,11 +360,11 @@ impl Link {
                     self.server.datagrams_dropped_inbound += 1;
                     return Ok(None);
                 }
-                Received::Frame(Channel::Control, bytes) => loop {
+                Received::Frame(Channel::Control, bytes) => {
                     match self.control.receive(elapsed, bytes, || Ok(()))? {
                         Control::Deliver => {
                             self.server.received(bytes.len(), false);
-                            break ServerEvent::Frame(Channel::Control, bytes);
+                            ServerEvent::Frame(Channel::Control, bytes)
                         }
                         Control::Consumed => return Ok(None),
                         Control::Wait(ready) => {
@@ -371,12 +372,9 @@ impl Link {
                                 self.delayed = Some(sequence);
                                 self.server.control_frames_delayed_inbound += 1;
                             }
-                            let due = self.open_time + ready;
-                            if due > now {
-                                return Ok(Some(due));
-                            }
-                            // Its budget freed before this poll: it was read then.
-                            elapsed = ready;
+                            // Even if the wait ended before this poll, every control
+                            // frame behind this one must observe the same delay.
+                            return Ok(Some(self.open_time + ready));
                         }
                         outcome => {
                             self.server.control_frames_dropped_inbound += 1;
@@ -386,7 +384,7 @@ impl Link {
                             return Ok(None);
                         }
                     }
-                },
+                }
                 Received::Frame(Channel::Keyframe, _) => return Err(PROTOCOL_ERROR),
                 Received::Closed(close) => ServerEvent::Closed(close),
             };
@@ -396,7 +394,9 @@ impl Link {
 
         let closed = match drained {
             Ok(true) => return false,
-            Ok(false) if self.control.expired(self.now - self.open_time) => Some(PROTOCOL_ERROR),
+            Ok(false) if self.control.expired(self.now.get() - self.open_time) => {
+                Some(PROTOCOL_ERROR)
+            }
             Ok(false) => replies.into_iter().find_map(|body| {
                 match self.send(Direction::ToClient, Some(Channel::Control), &body) {
                     Ok(()) | Err(SendError::Closed) => None,
@@ -499,7 +499,7 @@ impl Drop for MemTransport {
 /// one virtual clock and are polled in connection ID order.
 pub struct MemServer {
     policy: Option<ControlPolicy>,
-    now: Duration,
+    now: Rc<Cell<Duration>>,
     sequence: u64,
     links: BTreeMap<ConnId, Rc<RefCell<Link>>>,
     /// Final stats of the connections the last poll removed.
@@ -522,7 +522,7 @@ impl MemServer {
         amper_client_core::heap_scope!(Net);
         Self {
             policy,
-            now: Duration::ZERO,
+            now: Rc::default(),
             sequence: 0,
             links: BTreeMap::new(),
             retired: Vec::with_capacity(8),
@@ -571,10 +571,10 @@ impl MemServer {
             TransportStats::new(TransportKind::Memory, max_datagram.min(MAX_DATAGRAM) as u16);
         let link = Rc::new(RefCell::new(Link {
             conn,
-            now: self.now,
+            now: Rc::clone(&self.now),
             sequence: 0,
             opened: false,
-            open_time: self.now,
+            open_time: self.now.get(),
             control: ControlIngress::new(self.policy.clone(), attached),
             delayed: None,
             closed: false,
@@ -584,11 +584,11 @@ impl MemServer {
             server: stats,
             impair: Box::new(impair),
             keepalive: ArrayVec::new(),
-            client_sent: self.now,
-            client_polled: self.now,
+            client_sent: self.now.get(),
+            client_polled: self.now.get(),
             keepalive_limit: KEEPALIVE_LIMIT,
             keepalive_interval: KEEPALIVE,
-            burst_at: self.now,
+            burst_at: self.now.get(),
             burst_bytes: 0,
             unpolled_frame_cap: None,
         }));
@@ -600,12 +600,14 @@ impl MemServer {
     /// A client that has sent no datagram for [KEEPALIVE] sends its keepalive
     /// here, as a native client's IO thread would while its game thread stalls.
     pub fn advance_to(&mut self, now: Duration) {
-        assert!(now >= self.now, "memory transport clock moved backwards");
-        self.now = now;
+        assert!(
+            now >= self.now.get(),
+            "memory transport clock moved backwards"
+        );
+        // Retired links can still have delayed deliveries in their client inbox.
+        self.now.set(now);
         for link in self.links.values() {
-            let mut link = link.borrow_mut();
-            link.now = now;
-            link.keep_alive();
+            link.borrow_mut().keep_alive();
         }
     }
 }
@@ -706,6 +708,32 @@ impl Drop for MemServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retired_connection_delivers_its_last_delayed_frame_then_close() {
+        let mut server = MemServer::for_attached_sessions();
+        let delay = Duration::from_secs(1);
+        let (id, mut client) =
+            server.connect_with(MAX_DATAGRAM, move |_| MemAction::DeliverAfter(delay));
+        server.send_frame(id, Channel::Control, b"bye").unwrap();
+        server.close(id, close_code::NORMAL, "");
+        server.poll(&mut |_, _| {});
+        assert!(server.links.is_empty());
+        client.poll(&mut |_| panic!("arrived early"));
+
+        server.advance_to(delay + delay);
+        let mut events = Vec::new();
+        client.poll_timed(&mut |event, age| {
+            assert_eq!(age, delay);
+            events.push(match event {
+                Received::Frame(Channel::Control, b"bye") => "bye",
+                Received::Closed(close) if close.code == close_code::NORMAL => "close",
+                _ => panic!("unexpected delivery"),
+            });
+        });
+        assert_eq!(events, ["bye", "close"]);
+        client.poll(&mut |_| panic!("delivered twice"));
+    }
 
     #[test]
     fn a_closed_connection_keeps_its_stats_until_the_following_poll() {
@@ -871,6 +899,50 @@ mod tests {
         // Only the frame at the head of the queue met a spent budget.
         assert_eq!(stats.control_frames_delayed_inbound, 1);
         client.poll(&mut |event| panic!("unexpected client event: {event:?}"));
+    }
+
+    #[test]
+    fn a_late_poll_keeps_control_budgets_in_stream_order() {
+        const DOWNLOAD: u8 = 40;
+        static BUDGETS: [(u8, ControlBudget); 1] = [(DOWNLOAD, ControlBudget::per_second(1))];
+        for poll_early in [true, false] {
+            let policy = test_policy(&[])
+                .with_budget(ControlBudget::per_second(1))
+                .with_kind_budgets(&BUDGETS);
+            let mut server = MemServer::new(policy);
+            let (_, mut client) = server.connect();
+            for (index, kind) in [1, 12, DOWNLOAD, DOWNLOAD].into_iter().enumerate() {
+                client
+                    .send_frame(Channel::Control, &[1, kind, index as u8])
+                    .unwrap();
+            }
+            let mut seen = Vec::new();
+            if poll_early {
+                seen.extend(control_at(&mut server, Duration::ZERO));
+            }
+            // The action waits a second after Join. Only then can the first download start.
+            seen.extend(control_at(&mut server, Duration::from_secs(1)));
+            assert_eq!(seen, [0, 1, 2]);
+            assert_eq!(control_at(&mut server, Duration::from_secs(2)), [3]);
+        }
+    }
+
+    #[test]
+    fn closing_waits_for_control_frames_delayed_by_the_budget() {
+        let mut server = MemServer::new(test_policy(&[]).with_budget(ControlBudget::per_second(1)));
+        let (_, mut client) = server.connect();
+        client.send_frame(Channel::Control, &[1, 1, 0]).unwrap();
+        client.send_frame(Channel::Control, &[1, 12, 1]).unwrap();
+        client.close(0, "");
+        assert_eq!(control_at(&mut server, Duration::ZERO), [0]);
+        server.advance_to(Duration::from_secs(1));
+        let mut events = Vec::new();
+        server.poll(&mut |_, event| match event {
+            ServerEvent::Frame(Channel::Control, body) => events.push(Some(body[2])),
+            ServerEvent::Closed(_) => events.push(None),
+            other => panic!("unexpected server event: {other:?}"),
+        });
+        assert_eq!(events, [Some(1), None]);
     }
 
     #[test]

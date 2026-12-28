@@ -40,7 +40,7 @@ pub enum JoinError {
     Send(SendError),
     /// The server closed the connection before offering a seat.
     Closed(Close),
-    /// The server's answer was not a well-formed `Welcome`.
+    /// A malformed `Welcome`, or the handshake buffer filled before a blocking wait got one.
     Protocol,
     /// [`Join::ready`] was called before the server offered a seat.
     NotWelcomed,
@@ -57,7 +57,7 @@ impl std::fmt::Display for JoinError {
                 "the server closed the join with code {} ({:?})",
                 close.code, close.reason
             ),
-            Self::Protocol => f.write_str("the server answered with a malformed welcome"),
+            Self::Protocol => f.write_str("the server did not provide a valid welcome"),
             Self::NotWelcomed => f.write_str("the server has not offered a seat yet"),
             Self::Timeout => f.write_str("no seat arrived before the deadline"),
         }
@@ -227,6 +227,9 @@ impl Join {
                 Seen::Hold
             }
         });
+        if let Some(HandshakeEnd::Closed(close)) = end {
+            return Ok(JoinState::Closed(close));
+        }
         if let Some(seat) = welcome {
             if let Some(t) = &self.timing {
                 t.welcomed(self.checked);
@@ -238,13 +241,10 @@ impl Join {
         if malformed {
             return Err(JoinError::Protocol);
         }
-        Ok(match end {
-            Some(HandshakeEnd::Closed(close)) => JoinState::Closed(close),
-            // A full handshake stops reading but still hands every frame on, so
-            // there is nothing to report: wait for the seat the server already
-            // sent before it filled.
-            _ if self.asked => JoinState::Waiting,
-            _ => JoinState::Connecting,
+        Ok(if self.asked {
+            JoinState::Waiting
+        } else {
+            JoinState::Connecting
         })
     }
 
@@ -332,14 +332,18 @@ impl Join {
     /// [`Join::poll`] instead.
     #[allow(clippy::disallowed_methods)] // A host's blocking wait, not rules: the wall clock is fine here.
     pub fn wait(&mut self, timeout: Duration) -> Result<Seat, JoinError> {
-        let deadline = std::time::Instant::now() + timeout;
+        let start = std::time::Instant::now();
         loop {
             match self.poll()? {
                 JoinState::Seat(seat) => return Ok(seat),
                 JoinState::Closed(close) => return Err(JoinError::Closed(close)),
                 JoinState::Connecting | JoinState::Waiting => {}
             }
-            if std::time::Instant::now() >= deadline {
+            // Full is terminal. No later poll can read a Welcome.
+            if self.handshake.end() == Some(HandshakeEnd::Full) {
+                return Err(JoinError::Protocol);
+            }
+            if start.elapsed() >= timeout {
                 return Err(JoinError::Timeout);
             }
             std::thread::sleep(JOIN_POLL);
@@ -354,6 +358,40 @@ mod progress_tests {
         client::{Failure, JoinProgress, JoinTask},
         transport::{MemServer, ServerTransport},
     };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blocking_join_accepts_an_unlimited_wait() {
+        let mut server = MemServer::for_attached_sessions();
+        let (conn, client) = server.connect();
+        let mut join = Join::new(Box::new(client), JoinProtocol::new(1, 1, 2, 3));
+        server
+            .send_frame(conn, Channel::Control, &[1, 2, 7])
+            .unwrap();
+        server.advance_to(Duration::from_secs(1));
+        assert_eq!(join.wait(Duration::MAX), Ok(7));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blocking_join_preserves_a_close_batched_with_welcome() {
+        let mut server = MemServer::for_attached_sessions();
+        let (conn, client) = server.connect();
+        let mut join = Join::new(Box::new(client), JoinProtocol::new(1, 1, 2, 3));
+        assert_eq!(join.poll(), Ok(JoinState::Waiting));
+        server
+            .send_frame(conn, Channel::Control, &[1, 2, 7])
+            .unwrap();
+        let code = crate::transport::close_code::REPLACED;
+        server.close(conn, code, "seat replaced");
+        server.advance_to(Duration::from_secs(1));
+        assert_eq!(
+            join.wait(Duration::ZERO),
+            Err(JoinError::Closed(Close::from_code(code)))
+        );
+        assert_eq!(join.seat(), None);
+        assert_eq!(join.welcome(), None);
+    }
 
     #[test]
     fn full_before_welcome_is_visible_without_changing_legacy_poll() {
@@ -374,6 +412,8 @@ mod progress_tests {
             JoinProgress::Error(Failure::HandshakeFull)
         );
         assert_eq!(join.poll().unwrap(), JoinState::Waiting);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(join.wait(Duration::ZERO), Err(JoinError::Protocol));
     }
 
     #[test]

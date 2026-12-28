@@ -811,8 +811,8 @@ impl Input {
         self.track_gestures();
         if let Some(controls) = self.controls.as_mut() {
             controls.update(&self.touches);
+            self.publish_touch_controls();
         }
-        self.publish_touch_controls();
     }
 
     fn track_gestures(&mut self) {

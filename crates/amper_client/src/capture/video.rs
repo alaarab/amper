@@ -107,7 +107,8 @@ impl VideoPipe {
             .args(["-threads", "5", "-c:v", "libx264", "-pix_fmt", pixel_format])
             // Without these the encoder uses the matrix of standard definition, while players take
             // a file without tags for BT.709. The stored values keep the captured sRGB curve.
-            .args(["-vf", "scale=out_color_matrix=bt709:out_range=tv"])
+            // FFmpeg 9 takes the curve and the primaries from the frames, not from the options below.
+            .args(["-vf", "scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=iec61966-2-1"])
             .args(["-colorspace", "bt709", "-color_primaries", "bt709"])
             .args(["-color_trc", "iec61966-2-1", "-color_range", "tv"])
             .arg(output)

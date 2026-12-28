@@ -477,7 +477,7 @@ fn a_slab_beyond_the_sun_near_plane_still_shadows_the_floor() -> Result<(), Erro
     let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
     let settings = renderer.shadow_settings();
     let shadows = amper_render::ShadowFrame::fit(vp, view, Vec3::Y, settings);
-    let lift = Vec3::Y * 32.;
+    let lift = Vec3::Y * 1100.;
     // With the sun overhead the entire slab has the same light-space depth.
     for cascade in &shadows.cascades[..settings.count] {
         assert!(cascade.clip.project_point3(lift).z < 0.);
@@ -489,17 +489,20 @@ fn a_slab_beyond_the_sun_near_plane_still_shadows_the_floor() -> Result<(), Erro
     let open = capture(&gpu, &mut renderer, &scene, vp, view, eye)?;
     let lit = average(&open, vp, band, band);
     assert!(lit > 240., "unobstructed floor: {lit}");
-    for slab in [still, windy] {
-        let mut scene = Scene::default();
-        scene.mesh(ground, Affine3A::IDENTITY, &Look::default());
-        scene.mesh(slab, Affine3A::from_translation(lift), &Look::default());
-        let image = capture(&gpu, &mut renderer, &scene, vp, view, eye)?;
-        let center = average(&image, vp, band, band);
-        let side = average(&image, vp, [0.64, 0.74], band);
-        assert!(
-            center < 0.5 * lit && side > 0.9 * lit,
-            "{center}, {side}, {lit}"
-        );
+    // Keep the original height as well as the case beyond the extended range.
+    for lift in [Vec3::Y * 32., lift] {
+        for slab in [still, windy] {
+            let mut scene = Scene::default();
+            scene.mesh(ground, Affine3A::IDENTITY, &Look::default());
+            scene.mesh(slab, Affine3A::from_translation(lift), &Look::default());
+            let image = capture(&gpu, &mut renderer, &scene, vp, view, eye)?;
+            let center = average(&image, vp, band, band);
+            let side = average(&image, vp, [0.64, 0.74], band);
+            assert!(
+                center < 0.5 * lit && side > 0.9 * lit,
+                "{center}, {side}, {lit}"
+            );
+        }
     }
     Ok(())
 }

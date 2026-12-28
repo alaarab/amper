@@ -685,9 +685,10 @@ pub(crate) fn can_wait() -> bool {
     cfg!(windows) && RECOVERS.load(Ordering::Relaxed)
 }
 
-/// Whether a hand-over failed for this process, or for the one that started it ([FAILED_ENV]).
-pub(crate) fn hand_over_failed() -> bool {
-    FAILED.load(Ordering::Relaxed) || std::env::var_os(FAILED_ENV).is_some()
+/// Only the install containing this program can repeat a failed hand-over on relaunch.
+pub(crate) fn hand_over_failed(dir: &Path) -> bool {
+    (FAILED.load(Ordering::Relaxed) || std::env::var_os(FAILED_ENV).is_some())
+        && running_program(dir).is_some()
 }
 
 /// Whether the program of `release` ended before it could take its name, less than a day ago.

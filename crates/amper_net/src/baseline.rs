@@ -125,6 +125,12 @@ impl<F: Clone, U: Clone, X: Clone, const NU: usize, const NX: usize> SentViews<F
     /// Forgets every view, as for a connection that starts over.
     pub fn clear(&mut self) {
         self.sent.clear();
+        for table in &mut self.units {
+            table.clear();
+        }
+        for table in &mut self.effects {
+            table.clear();
+        }
     }
 
     /// The tick of the newest view kept, `None` before the first.
@@ -188,4 +194,24 @@ impl<F: Clone, U: Clone, X: Clone, const NU: usize, const NX: usize> SentViews<F
             acknowledged: sent.acknowledged,
         }
     }
+}
+
+#[test]
+fn cleared_views_release_entity_payloads() {
+    use std::sync::Arc;
+    let held = Arc::new(());
+    let mut views = SentViews::default();
+    let mut view = Frame::<(), Arc<()>, Arc<()>, 1, 1>::default();
+    view.units.entities[0] = Some(held.clone());
+    view.effects.entities[0] = Some(held.clone());
+    views.insert(Baseline {
+        seq: 1,
+        tick: 1,
+        view,
+        last_event: None,
+        acknowledged: false,
+    });
+    assert_eq!(Arc::strong_count(&held), 3);
+    views.clear();
+    assert_eq!(Arc::strong_count(&held), 1);
 }

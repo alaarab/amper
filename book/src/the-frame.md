@@ -516,7 +516,9 @@ high.world_box_in_view = true;
 ```
 
 The map then covers only the part of the box the camera sees, so shadows get
-finer as the camera moves in.
+finer as the camera moves in. Each tile leaves room towards the sun for large
+casters such as roofs. This margin shrinks with the fitted area, down to 12 m,
+so small boxes keep enough depth precision for shadows close to the ground.
 
 Give casters a `MaterialPhase::Shadow` pass using `shadow_vertex`. In the
 receiving fragment shader, multiply the direct sun term by
@@ -775,3 +777,17 @@ never exceeds 1024 × 1024 (4 MiB). The grid budget is 262,144 probes at
 24 bytes each on disk. Rebake after editing geometry, UVs, materials, static
 transforms, volumes or lights. The asset carries a format version but does
 not detect stale inputs.
+
+## Measuring a model upload
+
+On Linux, build the same example at each revision with
+`cargo build --release -p amper_client --example load_peak`. Pass the two
+executables and an output directory to `scripts/load-peak.sh`. Each run
+loads the same generated pack on software Vulkan in a fresh process.
+Compare the peak and final resident memory of the empty scene, the 8 MiB
+per-frame budget and a single upload. Driver allocations count too.
+
+Amper releases CPU mesh and texture data after upload unless the model
+needs to keep it. An allocator may hold freed pages for reuse. To measure
+that effect separately on glibc, set `AMPER_LOAD_TRIM=1` for the script.
+This changes allocator settings for the comparison only.

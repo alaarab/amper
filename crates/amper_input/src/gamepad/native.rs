@@ -274,7 +274,11 @@ impl Changes {
         if let PadEvent::Disconnected(_) = event {
             frames.remove(&pad);
             self.edges.retain(|(id, _)| *id != pad);
-            self.disconnected.push(pad);
+            // Polling can continue in a menu without routing. One disconnect
+            // already releases the old seat even if the same ID returns repeatedly.
+            if !self.disconnected.contains(&pad) {
+                self.disconnected.push(pad);
+            }
         } else if frames.entry(pad).or_default().apply(event) {
             self.edges.push((pad, frames[&pad]));
         }
@@ -337,6 +341,27 @@ impl Input {
         let pads = self.gamepads.as_ref()?;
         family(&pads.backend, pads.mapper.pad?)
     }
+}
+
+#[test]
+fn reconnects_between_routes_do_not_accumulate_disconnects() {
+    let mut changes = Changes::default();
+    let mut frames = BTreeMap::new();
+    let mut seats = Seats::default();
+    let mut players = [Input::default()];
+    let pad = PadId(7);
+    changes.apply(&mut frames, PadEvent::Connected(pad));
+    seats.assign(0, Some(pad));
+    changes.route(&mut seats, &mut players, &frames);
+
+    // A menu can poll controllers for a long time before routing players again.
+    for _ in 0..1000 {
+        changes.apply(&mut frames, PadEvent::Disconnected(pad));
+        changes.apply(&mut frames, PadEvent::Connected(pad));
+    }
+    assert_eq!(changes.disconnected.len(), 1);
+    changes.route(&mut seats, &mut players, &frames);
+    assert_eq!(seats.pad(0), None);
 }
 
 #[test]

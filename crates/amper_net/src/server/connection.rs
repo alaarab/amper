@@ -280,7 +280,8 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
     ) -> Option<ConnId> {
         // Each transport starts with a keyframe and fresh input and event sequence spaces.
         // A client reusing its session clears the old transport state before polling it.
-        let old = self.peer.replace(Peer {
+        let old = self.detach();
+        self.peer = Some(Peer {
             conn,
             config,
             last_received: now,
@@ -304,13 +305,20 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         self.counters = ConnectionCounters::default();
         self.malformed = 0;
         self.dropped = None;
-        self.baselines.clear();
         self.units = Assignment::default();
         self.effects = Assignment::default();
         self.priority.clear();
+        old
+    }
+
+    /// Release game-owned payloads as soon as the peer leaves. Keep the
+    /// reserved buffers and final counters available while the slot is vacant.
+    pub(super) fn detach(&mut self) -> Option<ConnId> {
+        let peer = self.peer.take()?;
+        self.baselines.clear();
         self.events.clear();
         self.cues.clear();
-        old.map(|peer| peer.conn)
+        Some(peer.conn)
     }
 
     fn receive(&mut self, tick: Tick, now: Duration, bytes: &[u8]) -> Result<(), Bad> {
@@ -822,9 +830,9 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
 
     /// Close this connection's peer and leave the cause for the match to report.
     pub(super) fn drop_peer(&mut self, transport: &mut impl ServerTransport, cause: Dropped) {
-        if let Some(peer) = self.peer.take() {
-            transport.close(peer.conn, cause.code(), cause.reason());
-            self.dropped = Some((peer.conn, cause));
+        if let Some(conn) = self.detach() {
+            transport.close(conn, cause.code(), cause.reason());
+            self.dropped = Some((conn, cause));
         }
     }
 
@@ -867,4 +875,47 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         self.counters.cues_dropped += work.cues_dropped as u64;
         self.cues.clear();
     }
+}
+
+#[test]
+fn a_vacant_seat_keeps_counters_but_no_snapshot_or_pending_events() {
+    use crate::{
+        tests::{CONFIG, authority},
+        transport::MemServer,
+    };
+
+    let remaining = [false, true].map(|timeout| {
+        let mut game = authority(1, false, false);
+        let mut server = MemServer::for_attached_sessions();
+        let (conn, _client) = server.connect();
+        game.attach(conn, 0, CONFIG, Duration::ZERO).unwrap();
+        game.advance(&mut server, Duration::ZERO);
+        let seat = &mut game.seats[0];
+        seat.collect(
+            &mut server,
+            1,
+            ReplicatedEvent::Cue(Cue {
+                item: crate::event_ring::Timed { tick: 1, event: 42 },
+                priority: 1.0,
+            }),
+        );
+        assert_eq!(seat.cues.len(), 1);
+        assert_eq!(seat.baselines.newest_tick(), Some(1));
+        assert!(seat.events.iter().next().is_some());
+
+        if timeout {
+            game.seats[0].drop_peer(&mut server, Dropped::InputTimeout);
+        } else {
+            assert!(game.detach(conn));
+        }
+        let seat = &game.seats[0];
+        assert!(seat.peer.is_none());
+        assert_eq!(seat.counters.keyframes, 1);
+        (
+            seat.baselines.newest_tick(),
+            seat.events.iter().count(),
+            seat.cues.len(),
+        )
+    });
+    assert_eq!(remaining, [(None, 0, 0); 2]);
 }

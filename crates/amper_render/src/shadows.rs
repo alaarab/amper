@@ -88,6 +88,7 @@ pub struct ShadowSettings {
     /// Caster offset along the surface normal scaled by cascade texel size and filtering.
     pub normal_bias: f32,
     /// Constant rasterizer depth bias for shadow casters, in depth-buffer units.
+    /// Each unit covers more world space as the cascade's depth range grows.
     pub raster_depth_bias: i32,
     /// Slope-scaled rasterizer depth bias for shadow casters.
     pub raster_slope_bias: f32,
@@ -298,6 +299,13 @@ impl Default for Cascade {
     }
 }
 
+/// Extra depth towards the sun in metres. Clamping just one corner of a large roof to the
+/// near plane distorts its shadow. Scale the margin with the longer side of the tile in
+/// world space so small fits keep fine depth steps as their caster bias shrinks.
+pub(crate) fn caster_margin(width: f32) -> f32 {
+    (12.0 * width).clamp(12.0, 1000.0)
+}
+
 /// Shadow fits supplied together for a single view.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 pub struct ShadowFrame {
@@ -317,7 +325,8 @@ impl ShadowFrame {
 
     /// Fits one cascade to the world box with opposite corners `a` and `b`: the light's view
     /// of the box fills the tile, each way across it scaled on its own, so a long box wastes
-    /// none of the map. Casters up to 12 m outside the box on the sun's side still shadow it.
+    /// none of the map. The depth range extends 12 times the longer fitted side towards the
+    /// sun, with a minimum extension of 12 m and a maximum of 1 km.
     /// The renderer does this itself when [`ShadowSettings::world_box`] is set; call it to move
     /// the box frame by frame through [`FrameInputs::shadows`](crate::FrameInputs::shadows).
     /// A box with no size, or one that is not finite, gives no shadows.
@@ -375,7 +384,7 @@ impl ShadowFrame {
         if let Some([seen_low, seen_high]) =
             view.and_then(|view| box_in_view(min, max, view, light_view))
         {
-            // Each way across the light on its own. The depth range stays that of the whole box.
+            // Fit each axis across the light separately. Keep the full depth of the box.
             for axis in 0..2 {
                 // Two more texels, for the centre that snaps to the grid.
                 let needed =
@@ -391,10 +400,11 @@ impl ShadowFrame {
                 center[axis] = (middle / texel).round() * texel;
             }
         }
-        let caster_margin = 12.0;
-        let near = -high.z - caster_margin;
+        let width = 2.0 * half.max_element();
+        let extra = caster_margin(width);
+        let near = -high.z - extra;
         // A little past the far side, so the box's own far corner is inside the depth range.
-        let range = (high.z - low.z) * 1.01 + 0.1 + caster_margin;
+        let range = (high.z - low.z) * 1.01 + 0.1 + extra;
         let clip = Mat4::from_scale_rotation_translation(
             Vec3::new(half.x.recip(), half.y.recip(), -range.recip()),
             glam::Quat::IDENTITY,
@@ -405,7 +415,7 @@ impl ShadowFrame {
             clip,
             // The shader samples a cascade inside its sphere and then inside its clip box.
             sphere: middle.extend(middle.distance(max) * 1.001 + 1e-3),
-            texel_size: 2.0 * half.max_element() / tile,
+            texel_size: width / tile,
         };
         result
     }
@@ -475,9 +485,9 @@ impl ShadowFrame {
             let local = light_view.transform_point3(center);
             let x = (local.x / texel).round() * texel;
             let y = (local.y / texel).round() * texel;
-            let caster_margin = 12.0;
-            let light_near = -local.z - radius - caster_margin;
-            let range = 2.0 * radius + caster_margin;
+            let extra = caster_margin(2.0 * radius);
+            let light_near = -local.z - radius - extra;
+            let range = 2.0 * radius + extra;
             let clip = Mat4::from_scale_rotation_translation(
                 Vec3::new(radius.recip(), radius.recip(), -range.recip()),
                 glam::Quat::IDENTITY,
@@ -717,6 +727,56 @@ mod tests {
     }
 
     #[test]
+    fn a_thin_slab_keeps_its_shadow_in_a_small_box() {
+        let min = Vec3::new(-0.475, 0.0, -0.475);
+        let max = Vec3::new(0.475, 0.001, 0.475);
+        let settings = ShadowSettings {
+            world_box: Some([min, max]),
+            ..ShadowSettings::for_preset(Preset::High)
+        }
+        .clamped(Preset::High, 2048);
+        let frame = ShadowFrame::fit_box(min, max, Vec3::Y, settings);
+        // With the sun overhead only the soft filter's depth bias moves the slab.
+        let bias = settings.depth_bias * 2.5 * frame.cascades[0].texel_size;
+        let floor = sampled(&frame, Vec3::ZERO).unwrap().z;
+        let slab = sampled(&frame, Vec3::Y * (0.0005 - bias)).unwrap().z;
+        // Leave several depth steps for raster bias and rounding at the far end of the map.
+        assert!(floor.to_bits() >= slab.to_bits() + 8, "{floor} {slab}");
+    }
+
+    #[test]
+    fn a_wide_roof_lies_inside_the_depth_range() {
+        use glam::camera::rh;
+        // One quad, 200 m wide, 10 m above the ground, with the sun 30 degrees high. A corner
+        // before the range would be moved, and the depth over the camera with it.
+        let sun = Vec3::new(0.75_f32.sqrt(), 0.5, 0.0);
+        let eye = Vec3::new(0.0, 2.0, 0.0);
+        let view = rh::view::look_at_mat4(eye, eye + Vec3::NEG_Z, Vec3::Y);
+        for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+            let settings = ShadowSettings::for_preset(preset);
+            let camera = rh::proj::directx::perspective(1.0, 1.6, 0.1, 200.0) * view;
+            let seen = ShadowFrame::fit(camera, view, sun, settings);
+            let (low, high) = (Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 3.0, 20.0));
+            let boxed = ShadowFrame::fit_box(low, high, sun, settings);
+            assert_eq!(seen.count(), settings.count);
+            for cascade in seen.cascades[..settings.count]
+                .iter()
+                .chain([&boxed.cascades[0]])
+            {
+                for (x, z) in [
+                    (-100.0, -100.0),
+                    (100.0, -100.0),
+                    (100.0, 100.0),
+                    (-100.0, 100.0),
+                ] {
+                    let corner = cascade.clip.project_point3(Vec3::new(x, 10.0, z));
+                    assert!(corner.z >= 0.0, "{preset:?} {corner}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_box_with_no_size_falls_back_to_the_view_fit() {
         let flat = ShadowSettings {
             world_box: Some([Vec3::ONE, Vec3::ONE]),
@@ -883,7 +943,7 @@ mod tests {
             let local = light_view.transform_point3(center);
             let x = (local.x / texel).round() * texel;
             let y = (local.y / texel).round() * texel;
-            let caster_margin = 12.0;
+            let caster_margin = (24.0 * radius).clamp(12.0, 1000.0);
             let light_near = -local.z - radius - caster_margin;
             let range = 2.0 * radius + caster_margin;
             let clip = Mat4::from_scale_rotation_translation(

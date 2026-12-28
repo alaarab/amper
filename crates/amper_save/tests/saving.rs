@@ -311,6 +311,22 @@ fn regression_damaged_json_format_recovers_backup() -> io::Result<()> {
 }
 
 #[test]
+fn menu_recovers_when_damage_to_a_title_still_parses() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let slots = Slots::open(dir.path())?;
+    let mut state = snapshot(1);
+    state.metadata.title = "Turn 12".into();
+    for format in [Format::Json, Format::Binary] {
+        slots.save("a", &state, format)?;
+        let card = dir.path().join("slot-a.card");
+        let text = fs::read_to_string(&card)?;
+        fs::write(card, text.replace("Turn 12", "Turn 13"))?;
+        assert_eq!(slots.menu()?.remove("a").unwrap()?, state.metadata);
+    }
+    Ok(())
+}
+
+#[test]
 fn menu_reads_the_small_copy_and_never_a_stale_one() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let file = |name: &str| dir.path().join(name);

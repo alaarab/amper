@@ -346,7 +346,7 @@ impl Write for Checked<'_> {
 /// the new program takes over as soon as every copy has closed.
 pub fn apply(dir: &Path, remote: &Manifest, plan: &Plan) -> io::Result<()> {
     refuse_when_off()?;
-    if hand_over_failed() {
+    if hand_over_failed(dir) {
         return Err(io::Error::other(
             "the update could not replace the running game; close every copy and start it again",
         ));

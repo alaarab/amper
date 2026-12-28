@@ -288,6 +288,49 @@ fn game_shadow_distance_moves_the_fade() -> Result<(), Error> {
     Ok(())
 }
 
+/// One quad reaches far up towards a low sun. Its shadow must not open under its middle.
+#[test]
+fn a_wide_roof_shadows_the_floor_under_its_middle() -> Result<(), Error> {
+    const ROOF: ModelId = ModelId(0xff52);
+    let (device, queue) = device(Limits::downlevel_defaults())?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, _) = setup();
+    setup.set_lighting(&Lighting {
+        // 30 degrees above the horizon.
+        sun_direction: Vec3::new(0.75_f32.sqrt(), -0.5, 0.0),
+        ..Lighting::default()
+    });
+    setup.register_model(
+        ROOF,
+        Model {
+            meshes: vec![plane(100.0, 10.0)],
+            ..Default::default()
+        },
+    );
+    let mut shadow = MaterialPass::new(MaterialPhase::Shadow, "shadow_vertex", None);
+    shadow.cull = None;
+    setup.set_material_module(
+        ROOF,
+        MaterialModule {
+            label: "wide roof".into(),
+            source: "".into(),
+            passes: vec![shadow],
+            textures: vec![],
+        },
+    );
+    for preset in [Preset::High, Preset::Medium] {
+        let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+        let mut scene = Scene::default();
+        scene.mesh(GROUND, Affine3A::IDENTITY, &Look::default());
+        let open = under_slab(&gpu, &mut renderer, &scene)?;
+        scene.mesh(ROOF, Affine3A::IDENTITY, &Look::default());
+        let shaded = under_slab(&gpu, &mut renderer, &scene)?;
+        assert!(open > 240.0, "{preset:?}: the open floor is dark: {open}");
+        assert!(shaded < 70.0, "{preset:?}: sun under the roof: {shaded}");
+    }
+    Ok(())
+}
+
 #[test]
 fn high_cascades_on_a_medium_renderer_still_shadow_the_far_floor() -> Result<(), Error> {
     let (device, queue) = device(Limits::downlevel_defaults())?;

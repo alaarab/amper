@@ -90,7 +90,7 @@ impl EventWire for u32 {
 }
 
 #[derive(Default)]
-struct World(Tick);
+pub(crate) struct World(Tick);
 
 impl Rules for World {
     type Config = ();
@@ -145,7 +145,7 @@ impl Predicted for World {
     }
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     end: Option<Tick>,
     interval: u8,
     disorder: bool,
@@ -292,7 +292,7 @@ fn tick_key(event: u32) -> Option<u64> {
     (event < 1000).then_some(u64::from(event))
 }
 
-const CONFIG: SessionConfig = SessionConfig::new(
+pub(crate) const CONFIG: SessionConfig = SessionConfig::new(
     Protocol {
         version: 1,
         generation: 0,
@@ -306,7 +306,7 @@ const CONFIG: SessionConfig = SessionConfig::new(
 type Authority = ServerMatch<World, Fixture, 32, 4>;
 type Session = ClientSession<World, Fixture, 32, 4>;
 
-fn authority(interval: u8, disorder: bool, crowd: bool) -> Authority {
+pub(crate) fn authority(interval: u8, disorder: bool, crowd: bool) -> Authority {
     authority_with_seats(interval, disorder, crowd, 1)
 }
 
@@ -2162,6 +2162,8 @@ pub(crate) mod allocation {
     struct HeapOps {
         allocations: usize,
         deallocations: usize,
+        allocated_bytes: usize,
+        freed_bytes: usize,
     }
 
     fn measure<T>(run: impl FnOnce() -> T) -> (T, HeapOps) {
@@ -2189,6 +2191,7 @@ pub(crate) mod allocation {
             let _ = COUNT.try_with(|count| {
                 if let Some(mut ops) = count.get() {
                     ops.allocations += 1;
+                    ops.allocated_bytes += layout.size();
                     count.set(Some(ops));
                 }
             });
@@ -2199,11 +2202,88 @@ pub(crate) mod allocation {
             let _ = COUNT.try_with(|count| {
                 if let Some(mut ops) = count.get() {
                     ops.deallocations += 1;
+                    ops.freed_bytes += layout.size();
                     count.set(Some(ops));
                 }
             });
             unsafe { System.dealloc(pointer, layout) }
         }
+    }
+
+    // Keep the usual test loop short. The long run wraps snapshot sequences three times.
+    fn soak(short: u64, long: u64, mut step: impl FnMut(u64)) {
+        let extended = std::env::var_os("AMPER_NET_SOAK").is_some();
+        let end = if extended { long } else { short };
+        for tick in 0..120 {
+            step(tick);
+        }
+        let (_, ops) = measure(|| {
+            for tick in 120..end {
+                step(tick);
+            }
+        });
+        assert_eq!(ops.allocations, ops.deallocations, "{ops:?}");
+        assert_eq!(ops.allocated_bytes, ops.freed_bytes, "{ops:?}");
+        if extended {
+            eprintln!("{end} steps including warmup, {ops:?} after warmup");
+        }
+    }
+
+    #[test]
+    fn soak_play_keeps_delivering_snapshots_without_heap_growth() {
+        let mut server = MemServer::for_attached_sessions();
+        let (id, mut client) = server.connect();
+        let mut game = authority(1, false, false);
+        game.attach(id, 0, CONFIG, Duration::ZERO).unwrap();
+        let mut player = session();
+        soak(600, 60 * 60 * 60, |step| {
+            pump(&mut game, &mut server, &mut client, &mut player, step);
+            assert_eq!(player.closed(), None);
+            assert_eq!(player.snapshots().newest().unwrap().tick, step as Tick + 1);
+        });
+    }
+
+    #[test]
+    fn soak_reusing_one_seat_releases_each_session() {
+        use crate::transport::{ControlPolicy, ServerEvent};
+        let mut server = MemServer::new(ControlPolicy::without_chat(HANDSHAKE.join));
+        let mut game = authority(1, false, false);
+        let mut host = SeatHost::new(HANDSHAKE, 1);
+        soak(180, 3000, |step| {
+            let now = time(step);
+            server.advance_to(now);
+            let (id, client) = server.connect();
+            let mut join = Join::with_clock(Box::new(client), HANDSHAKE, move || now);
+            assert_eq!(join.poll(), Ok(JoinState::Waiting));
+            game.poll(&mut server, now, |game, conn, event| {
+                if let ServerEvent::Frame(Channel::Control, frame) = event {
+                    assert!(host.is_join(frame));
+                    assert_eq!(host.join(game, conn), Some(0));
+                }
+            });
+            assert!(host.flush(&mut server).is_empty());
+            assert_eq!(join.poll(), Ok(JoinState::Seat(0)));
+            let mut client = join.ready().unwrap();
+            game.poll(&mut server, now, |game, conn, event| {
+                if let ServerEvent::Frame(Channel::Control, frame) = event {
+                    assert!(host.is_ready(frame));
+                    game.attach(conn, host.ready(conn).unwrap(), CONFIG, now)
+                        .unwrap();
+                }
+            });
+            assert_eq!(game.advance(&mut server, now), 1);
+            let mut player = session();
+            player.frame(client.as_mut(), now, neutral_sample, |_| {});
+            assert_eq!(player.counters().keyframes, 1);
+            drop(client);
+            game.poll(&mut server, now, |_, conn, event| {
+                if matches!(event, ServerEvent::Closed(_)) {
+                    assert_eq!(host.forget(conn), Some(0));
+                }
+            });
+            assert_eq!(game.role(id), None);
+            assert_eq!(host.free_seat(&game), Some(0));
+        });
     }
 
     #[test]

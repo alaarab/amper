@@ -5,6 +5,8 @@ on:
   pull_request:
 permissions:
   contents: read
+env:
+  CARGO_BUILD_JOBS: "4"
 jobs:
   quick:
     # Headless frames and lavapipe tests are pinned to Ubuntu 24.04 with Mesa 25.2.8, the same pins as ci/Dockerfile.
@@ -46,6 +48,7 @@ jobs:
           printf '#!/bin/sh\nexec node "%s/gltf-validator.mjs" "$@"\n' "$dir" > "$dir/bin/gltf_validator"
           chmod +x "$dir/bin/gltf_validator"
           echo "$dir/bin" >> "$GITHUB_PATH"
+      - run: python3 ci/test-ios-intro.py
       - run: node --test ci/browser/launcher_tests.mjs
       - run: python3 -m unittest discover -s crates/amper_tools/src
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -56,9 +59,13 @@ jobs:
         run: |
           rustup target add aarch64-apple-darwin
           cargo clippy --locked -p amper_xr --all-targets --target aarch64-apple-darwin -- -D warnings
-      # Software Vulkan handles portable tests. Exact captures need the pinned Mesa image, and gi::tests::gameplay
-      # asserts frame-time budgets that a shared 4-core runner can't hold; the gitboy heavy pipeline runs all three.
+      - run: cargo clippy --locked -p amper_audio --target wasm32-unknown-unknown -- -D warnings
+      # The pinned image covers exact captures. Run the timed lighting scene on its own below.
       - run: cargo test --workspace --no-fail-fast -- --skip lavapipe_ --skip cosmetic_variants_golden --skip debug_views --skip gi::tests::gameplay
+      - name: Time gameplay lighting in isolation
+        env:
+          LP_NUM_THREADS: "4"
+        run: cargo test --locked -p amper_render --lib gi::tests::gameplay -- --nocapture --test-threads=1
       # Off by default, so the lines above neither build the account service nor test it.
       - run: cargo test --locked --no-fail-fast -p amper_accounts --features service,screens
       - run: cargo clippy --locked -p amper_accounts --features service,screens --all-targets -- -D warnings
@@ -99,7 +106,8 @@ jobs:
             ~/.cargo/git
           key: cargo-windows-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: rustup toolchain install
-      - run: cargo test --locked --no-fail-fast -p amper_update -p amper_save -p amper_crash
+      - run: cargo test --locked --no-fail-fast -p amper_update -p amper_save -p amper_crash -p amper_audio
+      - run: cargo clippy --locked -p amper_audio --all-targets -- -D warnings
 
   # Android also links the starter library. Neither job needs signing or a device. Clippy also takes the
   # engine crates that amper_client pulls in. `net` and `intro` are what a phone game turns on beside the defaults.
@@ -134,6 +142,7 @@ jobs:
             echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$tools/aarch64-linux-android26-clang"
           } >> "$GITHUB_ENV"
       - run: cargo clippy --locked -p amper_client --lib --features net,intro --target aarch64-linux-android -- -D warnings
+      - run: cargo clippy --locked -p amper_audio --lib --tests --target aarch64-linux-android -- -D warnings
       # On its own, because an example brings the development dependencies and their features along.
       - name: Lint the starter that the export packages
         run: cargo clippy --locked -p amper_client --example hello_window_android --features intro --target aarch64-linux-android -- -D warnings
@@ -167,5 +176,31 @@ jobs:
           rustup toolchain install
           rustup target add aarch64-apple-ios
       - run: cargo clippy --locked -p amper_client --lib --features net,intro --target aarch64-apple-ios -- -D warnings
+      - run: cargo clippy --locked -p amper_audio --lib --tests --target aarch64-apple-ios -- -D warnings
       - name: Lint the samples that scripts/ios-app packages
         run: cargo clippy --locked -p amper_client --example hello_window --example touch_controls --example sign_in --features intro --target aarch64-apple-ios -- -D warnings
+
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo build --locked -p amper_client --example hello_window --features net,intro
+      - name: Test and lint sound
+        if: success() || failure()
+        run: |
+          cargo test --locked -p amper_audio
+          cargo clippy --locked -p amper_audio --all-targets -- -D warnings
+      - name: Compile Metal pipelines
+        if: success() || failure()
+        run: bash ci/metal-check.sh
+      - name: Check launch, suspend and resume on the iOS simulator
+        if: success() || failure()
+        run: bash ci/ios-sim.sh

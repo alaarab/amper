@@ -942,6 +942,12 @@ impl Audio {
     /// Lets cues reach the output just installed, if its device plays.
     #[cfg(not(target_arch = "wasm32"))]
     fn output_enabled(&mut self) {
+        // The app may have gone to the background while this output opened.
+        if self.suspended
+            && let Some(output) = &mut self.output
+        {
+            output.rest(true);
+        }
         let running = self.output.as_mut().and_then(|output| output.running());
         self.ready = running.unwrap_or(true);
         if let Some(output) = &mut self.output {
@@ -2405,7 +2411,17 @@ impl Audio {
     /// a sound device was playing first waits `DEVICE_GRACE` for another one, and goes on there.
     /// Running again: held loops and music start, and loops and music that were playing continue.
     fn output_running(&mut self, running: bool) {
-        if self.now >= self.cut_at {
+        // On recovery include any silence before the frame that noticed
+        // the loss. The score clock already accounts for samples played
+        // by the old device during that frame.
+        if self.now >= self.cut_at
+            || (running
+                && self.cut_at.is_finite()
+                && self
+                    .score
+                    .stopped
+                    .is_some_and(|stop| self.now - stop >= DEVICE_GRACE))
+        {
             self.cut_one_shots(false);
         }
         if running == self.ready {

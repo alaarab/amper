@@ -39,6 +39,11 @@ as the `ios-sim` artifact. It also closes `touch_controls` in the background and
 checks that what it saved in its suspend hook is there on the next start. A host with a
 shared simulator queue sets `AMPER_SIM_WRAPPER` to its command prefix.
 
+In the intro pass the simulator opens Settings as soon as the first frame
+appears. The app reports when it actually suspends. The check fails separately
+if the 2.6 second window closes first. After resume the original process must
+finish the same intro and show one Metal layer before the screenshot.
+
 The same script runs each sample a second time in landscape. It sets
 `AMPER_IOS_ORIENTATION=landscape`, which asks the scene to turn once the
 window shows (iOS 16 or later), and `AMPER_IOS_GEOMETRY=1`, which prints the
@@ -185,8 +190,9 @@ the Apple SDK on a Mac.
 Call `amper_client::app::run(config, make)` from Rust's `fn main()` on the
 main thread, as in `crates/amper_client/examples/hello_window.rs`. Winit
 enters UIApplicationMain and creates the window when UIKit activates the
-app. The shell selects Metal, releases the surface and pauses audio on
-suspend, then recreates the surface and resumes the game on activation.
+app. On suspend the shell stops drawing and pauses audio. It keeps the
+Metal surface for activation. Once game initialization succeeds, the game
+can still save on suspend if renderer setup fails before the first frame.
 Use the game's suspend hook to save progress. `cx.shell.save_settings = true` saves the
 settings before the hook's caller returns to iOS, which may end a suspended app without
 another event.

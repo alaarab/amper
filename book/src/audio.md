@@ -11,7 +11,14 @@ Silence and muting still advance the count. Without a mixer it returns `None`.
 On a native device, `Audio::has_output()` stays false until the first callback.
 Opening the output waits up to a quarter of a second for it.
 A new device gets at least 15 seconds to start. While it starts, one-shots
-are skipped and loops and music wait.
+are skipped and loops and music wait. A one-shot already playing can
+resume after a device switch if it missed less than a second of playback.
+This includes silence during a long frame. A call during the switch
+ends any one-shot waiting for the new device. If the app is suspended,
+the search for a replacement waits until it resumes.
+
+When the device is missing, `music_on` reports the next beat or bar as
+if playback resumed now. Further silence pushes that deadline back.
 
 If browser audio stops temporarily, `audio.music(None, 0.0)` still stops the
 current track and cancels any queued track before playback resumes.

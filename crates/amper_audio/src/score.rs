@@ -92,7 +92,9 @@ impl Audio {
             return None;
         }
         self.score.queued = Some((at, track, fade));
-        Some(at)
+        // Keep the queue on the music clock until resume_score adds the full pause.
+        // The caller needs the deadline on the current frame clock.
+        Some(at + (self.now - now))
     }
 
     /// Start a predecoded loop on the music bus. Its gain rises from silence at
