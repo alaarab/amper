@@ -1707,6 +1707,7 @@ type MaterialLayouts = BTreeMap<(usize, MaterialLayout), BindGroupLayout>;
 pub(crate) struct MaterialErrors(std::collections::BTreeSet<String>);
 
 impl MaterialErrors {
+    /// Logs the first shader or pipeline rejection for this material label.
     pub fn report(&mut self, label: &str, message: impl std::fmt::Display) {
         if self.0.insert(label.to_owned()) {
             log::error!("{message}");
