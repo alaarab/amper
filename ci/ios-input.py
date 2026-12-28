@@ -69,12 +69,15 @@ def main(udid, bundle, prefix):
             raise RuntimeError(f"stop: {error.GetCString()}")
         wait_for(lldb.eStateStopped)
 
-    def call(code):
+    def call(code, *, allow_audio=False):
         """Evaluates Objective-C++ on the main thread of the stopped app."""
         options = lldb.SBExpressionOptions()
         options.SetLanguage(lldb.eLanguageTypeObjC_plus_plus)
         options.SetTimeoutInMicroSeconds(20_000_000)
         options.SetIgnoreBreakpoints(True)
+        # Stopping the audio unit can wait for its render thread to finish a callback.
+        if allow_audio:
+            options.SetStopOthers(False)
         thread = process.GetThreadAtIndex(0)
         process.SetSelectedThread(thread)
         value = thread.GetFrameAtIndex(0).EvaluateExpression(code, options)
@@ -93,7 +96,8 @@ def main(udid, bundle, prefix):
              + extra +
              '(void)[(id)[(id)NSClassFromString(@"NSNotificationCenter") defaultCenter] '
              'postNotificationName:@"AVAudioSessionInterruptionNotification" '
-             'object:(id)[(id)NSClassFromString(@"AVAudioSession") sharedInstance] userInfo:amper_info];')
+             'object:(id)[(id)NSClassFromString(@"AVAudioSession") sharedInstance] userInfo:amper_info];',
+             allow_audio=True)
 
     # The function the system's sound thread calls for each block. The compiler cannot inline it.
     mixer = target.BreakpointCreateByRegex(r"coreaudio.*render_callback.*input_proc")
