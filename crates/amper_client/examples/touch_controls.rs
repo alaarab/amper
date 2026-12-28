@@ -145,6 +145,10 @@ impl Game for Touch {
         // Place the controls again whenever the window turns or resizes.
         let screen = Vec2::new(width as f32, height as f32) / scale;
         if screen != self.screen {
+            if self.screen == Vec2::ZERO {
+                // ci/ios-sim.sh waits for this line before it puts the app away.
+                println!("touch_controls ready");
+            }
             self.screen = screen;
             cx.input
                 .set_touch_controls(Some(controls(self.movement, self.jump, screen)));
