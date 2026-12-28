@@ -273,3 +273,46 @@ fn native_renderer_stays_send_and_sync() {
     fn shared<T: Send + Sync>() {}
     shared::<amper_render::Renderer>();
 }
+
+#[test]
+fn stylised_warmup_binds_the_full_material_on_every_preset() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+        for (warmup, ink_pixels) in [(Warmup::Now, 0.), (Warmup::Batched, 2.)] {
+            let mut setup = RenderSetup::default();
+            let mut assets = Assets::default();
+            let id = assets.reserve_terrain()?;
+            setup.set_stylised(
+                id,
+                amper_render::Stylised {
+                    ink_pixels,
+                    ..Default::default()
+                },
+            );
+            setup.prewarm(&[]);
+            let mut renderer = Renderer::new_with_warmup(
+                &gpu,
+                FORMAT,
+                preset,
+                &setup,
+                None,
+                PipelineCollector::default(),
+                warmup,
+            )?;
+            while renderer.warm_step(&gpu, 3)?.is_some() {}
+            assert!(
+                renderer
+                    .pipeline_warmup()
+                    .is_some_and(|(draws, _)| draws > 0)
+            );
+            // The second publication warms the replacement while the first is still resident.
+            for revision in 1..=2 {
+                assets.publish_terrain(id, plane());
+                renderer.asset_event(&gpu, amper_assets::AssetEvent::Ready { id, revision })?;
+                assert!(renderer.prepare_model(&gpu, &assets, id)?);
+            }
+        }
+    }
+    Ok(())
+}

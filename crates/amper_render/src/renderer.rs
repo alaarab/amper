@@ -2293,6 +2293,7 @@ impl Renderer {
                 &dummy,
                 ModelStyle {
                     program: Some(program),
+                    stylised: Some(Default::default()),
                     ..Default::default()
                 },
                 &self.programs,
