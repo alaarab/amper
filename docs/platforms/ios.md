@@ -39,6 +39,11 @@ as the `ios-sim` artifact. It also closes `touch_controls` in the background and
 checks that what it saved in its suspend hook is there on the next start. A host with a
 shared simulator queue sets `AMPER_SIM_WRAPPER` to its command prefix.
 
+In the intro pass the simulator opens Settings as soon as the first frame
+appears. The app reports when it actually suspends. The check fails separately
+if the 2.6 second window closes first. After resume the original process must
+finish the same intro and show one Metal layer before the screenshot.
+
 The same script runs each sample a second time in landscape. It sets
 `AMPER_IOS_ORIENTATION=landscape`, which asks the scene to turn once the
 window shows (iOS 16 or later), and `AMPER_IOS_GEOMETRY=1`, which prints the

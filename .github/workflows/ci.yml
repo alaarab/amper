@@ -46,6 +46,7 @@ jobs:
           printf '#!/bin/sh\nexec node "%s/gltf-validator.mjs" "$@"\n' "$dir" > "$dir/bin/gltf_validator"
           chmod +x "$dir/bin/gltf_validator"
           echo "$dir/bin" >> "$GITHUB_PATH"
+      - run: python3 ci/test-ios-intro.py
       - run: node --test ci/browser/launcher_tests.mjs
       - run: python3 -m unittest discover -s crates/amper_tools/src
       - run: cargo clippy --workspace --all-targets -- -D warnings

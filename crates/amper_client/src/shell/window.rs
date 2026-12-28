@@ -3249,6 +3249,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "ios")]
+        super::timing::mark("suspended", "");
         self.start_mark.borrow_mut().set_foreground(false);
         self.intro_input.interrupt();
         if let Some(live) = &mut self.live {

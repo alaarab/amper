@@ -84,9 +84,8 @@ run_one() {
   [ "$example" = sign_in ] && input_pass "$example" "$id"
   return 0
 }
-# hello_window again with the startup intro on: a screenshot while the intro plays, then a
-# background and foreground in the middle of it. The resumed screenshot must show the sample
-# and the geometry lines a single Metal sublayer.
+# Background the intro on first presentation. Capture only after the same process
+# resumes, finishes playing and reports one Metal layer.
 intro_pass() {
   python3 ci/ios-intro.py "$udid" "$2" "$out/$1-intro"
 }
