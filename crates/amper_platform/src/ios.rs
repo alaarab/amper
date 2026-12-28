@@ -1102,9 +1102,50 @@ fn insets(full: [u32; 2], safe: [u32; 2], offset: [i32; 2], scale: f32) -> [f32;
     [top, right, bottom, left]
 }
 
+/// Whether to restore text through the keyboard on the first write after focus.
+#[derive(Default)]
+pub(super) struct FirstInput(bool);
+
+impl FirstInput {
+    pub(super) fn focus(&mut self, took_keyboard: bool, masked: bool) {
+        self.0 = took_keyboard && masked;
+    }
+
+    pub(super) fn changed(&mut self, partner: bool) {
+        self.0 &= partner;
+    }
+
+    pub(super) fn insert(&self, partner: bool, empty: bool) -> bool {
+        self.0 && !partner && !empty
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_refocus_keeps_text_on_the_first_key() {
+        let mut first = FirstInput::default();
+        first.focus(false, true);
+        assert!(!first.insert(false, false));
+        first.focus(true, true);
+        assert!(!first.insert(true, false));
+        assert!(!first.insert(false, true));
+        first.changed(true);
+        // A secure field replaces its contents on the first insertion after focus.
+        // Setting the value directly leaves that first insertion to the next key.
+        let mut text = String::from("abc");
+        if !first.insert(false, text.is_empty()) {
+            text.clear();
+        }
+        text.push('d');
+        assert_eq!(text, "abcd");
+        first.changed(false);
+        assert!(!first.insert(false, false));
+        first.focus(true, false);
+        assert!(!first.insert(false, false));
+    }
 
     #[test]
     fn portrait_and_rotated_insets_are_in_points() {

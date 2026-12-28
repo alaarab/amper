@@ -152,6 +152,7 @@ pub struct TextFields {
     away_until: Option<Instant>,
     /// How often the edited field asked for the keyboard in vain, and when it asked last.
     refused: Option<(u32, Instant)>,
+    first: crate::ios::FirstInput,
 }
 
 /// How long the keyboard may take to come back after a sheet.
@@ -189,6 +190,7 @@ impl TextFields {
                 took_keyboard: false,
                 away_until: None,
                 refused: None,
+                first: Default::default(),
             })
         }
     }
@@ -264,6 +266,23 @@ impl TextFields {
             let before = self.refused.map_or(0, |(times, _)| times);
             (before + 1, Instant::now())
         });
+        self.keyboard_changed(self.took_keyboard);
+    }
+
+    fn keyboard_changed(&mut self, focused: bool) {
+        // SAFETY: the edited field is a live UITextField on the main thread.
+        let masked: bool = unsafe { msg_send![self.edited(), isSecureTextEntry] };
+        self.first.focus(focused, masked);
+        // A switch or a successful retry may already have text and a selection.
+        if focused && masked {
+            // SAFETY: text returns an NSString or nil.
+            let text: Option<Retained<NSString>> = unsafe { msg_send![self.edited(), text] };
+            if let Some(text) = text.filter(|text| !text.is_empty()) {
+                let selection = self.selection();
+                self.restore(false, &text);
+                self.select(selection);
+            }
+        }
     }
 
     /// Whether the partner has the keyboard, which only the platform gives it.
@@ -291,6 +310,7 @@ impl TextFields {
     /// UIKit may refuse; `holds_keyboard` tells.
     pub fn blur(&mut self) {
         self.took_keyboard = false;
+        self.first = Default::default();
         self.refused = None;
         // SAFETY: live views on the main thread.
         unsafe {
@@ -356,6 +376,7 @@ impl TextFields {
         if text.isEqualToString(&self.last[i]) {
             return None;
         }
+        self.first.changed(partner);
         self.read = text.to_string();
         self.last[i] = text;
         Some(&self.read)
@@ -365,11 +386,23 @@ impl TextFields {
     pub fn write(&mut self, partner: bool, text: &str) {
         let i = self.index(partner);
         let text = NSString::from_str(text);
-        // SAFETY: a live UITextField on the main thread.
-        unsafe {
-            let _: () = msg_send![&*self.fields[i], setText: &*text];
-        }
+        self.restore(partner, &text);
         self.last[i] = text;
+    }
+
+    fn restore(&self, partner: bool, text: &NSString) {
+        let field = &*self.fields[self.index(partner)];
+        // SAFETY: UITextField implements UIKeyInput. Both calls run on the main thread.
+        unsafe {
+            if self.first.insert(partner, text.is_empty()) {
+                // Use the first insertion to restore the value, so the next key appends
+                // or replaces just the selected range.
+                let _: () = msg_send![field, setText: &*NSString::new()];
+                let _: () = msg_send![field, insertText: text];
+            } else {
+                let _: () = msg_send![field, setText: text];
+            }
+        }
     }
 
     /// The edited field's selection as UTF-16 offsets, start then end.
@@ -464,7 +497,11 @@ impl TextFields {
             return false;
         }
         // The keyboard may also come up after `focus` was told no.
-        std::mem::replace(&mut self.took_keyboard, has_it) && !has_it
+        let had_it = std::mem::replace(&mut self.took_keyboard, has_it);
+        if has_it && !had_it {
+            self.keyboard_changed(true);
+        }
+        had_it && !has_it
     }
 
     /// Whether the app is inactive or something is presented over the game.
