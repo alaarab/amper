@@ -30,6 +30,7 @@ log.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
 web-time.workspace = true
+ruzstd.workspace = true
 
 [features]
 webgpu = ["amper_render/webgpu"]

@@ -6,7 +6,11 @@ use amper_render::{
     wgpu::{Limits, Queue, Texture},
 };
 use glam::Vec2;
-use std::{cell::Cell, time::Duration};
+use ruzstd::{
+    decoding::StreamingDecoder,
+    encoding::{CompressionLevel, compress_to_vec},
+};
+use std::{borrow::Cow, cell::Cell, io::Read, time::Duration};
 use web_time::Instant;
 
 pub(super) const IMAGE_SIDE: u32 = 2048;
@@ -36,6 +40,8 @@ const TIDY: u64 = 64;
 /// What pictures that can wait may load in one frame. One strip always loads.
 const STEP_BYTES: usize = 1 << 20;
 const STEP_TIME: Duration = Duration::from_millis(2);
+/// Bytes of the kept pixels that are compressed in a frame with nothing else to load.
+const PACK_BYTES: usize = 32 << 10;
 /// Ends the name under which a picture's preview is kept.
 const PREVIEW: char = '\0';
 
@@ -113,8 +119,12 @@ struct Image {
     on_card: bool,
     /// Where the texture still has it after the sheet was packed anew.
     moved: Option<ImageRegion>,
-    /// With gutter. Empty when there is a `source`.
+    /// With gutter. Empty when there is a `source` or all of it is in `packed`.
     pixels: Vec<u8>,
+    /// The same bytes, each `PACK_BYTES` compressed on their own.
+    packed: Vec<Vec<u8>>,
+    /// The frame that registered it.
+    since: u64,
     dirty: bool,
     source: Option<Source>,
     /// Rows to upload, with gutter, and how far below the region's gutter they start.
@@ -174,6 +184,33 @@ impl Image {
         self.dirty = true;
     }
 
+    /// Compresses the next piece of pixels that only wait for a lost sheet. Returns false if there
+    /// is nothing to do, as for a picture that changes often.
+    fn pack(&mut self, now: u64) -> bool {
+        if self.pixels.len() < PACK_BYTES || self.dirty || now - self.since < RECENT {
+            return false;
+        }
+        let Some(piece) = self.pixels.chunks(PACK_BYTES).nth(self.packed.len()) else {
+            self.pixels = Vec::new();
+            return true;
+        };
+        let packed = compress_to_vec(piece, CompressionLevel::Fastest);
+        self.packed.push(packed);
+        true
+    }
+
+    /// Its kept pixels, with gutter.
+    fn kept(&self) -> Result<Cow<'_, [u8]>, Error> {
+        if !self.pixels.is_empty() {
+            return Ok(Cow::Borrowed(&self.pixels));
+        }
+        let mut pixels = Vec::with_capacity(((self.size[0] + 2) * (self.size[1] + 2) * 4) as usize);
+        for piece in &self.packed {
+            StreamingDecoder::new(piece.as_slice())?.read_to_end(&mut pixels)?;
+        }
+        Ok(Cow::Owned(pixels))
+    }
+
     fn is_on_demand(&self) -> bool {
         self.source.as_ref().is_some_and(|source| source.on_demand)
     }
@@ -188,6 +225,7 @@ impl Image {
         self.ready = false;
         self.on_card = false;
         self.moved = None;
+        self.dirty = false;
         self.halved = 0;
         self.pending.clear();
         if let Some(source) = &mut self.source {
@@ -201,7 +239,8 @@ impl Image {
         let [w, h] = self.size;
         let Some(source) = &self.source else {
             let stride = w as usize * 4 + 8;
-            let rows = self.pixels.chunks_exact(stride).skip(1).take(h as usize);
+            let kept = self.kept()?;
+            let rows = kept.chunks_exact(stride).skip(1).take(h as usize);
             return Ok(Some(
                 rows.flat_map(|row| &row[4..stride - 4]).copied().collect(),
             ));
@@ -248,7 +287,11 @@ impl Image {
     /// source does not have it.
     fn fill(&mut self) -> Result<bool, Error> {
         if self.source.is_none() && self.halved == 0 {
-            self.dirty = true;
+            if self.pixels.is_empty() {
+                self.pending = vec![(0, self.kept()?.into_owned())];
+            } else {
+                self.dirty = true;
+            }
             self.ready = true;
         } else if self.source.is_some() && self.halved == 0 {
             while !self.ready {
@@ -431,7 +474,8 @@ impl Images {
                 .iter()
                 .map(|(name, image)| {
                     let pending = image.pending.iter().map(|(_, rows)| rows.capacity());
-                    name.capacity() + image.pixels.capacity() + pending.sum::<usize>()
+                    let packed = image.packed.iter().map(Vec::capacity);
+                    name.capacity() + image.pixels.capacity() + pending.chain(packed).sum::<usize>()
                 })
                 .sum::<usize>()
     }
@@ -733,6 +777,10 @@ impl Images {
         }
         self.busy = (self.names.values())
             .any(|image| image.asked || image.halved > 0 && image.used.get() == self.frame);
+        if !self.busy && !self.dirty {
+            let now = self.frame;
+            let _ = self.names.values_mut().any(|image| image.pack(now));
+        }
     }
 
     /// Where pictures the texture holds have moved to, as pairs of old and new places.
@@ -832,6 +880,8 @@ impl Images {
             on_card,
             moved,
             pixels,
+            packed: Vec::new(),
+            since: self.frame,
             dirty: false,
             source: None,
             pending: Vec::new(),
@@ -866,6 +916,8 @@ impl Images {
             image.region = allocate(&mut self.pages, self.page_limit, w, h);
         }
         image.ready = image.region.is_some();
+        // Without room there is nothing to upload to, until it is drawn.
+        image.dirty &= image.ready;
         self.dirty = true;
     }
 
@@ -1244,6 +1296,10 @@ impl Images {
 
     pub(crate) fn is_ready(&self, name: &str) -> bool {
         self.names[name].ready
+    }
+
+    pub(crate) fn is_packed(&self, name: &str) -> bool {
+        self.names[name].pixels.is_empty() && !self.names[name].packed.is_empty()
     }
 
     pub(crate) fn limit_pages(&mut self, pages: u32) {
@@ -1661,6 +1717,70 @@ mod tests {
         assert!(on_sheet(&frame(&mut images, &["second"])));
         assert!(!on_sheet(&frame(&mut images, &["broken"])));
         Ok(())
+    }
+
+    #[test]
+    fn kept_pixels_are_compressed_when_idle_and_come_back_whole() -> Result<(), Error> {
+        let mut images = Images::default();
+        let size = [300, 200];
+        let rgba: Vec<u8> = (0..300 * 200 * 4u32).map(|i| (i / 40) as u8).collect();
+        images.register("a", size, &rgba)?;
+        images.register("busy", size, &rgba)?;
+        let raw = images.cpu_bytes();
+        images.dirty = false;
+        images
+            .names
+            .values_mut()
+            .for_each(|image| image.dirty = false);
+        for _ in 0..RECENT + 20 {
+            frame(&mut images, &["a"]);
+            // As a film does.
+            images.names.get_mut("busy").unwrap().since = images.frame;
+        }
+        assert!(images.names["a"].pixels.is_empty());
+        assert!(!images.names["busy"].pixels.is_empty());
+        assert!(images.cpu_bytes() < raw * 2 / 3);
+        assert_eq!(images.names["a"].read()?.unwrap(), rgba);
+        assert_eq!(*images.names["a"].kept()?, images.names["busy"].pixels);
+        images.register("a", size, &rgba)?;
+        assert!(images.names["a"].packed.is_empty());
+
+        // One that found no room waits compressed too, and is drawn from there.
+        images.limit_pages(1);
+        images.register("full", [2046, 2046], &solid([2046, 2046], 9))?;
+        for image in images.names.values_mut() {
+            image.dirty = false;
+        }
+        images.dirty = false;
+        assert!(!images.is_ready("full"));
+        for _ in 0..RECENT + 700 {
+            frame(&mut images, &[]);
+        }
+        assert!(images.is_packed("full"));
+        frame(&mut images, &["full"]);
+        assert!(images.is_ready("full") && !images.is_ready("a"));
+        let [(_, texels)] = &images.names["full"].pending[..] else {
+            panic!("one upload");
+        };
+        assert_eq!(*texels, solid([2048, 2048], 9));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "prints times"]
+    fn time_to_compress_kept_pixels() {
+        let soft: Vec<u8> = (0..PACK_BYTES as u32)
+            .map(|i| ((i / 4 % 512) / 9 + i % 4 * 40 + (i * 7919 >> 9) % 3) as u8)
+            .collect();
+        let start = Instant::now();
+        let mut size = 0;
+        for _ in 0..200 {
+            size = compress_to_vec(soft.as_slice(), CompressionLevel::Fastest).len();
+        }
+        println!(
+            "{:?} a piece, {size} of {PACK_BYTES}",
+            start.elapsed() / 200
+        );
     }
 
     #[test]

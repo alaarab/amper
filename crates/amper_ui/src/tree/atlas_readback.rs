@@ -375,8 +375,26 @@ fn pattern([w, h]: [u32; 2], seed: u32) -> Vec<u8> {
 #[test]
 fn pictures_on_demand_show_their_own_texels_through_eviction_packing_and_a_lost_renderer() {
     let instance = w::Instance::default();
-    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
-    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+    pictures_on_demand(ready(instance.request_adapter(&Default::default())).unwrap());
+    // WebGL2 takes the same way through wgpu as OpenGL, where this computer has it.
+    let instance = w::Instance::new(w::InstanceDescriptor {
+        backends: w::Backends::GL,
+        ..w::InstanceDescriptor::new_without_display_handle()
+    });
+    match ready(instance.request_adapter(&Default::default())) {
+        Ok(adapter) => pictures_on_demand(adapter),
+        Err(error) => println!("skipped OpenGL: {error}"),
+    }
+}
+
+fn pictures_on_demand(adapter: w::Adapter) {
+    println!("{:?}", adapter.get_info());
+    let limits = adapter.limits();
+    let (device, queue) = ready(adapter.request_device(&w::DeviceDescriptor {
+        required_limits: limits,
+        ..Default::default()
+    }))
+    .unwrap();
     let gpu = GpuCx::new(&device, &queue);
     let mut ui = Ui::default();
     ui.set_target_format(w::TextureFormat::Rgba8Unorm);
@@ -447,8 +465,17 @@ fn pictures_on_demand_show_their_own_texels_through_eviction_packing_and_a_lost_
     }
     check(&mut ui, "kept", 40);
 
+    // By now the pixels of the ordinary picture are compressed, and it comes back from them.
+    for _ in 0..80 {
+        show(&mut ui, "kept");
+    }
+    assert!(ui.images.is_packed("kept"));
+
     // The device is lost between two frames, and once between composing and drawing.
     ui.renderer = None;
+    ui.compose([128, 128], Mat4::IDENTITY);
+    assert!(!ui.images.is_ready("p0"), "it can wait");
+    assert!(ui.images.is_ready("kept"));
     check(&mut ui, "p2", 2);
     check(&mut ui, "kept", 40);
     ui.renderer = None;

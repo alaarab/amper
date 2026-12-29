@@ -7,6 +7,20 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Added
+
+- `Ui::register_image_on_demand` names an interface picture without loading it.
+  It loads when it is drawn, strip by strip behind a small preview, and leaves
+  memory again when it is not drawn for a while. `Ui::prefetch_image` loads it
+  ahead.
+
+### Changed
+
+- A full interface image sheet no longer fails with "UI image atlas is full".
+  Images that are not drawn make room and return when they are drawn again.
+- The engine compresses its copy of the pixels given to `Ui::register_image`
+  while nothing else is loading.
+
 ## [0.3.32]
 
 ### Fixed
