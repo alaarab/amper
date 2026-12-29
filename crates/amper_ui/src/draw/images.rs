@@ -135,6 +135,7 @@ struct Load {
     next: u32,
     /// Rows read that do not make up a whole row at the smaller size yet.
     carry: Vec<u8>,
+    /// With gutter.
     gathered: Vec<u8>,
     /// Rows done, at the size it gets.
     row: u32,
@@ -185,6 +186,8 @@ struct Image {
     asked: bool,
     /// Until this frame there is no use in looking for room, or for more room, again.
     stuck: u64,
+    /// Only the search ahead of a draw found no room. A draw may take more.
+    ahead: bool,
     /// Until this frame a source that failed is left alone.
     failed: u64,
     /// How often `prefetch` was called since the upload with this number.
@@ -192,13 +195,14 @@ struct Image {
 }
 
 /// Rows with a gutter at the sides, and one above and below where the picture ends there. The gutter
-/// repeats the edge texels for linear filtering.
+/// repeats the edge texels for linear filtering. They go to the end of `out`.
 fn with_gutter(rgba: &[u8], width: u32, above: bool, below: bool, out: &mut Vec<u8>) {
     let row_bytes = width as usize * 4;
     let rows = rgba.len() / row_bytes;
     let lines = usize::from(above) + rows + usize::from(below);
-    out.resize((row_bytes + 8) * lines, 0);
-    for (line, dest) in out.chunks_exact_mut(row_bytes + 8).enumerate() {
+    let start = out.len();
+    out.resize(start + (row_bytes + 8) * lines, 0);
+    for (line, dest) in out[start..].chunks_exact_mut(row_bytes + 8).enumerate() {
         let row = line.saturating_sub(usize::from(above)).min(rows - 1);
         let source = &rgba[row * row_bytes..][..row_bytes];
         dest[..4].copy_from_slice(&source[..4]);
@@ -238,6 +242,7 @@ enum Step {
 
 impl Image {
     fn write(&mut self, rgba: &[u8]) {
+        self.pixels.clear();
         with_gutter(rgba, self.size[0], true, true, &mut self.pixels);
         self.dirty = true;
     }
@@ -298,6 +303,7 @@ impl Image {
         self.shown = None;
         self.load = None;
         self.dirty = false;
+        self.stuck = 0;
         self.pending.clear();
         if self.source.is_some() {
             self.pixels = Vec::new();
@@ -367,7 +373,10 @@ impl Image {
         let count = (rows.len() / (w as usize * 4)) as u32;
         match load.place {
             _ if count == 0 => {}
-            None => load.gathered.append(&mut rows),
+            None => {
+                let (above, below) = (load.row == 0, load.row + count == height);
+                with_gutter(&rows, w, above, below, &mut load.gathered);
+            }
             Some(Place { region, .. }) => {
                 let mut texels = Vec::new();
                 let (above, below) = (load.row == 0, load.row + count == height);
@@ -835,6 +844,7 @@ impl Images {
         image.load = load;
         if image.load.is_none() {
             image.stuck = self.frame + TIDY;
+            image.ahead = !drawn;
             image.asked = false;
         }
         image.load.is_some()
@@ -876,18 +886,18 @@ impl Images {
             let region = self.carry_out(plan);
             place = Some(Place::new(region, 0));
             let image = &mut self.names[index];
-            let mut texels = Vec::new();
-            with_gutter(&load.gathered, image.size[0], true, true, &mut texels);
             image.shown = None;
             image.pending = vec![Rows {
                 region,
                 top: 0,
-                texels,
+                texels: load.gathered,
             }];
         }
         let image = &mut self.names[index];
         image.asked = false;
+        // Time to look for more room again.
         image.stuck = self.frame + TIDY;
+        image.ahead = false;
         if let Some(place) = place
             && let Some(old) = image.shown.replace(place)
         {
@@ -920,6 +930,10 @@ impl Images {
         let mut bytes = 0;
         for (_, index) in asked {
             if self.names[index].load.is_none() && !self.start(index) {
+                // Looking for room takes time as well.
+                if start.elapsed() >= STEP_TIME {
+                    return;
+                }
                 continue;
             }
             while self.names[index].load.is_some() {
@@ -935,7 +949,8 @@ impl Images {
     }
 
     /// Loads what the composed frame draws and what was asked for, and points the quads of pictures
-    /// that were not on the sheet at their place, or at their preview.
+    /// that were not on the sheet at their place, or at their preview. Once for each composed frame:
+    /// a picture that grows in a second upload would leave quads at its old place.
     pub(super) fn settle(&mut self, paint: &mut Paint) {
         self.uploads += 1;
         let now = self.frame;
@@ -947,7 +962,9 @@ impl Images {
         for index in wanted {
             let (name, image) = self.names.get_index(index).unwrap();
             let mut shown = index;
-            let can = now >= image.failed && now >= image.stuck;
+            let can = image.full().is_none()
+                && now >= image.failed
+                && (now >= image.stuck || image.ahead);
             if image.shown.is_some() {
                 self.names[index].asked |= can;
             } else if let Some(preview) = self.names.get_index_of(&format!("{name}{PREVIEW}")) {
@@ -1049,13 +1066,25 @@ impl Images {
                 image.dirty = true;
                 continue;
             }
-            // Read it into the same region.
+            // Read it into the same region. The full picture may have started to load in this frame.
+            let growing = image.load.take();
             image.shown = None;
             image.load = Some(Load::new(Some(Place::new(place.region, place.halved))));
             while self.names[index].load.is_some() {
                 if self.step(index).is_none() {
                     break;
                 }
+            }
+            let Some(growing) = growing else {
+                continue;
+            };
+            let image = &mut self.names[index];
+            image.asked = true;
+            if image.load.is_none() {
+                image.load = Some(growing);
+            } else if let Some(place) = growing.place {
+                image.pending.retain(|rows| rows.region != place.region);
+                release(&mut self.pages, place.region);
             }
         }
     }
@@ -1093,6 +1122,7 @@ impl Images {
             wanted: Cell::new(false),
             asked: false,
             stuck: 0,
+            ahead: false,
             failed: 0,
             waited: (0, 0),
         };
@@ -2157,6 +2187,153 @@ mod tests {
         images.register("a", [8, 8], &solid([8, 8], 8))?;
         images.settle(&mut paint);
         assert!(on_sheet(&paint));
+        Ok(())
+    }
+
+    /// The books of the sheet agree with the places: none overlap, and rows go to a place.
+    fn check_books(images: &Images) {
+        let places: Vec<_> = images.names.values().flat_map(Image::places).collect();
+        for (page, atlas) in images.pages.iter().enumerate() {
+            let on = places.iter().filter(|p| p.region.page == page as u32);
+            assert_eq!(atlas.live, on.count(), "page {page}");
+        }
+        let areas = places.iter().map(|p| (p.region.page, p.region.blit));
+        let mut areas: Vec<_> = areas
+            .map(|(page, blit)| (page, blit.with_gutter()))
+            .collect();
+        for (page, atlas) in images.pages.iter().enumerate() {
+            areas.extend(atlas.free.iter().map(|&free| (page as u32, free)));
+        }
+        for (i, (page, a)) in areas.iter().enumerate() {
+            assert!(a.x + a.w <= IMAGE_SIDE && a.y + a.h <= IMAGE_SIDE);
+            for (other, b) in &areas[..i] {
+                let apart =
+                    a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+                assert!(page != other || apart, "{a:?} {b:?}");
+            }
+        }
+        for image in images.names.values() {
+            for rows in &image.pending {
+                assert!(image.places().any(|place| place.region == rows.region));
+            }
+        }
+        assert!(fits(images));
+    }
+
+    #[test]
+    fn the_books_agree_whatever_a_game_does() -> Result<(), Error> {
+        for seed in 1..=4u32 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9);
+            let mut random = move |below: u32| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state % below
+            };
+            let mut images = Images::default();
+            images.limit_pages(1);
+            let works = Rc::new(Cell::new(0));
+            for _ in 0..100 {
+                let name = format!("p{}", random(9));
+                let size = [400 + random(1600), 1 + random(500)];
+                match random(12) {
+                    0 | 1 => images.register(&name, size, &solid(size, 5))?,
+                    2 => images.register_from(&name, size, move || Ok(solid(size, 6)))?,
+                    3 | 4 => {
+                        let works = works.clone();
+                        let source = move |strip: u32| match works.get() {
+                            0 => Err("gone".into()),
+                            1 => Ok(None),
+                            _ => Ok(Some(solid([size[0], 200.min(size[1] - strip * 200)], 7))),
+                        };
+                        let mut picture = OnDemandImage::in_strips(size, 200, source);
+                        if random(2) == 0 {
+                            picture = picture.preview([4, 4], solid([4, 4], 7));
+                        }
+                        images.register_on_demand(&name, picture)?;
+                    }
+                    5 => _ = images.unregister(&name),
+                    6 => _ = images.prefetch(&name),
+                    7 => works.set(random(6)),
+                    // Time goes by.
+                    8 => images.frame += u64::from(random(2) * 700),
+                    _ => {}
+                }
+                let names: Vec<_> = (0..random(5)).map(|_| format!("p{}", random(9))).collect();
+                frame(
+                    &mut images,
+                    &names.iter().map(String::as_str).collect::<Vec<_>>(),
+                );
+                check_books(&images);
+                if random(8) == 0 {
+                    images.restore();
+                    check_books(&images);
+                }
+                images.take_moves();
+                sent(&mut images);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_picture_that_starts_to_grow_survives_a_new_renderer() -> Result<(), Error> {
+        let mut images = Images::default();
+        images.limit_pages(2);
+        for (name, size) in [
+            ("a", [2046, 2046]),
+            ("c", [2046, 1500]),
+            ("b", [2046, 1000]),
+        ] {
+            images.register(name, size, &solid(size, 9))?;
+        }
+        frame(&mut images, &["a", "c", "b"]);
+        sent(&mut images);
+        assert_eq!(images.names["b"].shown.unwrap().halved, 1);
+        images.frame += 80;
+        images.begin(true);
+        let rect = Rect::new(Vec2::ZERO, Vec2::splat(64.0));
+        let mut paint = Paint {
+            clip: rect,
+            ..Paint::default()
+        };
+        for name in ["c", "b"] {
+            images.draw(name, rect, ImageFill::default(), [1.0; 4], &mut paint);
+        }
+        images.settle(&mut paint);
+        assert!(images.names["b"].load.is_some());
+        images.restore();
+        check_books(&images);
+        assert!(images.is_ready("b") && images.names["b"].load.is_some());
+        for _ in 0..40 {
+            sent(&mut images);
+            frame(&mut images, &["c", "b"]);
+            check_books(&images);
+        }
+        assert_eq!(images.names["b"].shown.unwrap().halved, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_picture_comes_back_at_once_when_there_is_room() -> Result<(), Error> {
+        let size = [2000, 1900];
+        let picture = || {
+            OnDemandImage::new(size, move || Ok(solid(size, 9))).preview([8, 8], solid([8, 8], 9))
+        };
+        let mut images = Images::default();
+        images.limit_pages(1);
+        images.register_on_demand("a", picture())?;
+        images.register_on_demand("b", picture())?;
+        for name in ["a", "b", "a"] {
+            frame(&mut images, &[name]);
+            assert!(images.is_ready(name));
+        }
+        // Loading ahead takes nothing from pictures drawn lately. Drawing does.
+        images.prefetch("b");
+        frame(&mut images, &["a"]);
+        assert!(images.prefetch("b") && !images.is_ready("b"));
+        frame(&mut images, &["b"]);
+        assert!(images.is_ready("b"));
         Ok(())
     }
 
