@@ -1,4 +1,7 @@
 pub mod locale;
+mod overflow;
+#[cfg(feature = "dev")]
+pub(crate) mod report;
 mod rich;
 use crate::{
     LabelEffects, Rgba,
@@ -114,6 +117,8 @@ impl Page {
 
 struct MissingGlyph {
     size: [u32; 2],
+    face_size: [u32; 2],
+    offset: Vec2,
     requested: u64,
 }
 
@@ -136,6 +141,11 @@ struct Atlas {
     missing: IdMap<(CacheKey, u32), MissingGlyph, rustc_hash::FxBuildHasher>,
     /// The size of the last area that found no room.
     refused: [u32; 2],
+    face_size: [u32; 2],
+    offset: Vec2,
+    overflow: overflow::Overflow,
+    #[cfg(feature = "dev")]
+    requests: Option<Box<report::Requests>>,
     /// Set while glyphs are prepared that no text shows yet: they take only spare room.
     preparing: bool,
     /// A prepared glyph found no spare room.
@@ -143,6 +153,10 @@ struct Atlas {
 }
 
 impl Atlas {
+    fn all_pages(&self) -> impl Iterator<Item = &Page> {
+        self.pages.iter().chain([&self.overflow.page])
+    }
+
     fn reset_page(&mut self, i: usize) {
         self.pages[i].reset();
         self.generation = self.generation.wrapping_add(1);
@@ -166,16 +180,36 @@ impl Atlas {
         self.reset_page(i);
     }
 
+    fn tracking_tiles(&self) -> bool {
+        #[cfg(feature = "dev")]
+        if self.requests.is_some() {
+            return true;
+        }
+        self.crowded != 0
+    }
+
+    fn record_size(&mut self, _glyph: (CacheKey, u32), _size: [u32; 2]) {
+        #[cfg(feature = "dev")]
+        if !self.preparing
+            && let Some(requests) = &mut self.requests
+        {
+            requests.sizes.insert(_glyph, _size);
+        }
+    }
+
     fn note_tile(&mut self, glyph: (CacheKey, u32), tile: Tile) {
-        if self.crowded != 0 {
+        if self.tracking_tiles() {
             // Colour and distance fields stack their planes with two rows between them.
             let height = if tile.channels == 1 {
                 tile.region.h
             } else {
                 (tile.region.h + 2) * u32::from(tile.channels)
             };
-            self.visible
-                .insert(glyph, (tile.region.w + 2) * (height + 2));
+            self.record_size(glyph, [tile.region.w, height]);
+            if self.crowded != 0 {
+                self.visible
+                    .insert(glyph, (tile.region.w + 2) * (height + 2));
+            }
         }
     }
 
@@ -234,6 +268,7 @@ impl Atlas {
             || self.pages[..self.pages.len() - 1]
                 .iter()
                 .any(|page| page.shelf.fits(width, height, GLYPH_SIDE));
+        self.record_size(*glyph, [width, height]);
         self.retry_next_frame |= !room;
         !room
     }
@@ -241,15 +276,23 @@ impl Atlas {
     /// Keeps the tile of a glyph, or its size if it found no room. One that is larger than a page
     /// never finds any.
     fn keep(&mut self, glyph: (CacheKey, u32), tile: Option<Tile>) -> Option<Tile> {
+        if tile.is_none() {
+            self.record_size(glyph, self.refused);
+        }
         if let Some(placed) = tile {
             self.missing.swap_remove(&glyph);
             self.glyphs.insert(glyph, tile);
             self.note_tile(glyph, placed);
-        } else if self.refused.iter().all(|&side| side <= GLYPH_SIDE - 2) {
+        } else if glyph.1 == 0 || self.refused.iter().all(|&side| side <= GLYPH_SIDE - 2) {
+            // Even a colour glyph whose stacked planes exceed a page can
+            // draw from a single coverage mask.
+            self.retry_next_frame |= !self.preparing;
             self.missing.insert(
                 glyph,
                 MissingGlyph {
                     size: self.refused,
+                    face_size: self.face_size,
+                    offset: self.offset,
                     requested: self.frame,
                 },
             );
@@ -266,6 +309,8 @@ impl Atlas {
         sdf: bool,
     ) -> Option<Tile> {
         self.refused = [width, height];
+        self.face_size = self.refused;
+        self.offset = offset;
         if width == 0 || height == 0 || width > GLYPH_SIDE - 2 || height > GLYPH_SIDE - 2 {
             return None;
         }
@@ -319,14 +364,16 @@ impl Atlas {
                 packed[j * stride as usize + i] = v;
             }
         }
-        let mut tile = self.add(w, (h + 2) * u32::from(channels), offset, &packed, false)?;
+        let placed = self.add(w, (h + 2) * u32::from(channels), offset, &packed, false);
+        self.face_size = [w, h];
+        let mut tile = placed?;
         tile.region.h = h;
         tile.channels = channels;
         Some(tile)
     }
 
     fn take_uploads(&mut self, renderer: &Renderer, queue: &Queue, new: bool) {
-        for page in &mut self.pages {
+        for page in self.pages.iter_mut().chain([&mut self.overflow.page]) {
             let dirty = page.dirty.take();
             let region = if new { page.bounds() } else { dirty };
             if let Some(region) = region {
@@ -790,8 +837,7 @@ fn fallback_spans<'a, 't>(
 impl Text {
     pub(crate) fn atlas_height(&self) -> u32 {
         self.atlas
-            .pages
-            .iter()
+            .all_pages()
             .map(|page| page.shelf.resident_height())
             .max()
             .unwrap()
@@ -804,7 +850,7 @@ impl Text {
     #[cfg(feature = "dev")]
     pub(crate) fn occupied(&self) -> Vec<[u32; 2]> {
         let mut bounds = vec![[0; 2]; self.atlas.layers as usize];
-        for page in &self.atlas.pages {
+        for page in self.atlas.all_pages() {
             if let Some(layer) = page.layer {
                 bounds[layer as usize] = page.shelf.occupied();
             }
@@ -831,6 +877,7 @@ impl Text {
             + map_entry_bytes(&self.atlas.glyphs)
             + map_entry_bytes(&self.atlas.missing)
             + map_entry_bytes(&self.atlas.visible)
+            + self.atlas.overflow.cpu_bytes()
     }
 
     pub(crate) fn cpu_font_bytes(&self) -> usize {
@@ -1730,7 +1777,7 @@ impl Text {
                     page.used = self.atlas.frame;
                 }
             }
-            if self.atlas.crowded != 0 {
+            if self.atlas.tracking_tiles() {
                 for glyph in &run.glyphs {
                     if let Some(tile) = glyph.tile {
                         let cache = if tile.channels == 3 {
@@ -1770,9 +1817,14 @@ impl Text {
     ) {
         self.resolve(run, self.field_em());
         for glyph in &run.glyphs {
-            if let Some(tile) = glyph.tile {
-                draw_tile(paint, tile, origin + glyph.at * scale, scale, colour, false);
-            }
+            self.draw_face(
+                paint,
+                glyph.key,
+                glyph.tile,
+                origin + glyph.at * scale,
+                scale,
+                colour,
+            );
         }
     }
 
@@ -1793,12 +1845,12 @@ impl Text {
             let mut first = f32::INFINITY;
             let mut last = f32::NEG_INFINITY;
             for glyph in line {
-                if let Some(tile) = glyph.tile {
-                    let at = origin + glyph.at * scale;
-                    let y = at.y + tile.offset.y * scale;
-                    first = first.min(y + 0.5 * scale);
-                    last = last.max(y + (tile.region.h as f32 - 0.5) * scale);
-                    draw_tile(paint, tile, at, scale, colour, false);
+                let at = origin + glyph.at * scale;
+                if let Some([top, bottom]) =
+                    self.draw_face(paint, glyph.key, glyph.tile, at, scale, colour)
+                {
+                    first = first.min(top);
+                    last = last.max(bottom);
                 }
             }
             for quad in &mut paint.instances[start..] {
@@ -1898,14 +1950,21 @@ impl Text {
                     draw_tile(paint, tile, at, motion, colour, false);
                 } else if let Some(tile) = self.tile_with_field(glyph.key, spread) {
                     draw_glyph(paint, tile, at, motion, colour, Some(edge));
-                } else if face && let Some(tile) = self.tile(glyph.key) {
-                    draw_tile(paint, tile, at, motion, colour, false);
+                } else if face {
+                    let tile = self.tile(glyph.key);
+                    self.draw_face(paint, glyph.key, tile, at, motion, colour);
                 }
             }
         }
     }
 
     pub(crate) fn prepare_number_font(&mut self, family: &str) {
+        #[cfg(feature = "dev")]
+        if self.revision != 0
+            && let Some(requests) = &mut self.atlas.requests
+        {
+            requests.numbers = true;
+        }
         if self.revision == 0 || self.sdf_family.as_deref() == Some(family) {
             return;
         }
@@ -2421,6 +2480,89 @@ mod tests {
             }
             let tile = atlas.add(side, side, Vec2::ZERO, &pixels, false);
             atlas.keep(cache, tile).is_some()
+        }
+    }
+
+    #[test]
+    fn letters_draw_from_real_masks_even_when_no_cache_page_can_be_spared() {
+        let mut text = inter();
+        let mut run = letter(&mut text, "AB");
+        let mut paint = Paint {
+            clip: Rect::new(Vec2::ZERO, Vec2::splat(300.)),
+            ..Paint::default()
+        };
+        let mut draw = |text: &mut Text| {
+            paint.clear();
+            text.draw(&mut run, Vec2::ZERO, 1., [1.; 4], &mut paint);
+            text.finish_faces(&mut paint);
+            let mut pages = vec![&[][..]; text.atlas_layers() as usize];
+            for page in text.atlas.all_pages() {
+                if let Some(layer) = page.layer {
+                    pages[layer as usize] = &page.pixels;
+                }
+            }
+            paint
+                .instances
+                .iter()
+                .map(|q| q.glyph_pixels(&pages))
+                .collect::<Vec<_>>()
+        };
+        let mut normal = inter();
+        normal.begin();
+        let expected = draw(&mut normal);
+        assert_eq!(expected.len(), 2);
+        assert_ne!(expected[0], expected[1]);
+        for frame in 0..=CROWDED_PAUSE {
+            text.begin();
+            fill_coverage_pages(&mut text.atlas);
+            assert_eq!(draw(&mut text), expected, "frame {frame}");
+            let dirty = text.atlas.overflow.page.dirty.take();
+            assert_eq!(dirty.is_some(), frame == 0);
+        }
+        text.begin();
+        assert_eq!(draw(&mut text), expected);
+        assert!(text.atlas.missing.is_empty());
+    }
+
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_report_counts_refused_tiles_and_packs_their_gutters() {
+        let mut text = inter();
+        text.begin();
+        let draw = squares(&mut text);
+        text.start_report();
+        for id in 1..=49 {
+            assert_eq!(draw(&mut text.atlas, id), id <= 48);
+        }
+        let report = text.finish_report();
+        assert_eq!(report.pages, 4, "{report}");
+        assert_eq!(report.fonts[0].tiles, 49);
+        assert_eq!(
+            report.fonts[0].texels,
+            49 * u64::from(GLYPH_SIDE / 4).pow(2)
+        );
+    }
+
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_report_counts_quarter_positions_but_shares_distance_fields() {
+        let mut text = inter();
+        text.begin();
+        let mut key = letter(&mut text, "A").glyphs[0].key;
+        for em in [0, 32] {
+            text.start_report();
+            use cosmic_text::SubpixelBin::*;
+            for bin in [Zero, One, Two, Three, Zero] {
+                key.x_bin = bin;
+                let tile = text.tile_at(key, em).unwrap();
+                assert_eq!(tile.channels, if em == 0 { 1 } else { 3 });
+            }
+            let report = text.finish_report();
+            assert_eq!(
+                report.fonts[0].tiles,
+                if em == 0 { 4 } else { 1 },
+                "{report}"
+            );
         }
     }
 
