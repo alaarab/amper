@@ -197,6 +197,17 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.33
+
+To upgrade from `v0.3.32`, change all Amper tags to `v0.3.33`, including
+the `wgpu-hal` patch. No source or data changes are required.
+
+- `Ui::register_image_on_demand` loads an interface picture when it is drawn and
+  lets it leave memory when it is not. `Ui::prefetch_image` loads it ahead. Use
+  them for large sets of pictures. See [the interface](ui.md).
+- A full interface image sheet makes room instead of failing. The `source` given to
+  `Ui::register_image_from` can therefore be called again at any time.
+
 ## 0.3.32
 
 To upgrade from `v0.3.31`, change all Amper tags to `v0.3.32`, including
