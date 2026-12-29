@@ -7,6 +7,11 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- The hidden browser input clears its value when a text field closes, even
+  while another page control holds focus.
+
 ## [0.3.33]
 
 ### Added

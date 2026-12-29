@@ -998,6 +998,27 @@ mod web {
             self.shared.events.borrow_mut().clear();
             self.shared.composing.set(false);
             self.forget_tap();
+            if self.input.type_() == "password" {
+                // Keep the binding until sync can check whether to return the keyboard.
+                self.clear_value();
+            }
+        }
+
+        // Clear before changing type or handing the input to a different field. A DOM blur
+        // alone is not a field change: a password manager may still be filling this field.
+        fn clear_field(&mut self) {
+            self.clear_value();
+            self.shared.field.set(None);
+            self.focused = None;
+            self.held = false;
+        }
+
+        fn clear_value(&mut self) {
+            self.input.set_value("");
+            self.shared.composing.set(false);
+            self.batch = Default::default();
+            self.mirror.clear();
+            self.selection = (u32::MAX, u32::MAX);
         }
 
         /// Drops what a finger set the element up for, so the next `sync` sets it up again for the
@@ -1005,10 +1026,7 @@ mod web {
         fn forget_tap(&mut self) {
             if self.shared.tapped.take().is_some() {
                 self.shared.ahead.borrow_mut().clear();
-                self.shared.field.set(None);
-                self.shared.composing.set(false);
-                self.input.set_value("");
-                self.focused = None;
+                self.clear_field();
             }
         }
 
@@ -1079,18 +1097,42 @@ mod web {
             self.drain(ui, input);
             if !self.fingers.is_empty() {
                 ui.touch_targets(&mut self.shared.targets.borrow_mut());
+                let removed = self
+                    .shared
+                    .tapped
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|field| ui.node_rect(field.node).is_none());
+                if removed {
+                    self.shared.early.set(0);
+                    self.forget_tap();
+                }
             }
 
+            // A form can reset its password without moving focus, even while
+            // another control owns the keyboard or composition delays exchange.
+            let focused = ui.editing_node();
+            let tapped = self.shared.tapped.borrow().as_ref().map(|field| field.node);
+            if tapped.is_none()
+                && focused == self.focused
+                && !self.mirror.is_empty()
+                && ui.editing_password()
+                && ui.edit_value().is_some_and(|(text, _)| text.is_empty())
+            {
+                self.clear_value();
+            }
             if self
                 .input
                 .owner_document()
                 .and_then(|d| d.active_element())
                 .is_some_and(|e| e.has_attribute("data-amper-control"))
             {
+                // Keep the control's focus, even when the form closed underneath it.
+                if self.focused.is_some() && self.focused != focused && tapped.is_none() {
+                    self.clear_field();
+                }
                 return Ok(());
             }
-            let focused = ui.editing_node();
-            let tapped = self.shared.tapped.borrow().as_ref().map(|field| field.node);
             let early = self.shared.early.get();
             if early > 0 {
                 if focused.is_some() && (tapped.is_none() || tapped == focused) {
@@ -1119,21 +1161,16 @@ mod web {
             // Again: a Tab typed ahead has moved on.
             let focused = ui.editing_node();
             if focused != self.focused {
+                self.clear_field();
                 self.focused = focused;
                 self.shared.field.set(focused);
-                self.held = false;
-                self.batch = Default::default();
                 self.input.set_attribute("data-amper-ime", "true")?;
                 self.input.set_attribute("aria-label", ui.editing_label())?;
-                self.input.set_value("");
                 self.input.set_type(if ui.editing_password() {
                     "password"
                 } else {
                     "text"
                 });
-                self.shared.composing.set(false);
-                self.mirror.clear();
-                self.selection = (u32::MAX, u32::MAX);
                 if focused.is_none() && self.has_focus() && self.shared.early.get() == 0 {
                     // Hand the keyboard back to the game.
                     self.canvas.focus()?;
@@ -1146,6 +1183,7 @@ mod web {
                 if self.held && self.keyboard_closed() {
                     // Taking the keyboard back would reopen what the player just closed.
                     ui.end_editing();
+                    self.clear_field();
                     self.shared.page_left.set(false);
                     self.shared.page_focus.set(None);
                     self.canvas.focus()?;
@@ -1241,6 +1279,7 @@ mod web {
                     .canvas
                     .remove_event_listener_with_callback(name, handler.as_ref().unchecked_ref());
             }
+            self.input.set_value("");
             self.input.remove();
         }
     }
