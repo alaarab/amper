@@ -583,3 +583,52 @@ fn an_interface_that_waits_or_is_edited_is_not_still() {
     assert!(ui.end_editing());
     assert!(still(&mut ui));
 }
+
+#[test]
+fn a_shrunken_download_leaves_its_neighbours_alone() {
+    let instance = w::Instance::default();
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&w::DeviceDescriptor {
+        required_limits: adapter.limits(),
+        ..Default::default()
+    }))
+    .unwrap();
+    let gpu = GpuCx::new(&device, &queue);
+    let mut ui = Ui::default();
+    ui.set_target_format(w::TextureFormat::Rgba8Unorm);
+    ui.images.limit_pages(1);
+    const SIZE: [u32; 2] = [100, 120];
+    ui.register_image("a", [2046, 1500], &vec![9; 2046 * 1500 * 4])
+        .unwrap();
+    ui.register_image("n", SIZE, &pattern(SIZE, 3)).unwrap();
+    let there = std::rc::Rc::new(std::cell::Cell::new(13));
+    let strips = there.clone();
+    let source = move |strip| Ok((strip < strips.get()).then(|| vec![200; 1800 * 50 * 4]));
+    let picture = crate::OnDemandImage::in_strips([1800, 700], 50, source);
+    ui.register_image_on_demand("b", picture).unwrap();
+    let show = |ui: &mut Ui, names: &[&str]| {
+        ui.compose([128, 128], Mat4::IDENTITY);
+        for name in names {
+            let rect = Rect::new(Vec2::ZERO, Vec2::new(100.0, 120.0));
+            ui.images
+                .draw(name, rect, Default::default(), [1.0; 4], &mut ui.paint);
+        }
+        ui.ui_range = 0..ui.paint.instances.len() as u32;
+        ui.images.limit_pages(1);
+        ui.upload(&gpu);
+    };
+    let scope = device.push_error_scope(w::ErrorFilter::Validation);
+    for _ in 0..5 {
+        show(&mut ui, &["a", "n", "b"]);
+    }
+    assert!(!ui.images.is_ready("b"));
+    there.set(14);
+    show(&mut ui, &["a", "n", "b"]);
+    assert!(ui.images.is_ready("b"));
+    show(&mut ui, &["a", "n"]);
+    let frame = readback(&ui, &gpu);
+    assert!(ready(scope.pop()).is_none());
+    for (y, row) in pattern(SIZE, 3).as_chunks::<400>().0.iter().enumerate() {
+        assert_eq!(frame[y * 512..][..400], row[..], "row {y}");
+    }
+}

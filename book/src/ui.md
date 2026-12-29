@@ -600,7 +600,7 @@ screen. The `preview` example renders a mesh into a target and shows it with an 
 All images share a sheet of up to eight pages of 2048 by 2048 texels, four in a browser. A page takes 16 MiB of
 graphics memory. When the sheet is full, images that are not drawn leave it, the longest unused first, and return when
 they are drawn again. If a single frame draws more than the sheet can hold, some of its images are drawn at half their
-size or less until there is room.
+size or less until there is room. The engine looks for it about once a second.
 
 ### Load pictures when they are needed
 
@@ -622,16 +622,17 @@ cx.ui.register_image_on_demand("menu/sky", image)?;
   picture loads completely in the frame that first draws it, so prefetch it.
 - `Ui::prefetch_image(name)` loads a picture ahead and returns true once there is nothing to wait for. Call it for each
   picture in every frame of a loading screen.
+- If the source fails, what is shown of the picture stays, and the engine asks again after 600 frames.
 - After the graphics device is lost, the engine asks the sources again.
 
 ### Pixels in normal memory
 
 The engine keeps a copy of the pixels given to `register_image`, for the day the graphics device is lost. It compresses
-the copy, a little in each idle frame, once the image has not changed for a second. For a picture on demand it keeps only the
+the copy, a little in each idle frame, once the image has not changed for 60 frames. Images under 8 KiB stay as they are. For a picture on demand it keeps only the
 preview. For a large picture that must always be ready use
 `Ui::register_image_from(name, size, source)`, where `source` is a function that returns the pixels. The engine
-drops its copy once the graphics card has the picture and calls `source` again when it makes a new renderer, so
-`source` must stay able to supply them.
+drops its copy once the graphics card has the picture. It calls `source` again when it makes a new renderer, or when
+the picture had to leave a full sheet and is drawn again, so `source` must stay able to supply them.
 
 The client releases replaced image and glyph atlases after submitting the frame.
 If you submit your own commands, call `ui.frame_submitted()` after submitting every draw

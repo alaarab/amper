@@ -2359,7 +2359,8 @@ impl Ui {
     /// [`register_image`](Self::register_image) for a large picture the game can supply again. `source`
     /// is called now, and the engine drops its copy of the pixels once the graphics card has them. A
     /// new renderer, as after a change of the graphics settings, calls `source` again in its first
-    /// frame. If it fails then, the picture stays empty and the log says why.
+    /// frame, and so does a frame that draws the picture after it had to leave a full sheet. If it
+    /// fails then, the picture stays empty for 600 frames and the log says why.
     ///
     /// # Errors
     /// Passes on an error of `source`, and otherwise fails as `register_image` does.
@@ -2381,8 +2382,8 @@ impl Ui {
     /// in the time a frame can spare. One without a preview loads completely in the frame that first
     /// draws it, which can hold that frame up, so prefetch it.
     ///
-    /// If its source fails, the preview stays, or nothing is drawn, and the log says why. Register the
-    /// name again to try once more.
+    /// If its source fails, the preview stays, or nothing is drawn, and the log says why. The engine
+    /// asks again after 600 frames, or at once when the name is registered again.
     ///
     /// # Errors
     /// Fails if a side is not in 1..=2046, the strips have no rows, or the preview's pixels do not
@@ -3344,7 +3345,9 @@ impl Ui {
         #[cfg(not(target_arch = "wasm32"))]
         let start = std::time::Instant::now();
         self.text.begin();
-        self.images.begin(self.renderer.is_none());
+        if !size.contains(&0) {
+            self.images.begin(self.renderer.is_none());
+        }
         self.layout(size);
         if size.contains(&0) {
             self.world_range = 0..0;

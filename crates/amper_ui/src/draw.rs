@@ -555,7 +555,7 @@ pub(crate) fn opaque([r, g, b]: [f32; 3]) -> Rgba {
     [r, g, b, 1.0]
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Shelf {
     right: u32,
     x: u32,
