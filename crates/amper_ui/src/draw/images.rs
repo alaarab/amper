@@ -920,24 +920,24 @@ impl Images {
 
     /// Loads strips of the pictures that can wait, those on screen first, until the frame has
     /// spent its share.
-    fn load_ahead(&mut self) {
+    fn load_ahead(&mut self, now: impl Fn() -> Instant) {
         let mut asked: Vec<_> = (self.names.values().enumerate())
             .filter(|(_, image)| image.asked)
             .map(|(index, image)| (std::cmp::Reverse(image.used.get()), index))
             .collect();
         asked.sort_unstable();
-        let start = Instant::now();
+        let start = now();
         let mut bytes = 0;
         for (_, index) in asked {
             if self.names[index].load.is_none() && !self.start(index) {
                 // Looking for room takes time as well.
-                if start.elapsed() >= STEP_TIME {
+                if now().duration_since(start) >= STEP_TIME {
                     return;
                 }
                 continue;
             }
             while self.names[index].load.is_some() {
-                if bytes > 0 && (bytes >= STEP_BYTES || start.elapsed() >= STEP_TIME) {
+                if bytes > 0 && (bytes >= STEP_BYTES || now().duration_since(start) >= STEP_TIME) {
                     return;
                 }
                 match self.step(index) {
@@ -952,6 +952,10 @@ impl Images {
     /// that were not on the sheet at their place, or at their preview. Once for each composed frame:
     /// a picture that grows in a second upload would leave quads at its old place.
     pub(super) fn settle(&mut self, paint: &mut Paint) {
+        self.settle_with_clock(paint, Instant::now);
+    }
+
+    fn settle_with_clock(&mut self, paint: &mut Paint, clock: impl Fn() -> Instant) {
         self.uploads += 1;
         let now = self.frame;
         let wanted: Vec<usize> = (self.names.values().enumerate())
@@ -979,7 +983,7 @@ impl Images {
             }
             places.push((index, shown));
         }
-        self.load_ahead();
+        self.load_ahead(clock);
         let mut places: Vec<_> = places
             .into_iter()
             .filter_map(|(index, shown)| {
@@ -1832,7 +1836,9 @@ mod tests {
         for name in names {
             images.draw(name, rect, ImageFill::default(), [1.; 4], &mut paint);
         }
-        images.settle(&mut paint);
+        // Simulated frames spend only the byte budget unless a test advances time.
+        let now = Instant::now();
+        images.settle_with_clock(&mut paint, || now);
         paint
     }
 
@@ -1911,6 +1917,27 @@ mod tests {
         assert_eq!((reads.get(), images.pages.len()), (4, 1));
         assert!(on_sheet(&frame(&mut images, &["a", "d"])));
         assert_eq!(reads.get(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn the_strip_budget_stops_at_the_deadline_and_restarts_each_frame() -> Result<(), Error> {
+        let mut images = Images::default();
+        let now = Rc::new(Cell::new(Instant::now()));
+        let clock = now.clone();
+        let image = OnDemandImage::in_strips([8, 4], 1, move |_| {
+            clock.set(clock.get() + STEP_TIME / 2);
+            Ok(Some(solid([8, 1], 9)))
+        });
+        images.register_on_demand("sky", image)?;
+        assert!(!images.prefetch("sky"));
+        for ready in [false, true] {
+            images.begin(false);
+            let start = now.get();
+            images.settle_with_clock(&mut Paint::default(), || now.get());
+            assert_eq!(now.get() - start, STEP_TIME);
+            assert_eq!(images.is_ready("sky"), ready);
+        }
         Ok(())
     }
 
