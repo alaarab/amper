@@ -57,6 +57,7 @@ run_one() {
       xcrun simctl launch --terminate-running-process --console-pty "$udid" "$id" \
       > "$out/$name-stdout.txt" 2>&1 < /dev/null &
     local console=$!
+    wait_started "$name" "$id" || return 1
     sleep 20
     xcrun simctl io "$udid" screenshot "$out/$name-launch.png"
     alive "$name" "$id" launch "$example"
@@ -149,6 +150,20 @@ background() {
   echo "could not open Settings to background the app" >&2
   return 1
 }
+# Wait until the app has a process. The first launch on a freshly booted simulator can take longer
+# than the pause before the first check, and an app that has not started yet is not a crash.
+wait_started() {
+  local try
+  for try in $(seq 1 120); do
+    xcrun simctl spawn "$udid" launchctl list |
+      awk -v id="$2" '$1 ~ /^[0-9]+$/ && index($0, id) { found = 1 } END { exit !found }' &&
+      { echo "$1: process after ${try} checks"; return; }
+    sleep 1
+  done
+  echo "$1 did not start" >&2
+  cat "$out/$1-stdout.txt" >&2 2>/dev/null || true
+  return 1
+}
 alive() {
   # Read the whole list: grep -q would stop early and break the pipe under pipefail.
   xcrun simctl spawn "$udid" launchctl list | grep -F "$2" >/dev/null && return
@@ -175,6 +190,6 @@ run_sim() {
   for example in "$@"; do run_one "$example"; done
 }
 export SIMCTL_CHILD_RUST_BACKTRACE=1 SIMCTL_CHILD_RUST_LOG=info
-export -f run_sim run_one intro_pass input_pass save_pass start_and_wait put_away alive background; export udid out CARGO_TARGET_DIR
+export -f run_sim run_one intro_pass input_pass save_pass start_and_wait put_away wait_started alive background; export udid out CARGO_TARGET_DIR
 ${AMPER_SIM_WRAPPER:-} bash -c 'run_sim "$@"' run_sim "${examples[@]}"
 echo "ios-sim: ${examples[*]} launched and resumed; screenshots in $out"
