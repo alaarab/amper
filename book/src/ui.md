@@ -597,10 +597,42 @@ stretches it as a nine-slice with a fixed corner size. A game can also register 
 `Ui::register_target_image`, which is how a character preview or a minimap drawn by the renderer appears inside a
 screen. The `preview` example renders a mesh into a target and shows it with an image node.
 
-The engine keeps a copy of every registered image's pixels in memory. For a large picture use
+All images share a sheet of up to eight pages of 2048 by 2048 texels, four in a browser. A page takes 16 MiB of
+graphics memory. When the sheet is full, images that are not drawn leave it, the longest unused first, and return when
+they are drawn again. If a single frame draws more than the sheet can hold, some of its images are drawn at half their
+size or less until there is room. The engine looks for it about once a second.
+
+### Load pictures when they are needed
+
+`Ui::register_image_on_demand(name, image)` names a picture without loading it. It costs nothing until it is first drawn,
+and may leave memory about 600 frames after it was last drawn:
+
+```rust,ignore
+let image = OnDemandImage::in_strips([1920, 1080], 64, move |strip| read_strip(strip))
+    .preview([32, 18], small_pixels);
+cx.ui.register_image_on_demand("menu/sky", image)?;
+```
+
+- The source supplies the picture in strips of rows, here 64, from the top. The engine reads one strip or more in a
+  frame and stops after 2 ms or 1 MiB, so a large picture does not hold up a frame. Keep the work for one strip under a
+  millisecond, for example by storing each strip as a file of its own. `OnDemandImage::new` takes a source that returns
+  the whole picture at once.
+- A source may return `None` while a download is under way. The engine asks again in a later frame.
+- The preview is a small copy that stays in memory. It is drawn, stretched, until the picture is there. Without one, the
+  picture loads completely in the frame that first draws it, so prefetch it.
+- `Ui::prefetch_image(name)` loads a picture ahead and returns true once there is nothing to wait for. Call it for each
+  picture in every frame of a loading screen.
+- If the source fails, what is shown of the picture stays, and the engine asks again after 600 frames.
+- After the graphics device is lost, the engine asks the sources again.
+
+### Pixels in normal memory
+
+The engine keeps a copy of the pixels given to `register_image`, for the day the graphics device is lost. It compresses
+the copy, a little in each idle frame, once the image has not changed for 60 frames. Images under 8 KiB stay as they are. For a picture on demand it keeps only the
+preview. For a large picture that must always be ready use
 `Ui::register_image_from(name, size, source)`, where `source` is a function that returns the pixels. The engine
-drops its copy once the graphics card has the picture and calls `source` again when it makes a new renderer, so
-`source` must stay able to supply them.
+drops its copy once the graphics card has the picture. It calls `source` again when it makes a new renderer, or when
+the picture had to leave a full sheet and is drawn again, so `source` must stay able to supply them.
 
 The client releases replaced image and glyph atlases after submitting the frame.
 If you submit your own commands, call `ui.frame_submitted()` after submitting every draw

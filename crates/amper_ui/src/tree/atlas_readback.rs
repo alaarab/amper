@@ -362,6 +362,141 @@ fn a_sourced_image_keeps_no_pixels_and_survives_growth_and_a_new_renderer() {
     assert_eq!(calls.get(), 2);
 }
 
+/// Texels that differ everywhere, so that a wrong row, column or strip shows.
+fn pattern([w, h]: [u32; 2], seed: u32) -> Vec<u8> {
+    (0..w * h)
+        .flat_map(|i| {
+            let [x, y] = [i % w, i / w];
+            [x * 7 + seed, y * 5 + seed, (x ^ y) + seed * 31, 255].map(|c| c as u8)
+        })
+        .collect()
+}
+
+#[test]
+fn pictures_on_demand_show_their_own_texels_through_eviction_packing_and_a_lost_renderer() {
+    let instance = w::Instance::default();
+    pictures_on_demand(ready(instance.request_adapter(&Default::default())).unwrap());
+    // WebGL2 takes the same way through wgpu as OpenGL, where this computer has it.
+    let instance = w::Instance::new(w::InstanceDescriptor {
+        backends: w::Backends::GL,
+        ..w::InstanceDescriptor::new_without_display_handle()
+    });
+    match ready(instance.request_adapter(&Default::default())) {
+        Ok(adapter) => pictures_on_demand(adapter),
+        Err(error) => println!("skipped OpenGL: {error}"),
+    }
+}
+
+fn pictures_on_demand(adapter: w::Adapter) {
+    println!("{:?}", adapter.get_info());
+    let limits = adapter.limits();
+    let (device, queue) = ready(adapter.request_device(&w::DeviceDescriptor {
+        required_limits: limits,
+        ..Default::default()
+    }))
+    .unwrap();
+    let gpu = GpuCx::new(&device, &queue);
+    let mut ui = Ui::default();
+    ui.set_target_format(w::TextureFormat::Rgba8Unorm);
+    const SIZE: [u32; 2] = [100, 120];
+    let names: Vec<String> = (0..6).map(|i| format!("p{i}")).collect();
+    for (i, name) in names.iter().enumerate() {
+        let source = move |strip: u32| {
+            let rows = pattern(SIZE, i as u32);
+            let row = 100 * 4;
+            let from = strip as usize * 50 * row;
+            Ok(Some(rows[from..rows.len().min(from + 50 * row)].to_vec()))
+        };
+        let image = crate::OnDemandImage::in_strips(SIZE, 50, source);
+        ui.register_image_on_demand(name, image).unwrap();
+    }
+    ui.register_image("kept", SIZE, &pattern(SIZE, 40)).unwrap();
+    // Three of these need three pages.
+    let tall = [1100, 1100];
+    for name in ["x", "y", "z"] {
+        let image = crate::OnDemandImage::new(tall, move || Ok(vec![200; 1100 * 1100 * 4]));
+        ui.register_image_on_demand(name, image).unwrap();
+    }
+    let show = |ui: &mut Ui, name: &str| {
+        ui.compose([128, 128], Mat4::IDENTITY);
+        ui.images.draw(
+            name,
+            Rect::new(Vec2::ZERO, Vec2::new(100., 120.)),
+            Default::default(),
+            [1.; 4],
+            &mut ui.paint,
+        );
+        ui.ui_range = 0..ui.paint.instances.len() as u32;
+        ui.upload(&gpu);
+    };
+    let check = |ui: &mut Ui, name: &str, seed: u32| {
+        show(ui, name);
+        let frame = readback(ui, &gpu);
+        ui.frame_submitted();
+        for (y, row) in pattern(SIZE, seed).as_chunks::<400>().0.iter().enumerate() {
+            assert_eq!(&frame[y * 512..][..400], row, "{name}, row {y}");
+        }
+    };
+    for (i, name) in names.iter().enumerate() {
+        check(&mut ui, name, i as u32);
+    }
+    let small = ui.images.cpu_bytes();
+    for name in ["x", "y", "z"] {
+        show(&mut ui, name);
+    }
+    check(&mut ui, "kept", 40);
+    assert_eq!(ui.renderer.as_ref().unwrap().image_pages(), 3);
+    assert!(ui.images.cpu_bytes() < small + 10_000, "no second copy");
+
+    // The large ones are not drawn any more: the sheet is packed and the others move on the card.
+    for frame in 0..700 {
+        let i = frame % 3;
+        ui.images.begin(false);
+        for name in [&names[i], &names[i + 3]] {
+            assert!(ui.images.prefetch(name));
+        }
+    }
+    check(&mut ui, "p3", 3);
+    assert_eq!(ui.renderer.as_ref().unwrap().image_pages(), 1);
+    assert!(!ui.images.is_ready("x"));
+    for (i, name) in names.iter().enumerate() {
+        assert!(ui.images.is_ready(name));
+        check(&mut ui, name, i as u32);
+    }
+    check(&mut ui, "kept", 40);
+
+    // By now the pixels of the ordinary picture are compressed, and it comes back from them.
+    for _ in 0..80 {
+        show(&mut ui, "kept");
+    }
+    assert!(ui.images.is_packed("kept"));
+
+    // The device is lost between two frames, and once between composing and drawing.
+    ui.renderer = None;
+    ui.compose([128, 128], Mat4::IDENTITY);
+    assert!(!ui.images.is_ready("p0"), "it can wait");
+    assert!(ui.images.is_ready("kept"));
+    check(&mut ui, "p2", 2);
+    check(&mut ui, "kept", 40);
+    ui.renderer = None;
+    ui.upload(&gpu);
+    let frame = readback(&ui, &gpu);
+    assert_eq!(&frame[..400], &pattern(SIZE, 40)[..400]);
+    for (i, name) in names.iter().enumerate() {
+        check(&mut ui, name, i as u32);
+    }
+
+    // With a single page, everything still draws in turn.
+    ui.images.limit_pages(1);
+    for name in ["x", "p4", "y", "p5", "z"] {
+        match name.strip_prefix('p') {
+            Some(i) => check(&mut ui, name, i.parse().unwrap()),
+            None => show(&mut ui, name),
+        }
+    }
+    check(&mut ui, "kept", 40);
+}
+
 #[test]
 fn an_interface_is_still_only_while_nothing_on_it_changes() {
     let instance = w::Instance::default();
@@ -447,4 +582,53 @@ fn an_interface_that_waits_or_is_edited_is_not_still() {
     assert!(!still(&mut ui), "a field is edited");
     assert!(ui.end_editing());
     assert!(still(&mut ui));
+}
+
+#[test]
+fn a_shrunken_download_leaves_its_neighbours_alone() {
+    let instance = w::Instance::default();
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&w::DeviceDescriptor {
+        required_limits: adapter.limits(),
+        ..Default::default()
+    }))
+    .unwrap();
+    let gpu = GpuCx::new(&device, &queue);
+    let mut ui = Ui::default();
+    ui.set_target_format(w::TextureFormat::Rgba8Unorm);
+    ui.images.limit_pages(1);
+    const SIZE: [u32; 2] = [100, 120];
+    ui.register_image("a", [2046, 1500], &vec![9; 2046 * 1500 * 4])
+        .unwrap();
+    ui.register_image("n", SIZE, &pattern(SIZE, 3)).unwrap();
+    let there = std::rc::Rc::new(std::cell::Cell::new(13));
+    let strips = there.clone();
+    let source = move |strip| Ok((strip < strips.get()).then(|| vec![200; 1800 * 50 * 4]));
+    let picture = crate::OnDemandImage::in_strips([1800, 700], 50, source);
+    ui.register_image_on_demand("b", picture).unwrap();
+    let show = |ui: &mut Ui, names: &[&str]| {
+        ui.compose([128, 128], Mat4::IDENTITY);
+        for name in names {
+            let rect = Rect::new(Vec2::ZERO, Vec2::new(100.0, 120.0));
+            ui.images
+                .draw(name, rect, Default::default(), [1.0; 4], &mut ui.paint);
+        }
+        ui.ui_range = 0..ui.paint.instances.len() as u32;
+        ui.images.limit_pages(1);
+        ui.upload(&gpu);
+    };
+    let scope = device.push_error_scope(w::ErrorFilter::Validation);
+    for _ in 0..5 {
+        show(&mut ui, &["a", "n", "b"]);
+    }
+    assert!(!ui.images.is_ready("b"));
+    there.set(14);
+    show(&mut ui, &["a", "n", "b"]);
+    assert!(ui.images.is_ready("b"));
+    show(&mut ui, &["a", "n"]);
+    let frame = readback(&ui, &gpu);
+    assert!(ready(scope.pop()).is_none());
+    for (y, row) in pattern(SIZE, 3).as_chunks::<400>().0.iter().enumerate() {
+        assert_eq!(frame[y * 512..][..400], row[..], "row {y}");
+    }
 }

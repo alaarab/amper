@@ -71,7 +71,7 @@ pub use tree::accessibility;
 mod world;
 
 pub use data::{MIN_FONT_SIZE, ScreenAssets, TextOverflow};
-pub use draw::{Rect, Rgba};
+pub use draw::{OnDemandImage, Rect, Rgba};
 pub use host_ime::Autofill;
 #[cfg(any(test, target_os = "ios"))]
 pub use host_ime::{HostField, HostIme, TextHost};

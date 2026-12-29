@@ -3,7 +3,7 @@ use crate::{
     Draw2d, LabelEffects, LabelOutline, LabelShadow, LayerName, Model, NodeRef, NodeView,
     Orientation, Quad, Rgba, SafeArea, ScreenId, TextRef, UiAction, UiScale, Widget, WorldUi,
     data::{Compiled, Compiler, Coordinates, FontStyle, Node, ScreenAssets, State, WidgetKind},
-    draw::{Brush, Images, Mask, Paint, Rect, Renderer, Rotation, alpha, opaque},
+    draw::{Brush, Images, Mask, OnDemandImage, Paint, Rect, Renderer, Rotation, alpha, opaque},
     input::{Direction, ImeEdit, UiInput},
     model::Value,
     text::{Fit, FittedRun, Run, Text},
@@ -2347,6 +2347,10 @@ impl Ui {
     }
 
     /// Register or replace a named RGBA8 image. Each dimension must be in 1..=2046.
+    ///
+    /// All pictures share a sheet of limited size. While it is full, pictures that are not drawn
+    /// leave it and return when they are drawn again. If one frame draws more than fits, some of its
+    /// pictures are drawn at half their size or less.
     pub fn register_image(&mut self, name: &str, size: [u32; 2], rgba: &[u8]) -> Result<(), Error> {
         amper_client_core::heap_scope!(Ui);
         self.images.register(name, size, rgba)
@@ -2355,7 +2359,8 @@ impl Ui {
     /// [`register_image`](Self::register_image) for a large picture the game can supply again. `source`
     /// is called now, and the engine drops its copy of the pixels once the graphics card has them. A
     /// new renderer, as after a change of the graphics settings, calls `source` again in its first
-    /// frame. If it fails then, the picture stays empty and the log says why.
+    /// frame, and so does a frame that draws the picture after it had to leave a full sheet. If it
+    /// fails then, the picture stays empty for 600 frames and the log says why.
     ///
     /// # Errors
     /// Passes on an error of `source`, and otherwise fails as `register_image` does.
@@ -2366,7 +2371,38 @@ impl Ui {
         source: impl Fn() -> Result<Vec<u8>, Error> + 'static,
     ) -> Result<(), Error> {
         amper_client_core::heap_scope!(Ui);
-        self.images.register_from(name, size, Box::new(source))
+        self.images.register_from(name, size, source)
+    }
+
+    /// Names a picture without loading it. It loads when it is first drawn or when
+    /// [`prefetch_image`](Self::prefetch_image) asks for it, and may leave memory about 600 frames
+    /// after it was last drawn or asked for.
+    ///
+    /// Until it is there its [preview](OnDemandImage::preview) is drawn, and it loads strip by strip
+    /// in the time a frame can spare. One without a preview loads completely in the frame that first
+    /// draws it, which can hold that frame up, so prefetch it.
+    ///
+    /// If its source fails, the preview stays, or nothing is drawn, and the log says why. The engine
+    /// asks again after 600 frames, or at once when the name is registered again.
+    ///
+    /// # Errors
+    /// Fails if a side is not in 1..=2046, the strips have no rows, or the preview's pixels do not
+    /// match its size.
+    pub fn register_image_on_demand(
+        &mut self,
+        name: &str,
+        image: OnDemandImage,
+    ) -> Result<(), Error> {
+        amper_client_core::heap_scope!(Ui);
+        self.images.register_on_demand(name, image)
+    }
+
+    /// Loads a picture on demand ahead of the frame that draws it, a little in each frame. Returns
+    /// true once there is nothing to wait for, also if the picture failed to load, found no room or
+    /// has no such name. Call it in every frame of a loading screen, for every picture that comes next.
+    pub fn prefetch_image(&mut self, name: &str) -> bool {
+        amper_client_core::heap_scope!(Ui);
+        self.images.prefetch(name)
     }
 
     /// Register linear RGBA8 MSDF data with a positive full distance range in source pixels.
@@ -3309,6 +3345,9 @@ impl Ui {
         #[cfg(not(target_arch = "wasm32"))]
         let start = std::time::Instant::now();
         self.text.begin();
+        if !size.contains(&0) {
+            self.images.begin(self.renderer.is_none());
+        }
         self.layout(size);
         if size.contains(&0) {
             self.world_range = 0..0;
@@ -3968,10 +4007,10 @@ impl Ui {
         if let Some(renderer) = &mut self.renderer {
             renderer.begin_upload();
         }
-        if self.paint.instances.is_empty() {
+        if self.paint.instances.is_empty() && !self.images.is_busy() {
             if let Some(renderer) = &mut self.renderer {
                 renderer.still = false;
-                renderer.shrink_images(gpu, &self.images);
+                renderer.shrink_images(gpu, &mut self.images);
                 renderer.upload_targets(gpu, &[], color);
             }
             return FrameUploads::default();
@@ -3990,7 +4029,7 @@ impl Ui {
         let uploads = renderer.upload(
             gpu,
             self.viewport,
-            &self.paint,
+            &mut self.paint,
             &mut self.images,
             &mut self.text,
             new,
