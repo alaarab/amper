@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.33]
+
 ### Added
 
 - `Ui::register_image_on_demand` names an interface picture without loading it.
