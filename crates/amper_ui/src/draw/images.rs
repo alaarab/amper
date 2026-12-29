@@ -6,6 +6,8 @@ use amper_render::{
     wgpu::{Limits, Queue, Texture},
 };
 use glam::Vec2;
+use std::{cell::Cell, time::Duration};
+use web_time::Instant;
 
 pub(super) const IMAGE_SIDE: u32 = 2048;
 const IMAGE_PAGES: u32 = if cfg!(target_arch = "wasm32") { 4 } else { 8 };
@@ -22,54 +24,262 @@ pub(super) fn image_layers(held: u32, needed: u32) -> u32 {
     }
 }
 
-#[derive(Clone, Copy)]
+/// Added to the slot of a picture that is drawn before it is on the sheet. [`Images::settle`] puts
+/// the real place in before the quads go to the graphics card.
+const WAITING: u32 = 1 << 16;
+/// Frames a picture on demand stays on the sheet after it was last drawn.
+const KEEP: u64 = 600;
+/// Frames a picture is safe from one that is only loaded ahead.
+const RECENT: u64 = 60;
+/// Frames between two looks at whether the sheet can be packed tighter.
+const TIDY: u64 = 64;
+/// What pictures that can wait may load in one frame. One strip always loads.
+const STEP_BYTES: usize = 1 << 20;
+const STEP_TIME: Duration = Duration::from_millis(2);
+/// Ends the name under which a picture's preview is kept.
+const PREVIEW: char = '\0';
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct ImageRegion {
     page: u32,
     blit: Blit,
 }
 
-/// Supplies an image's RGBA8 pixels whenever a renderer needs them.
-pub(crate) type ImageSource = Box<dyn Fn() -> Result<Vec<u8>, Error>>;
+/// Supplies one strip of an image's RGBA8 pixels, or `None` while they are not there yet.
+type StripSource = Box<dyn Fn(u32) -> Result<Option<Vec<u8>>, Error>>;
+
+/// A picture for [`Ui::register_image_on_demand`](crate::Ui::register_image_on_demand).
+pub struct OnDemandImage {
+    size: [u32; 2],
+    rows: u32,
+    source: StripSource,
+    preview: Option<([u32; 2], Vec<u8>)>,
+}
+
+impl OnDemandImage {
+    /// A picture whose `source` returns all its RGBA8 pixels at once. It is called each time the
+    /// picture is needed again, on the thread that draws.
+    pub fn new(size: [u32; 2], source: impl Fn() -> Result<Vec<u8>, Error> + 'static) -> Self {
+        Self::in_strips(size, size[1], move |_| source().map(Some))
+    }
+
+    /// A picture that arrives in strips of `rows` rows, from the top, so that a large one does not
+    /// hold up a frame. `source` gets the number of a strip and returns its RGBA8 pixels; the last
+    /// strip may be shorter. It returns `None` while the pixels are not there yet, for example
+    /// during a download, and is then asked again in a later frame.
+    pub fn in_strips(
+        size: [u32; 2],
+        rows: u32,
+        source: impl Fn(u32) -> Result<Option<Vec<u8>>, Error> + 'static,
+    ) -> Self {
+        Self {
+            size,
+            rows,
+            source: Box::new(source),
+            preview: None,
+        }
+    }
+
+    /// A small version of the picture, which stays in memory and is drawn, stretched, until the
+    /// picture is there. Give it the same shape; 16 to 64 texels on the longer side do.
+    pub fn preview(mut self, size: [u32; 2], rgba: Vec<u8>) -> Self {
+        self.preview = Some((size, rgba));
+        self
+    }
+}
+
+struct Source {
+    read: StripSource,
+    rows: u32,
+    /// Loads when needed, and not when it is registered.
+    on_demand: bool,
+    /// The strip to load next.
+    next: u32,
+    failed: bool,
+}
 
 struct Image {
+    /// Names the picture in a quad until its place is known.
+    slot: u32,
+    size: [u32; 2],
     msdf_range: f32,
-    region: ImageRegion,
-    /// With gutter. Empty once uploaded when there is a `source`.
+    /// Its room on the sheet, if it has any.
+    region: Option<ImageRegion>,
+    /// How often its sides were halved to find room.
+    halved: u32,
+    /// Whether the region holds the whole picture once this frame's uploads are done.
+    ready: bool,
+    /// Whether the texture holds anything of it.
+    on_card: bool,
+    /// Where the texture still has it after the sheet was packed anew.
+    moved: Option<ImageRegion>,
+    /// With gutter. Empty when there is a `source`.
     pixels: Vec<u8>,
     dirty: bool,
-    source: Option<ImageSource>,
+    source: Option<Source>,
+    /// Rows to upload, with gutter, and how far below the region's gutter they start.
+    pending: Vec<(u32, Vec<u8>)>,
+    /// The last frame that drew it or asked for it.
+    used: Cell<u64>,
+    /// Drawn this frame without being on the sheet at full size.
+    wanted: Cell<bool>,
+    /// To be loaded in the frames that have time for it.
+    asked: bool,
+    /// Found no room when it was loaded ahead.
+    stuck: bool,
+}
+
+/// Rows with a gutter at the sides, and one above and below where the picture ends there. The gutter
+/// repeats the edge texels for linear filtering.
+fn with_gutter(rgba: &[u8], width: u32, above: bool, below: bool, out: &mut Vec<u8>) {
+    let row_bytes = width as usize * 4;
+    let rows = rgba.len() / row_bytes;
+    let lines = usize::from(above) + rows + usize::from(below);
+    out.resize((row_bytes + 8) * lines, 0);
+    for (line, dest) in out.chunks_exact_mut(row_bytes + 8).enumerate() {
+        let row = line.saturating_sub(usize::from(above)).min(rows - 1);
+        let source = &rgba[row * row_bytes..][..row_bytes];
+        dest[..4].copy_from_slice(&source[..4]);
+        dest[4..4 + row_bytes].copy_from_slice(source);
+        dest[4 + row_bytes..].copy_from_slice(&source[row_bytes - 4..]);
+    }
+}
+
+/// Half as wide and high, at least one texel. Clear texels lend no colour to their neighbours.
+fn halve(rgba: &[u8], [w, h]: [u32; 2]) -> Vec<u8> {
+    let texel = |x: u32, y: u32| {
+        let at = (y.min(h - 1) * w + x.min(w - 1)) as usize * 4;
+        <[u8; 4]>::try_from(&rgba[at..at + 4])
+            .unwrap()
+            .map(u32::from)
+    };
+    let [out_w, out_h] = [w, h].map(|side| (side / 2).max(1));
+    (0..out_h)
+        .flat_map(|y| (0..out_w).map(move |x| (2 * x, 2 * y)))
+        .flat_map(|(x, y)| {
+            let four = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)].map(|(x, y)| texel(x, y));
+            let alpha: u32 = four.iter().map(|t| t[3]).sum();
+            let colour = |c: usize| {
+                let sum: u32 = four.iter().map(|t| t[c] * t[3]).sum();
+                ((sum + alpha / 2) / alpha.max(1)) as u8
+            };
+            [colour(0), colour(1), colour(2), ((alpha + 2) / 4) as u8]
+        })
+        .collect()
 }
 
 impl Image {
     fn write(&mut self, rgba: &[u8]) {
-        let blit = self.region.blit;
-        let row_bytes = (blit.w * 4) as usize;
-        let stride = row_bytes + 8;
-        self.pixels.resize(stride * (blit.h + 2) as usize, 0);
-        for (row, dest) in self.pixels.chunks_exact_mut(stride).enumerate() {
-            let src = row.saturating_sub(1).min(blit.h as usize - 1) * row_bytes;
-            let source = &rgba[src..src + row_bytes];
-            // Extend edge texels into the gutter for linear filtering.
-            dest[..4].copy_from_slice(&source[..4]);
-            dest[4..4 + row_bytes].copy_from_slice(source);
-            dest[4 + row_bytes..].copy_from_slice(&source[row_bytes - 4..]);
-        }
+        with_gutter(rgba, self.size[0], true, true, &mut self.pixels);
         self.dirty = true;
     }
 
-    /// Gets dropped pixels back for a new renderer. Returns whether there is something to upload.
-    fn restore(&mut self, name: &str) -> bool {
-        if self.pixels.is_empty()
-            && let Some(source) = &self.source
-        {
-            let Blit { w, h, .. } = self.region.blit;
-            match source() {
-                Ok(rgba) if rgba.len() == (w * h * 4) as usize => self.write(&rgba),
-                Ok(_) => log::warn!("UI image {name}: its source gave another size"),
-                Err(error) => log::warn!("UI image {name}: {error}"),
+    fn is_on_demand(&self) -> bool {
+        self.source.as_ref().is_some_and(|source| source.on_demand)
+    }
+
+    /// Whether a quad can take the region as it is.
+    fn placed(&self) -> Option<ImageRegion> {
+        self.region.filter(|_| self.ready && self.halved == 0)
+    }
+
+    /// Forgets its place. The caller gives the room back.
+    fn leave(&mut self) -> Option<ImageRegion> {
+        self.ready = false;
+        self.on_card = false;
+        self.moved = None;
+        self.halved = 0;
+        self.pending.clear();
+        if let Some(source) = &mut self.source {
+            source.next = 0;
+        }
+        self.region.take()
+    }
+
+    /// All its pixels without gutter, or `None` while the source does not have them.
+    fn read(&self) -> Result<Option<Vec<u8>>, Error> {
+        let [w, h] = self.size;
+        let Some(source) = &self.source else {
+            let stride = w as usize * 4 + 8;
+            let rows = self.pixels.chunks_exact(stride).skip(1).take(h as usize);
+            return Ok(Some(
+                rows.flat_map(|row| &row[4..stride - 4]).copied().collect(),
+            ));
+        };
+        let mut all = Vec::with_capacity((w * h * 4) as usize);
+        for strip in 0..h.div_ceil(source.rows) {
+            match self.strip(strip)? {
+                Some(rows) => all.extend_from_slice(&rows),
+                None => return Ok(None),
             }
         }
-        !self.pixels.is_empty()
+        Ok(Some(all))
+    }
+
+    fn strip(&self, strip: u32) -> Result<Option<Vec<u8>>, Error> {
+        let source = self.source.as_ref().expect("only a source has strips");
+        let rows = source.rows.min(self.size[1] - strip * source.rows);
+        match (source.read)(strip)? {
+            Some(rgba) if rgba.len() != (self.size[0] * rows * 4) as usize => {
+                Err("its source gave another size".into())
+            }
+            rgba => Ok(rgba),
+        }
+    }
+
+    /// Loads the next strip and returns its bytes, or `None` while the source does not have it.
+    fn step(&mut self) -> Result<Option<usize>, Error> {
+        let source = self.source.as_ref().expect("only a source has strips");
+        let (strip, rows) = (source.next, source.rows);
+        let Some(rgba) = self.strip(strip)? else {
+            return Ok(None);
+        };
+        let last = (strip + 1) * rows >= self.size[1];
+        let mut texels = Vec::new();
+        with_gutter(&rgba, self.size[0], strip == 0, last, &mut texels);
+        let top = if strip == 0 { 0 } else { strip * rows + 1 };
+        self.pending.push((top, texels));
+        self.source.as_mut().unwrap().next += 1;
+        self.ready = last;
+        Ok(Some(rgba.len()))
+    }
+
+    /// Puts the whole picture into its region at the size it has there. Returns false while the
+    /// source does not have it.
+    fn fill(&mut self) -> Result<bool, Error> {
+        if self.source.is_none() && self.halved == 0 {
+            self.dirty = true;
+            self.ready = true;
+        } else if self.source.is_some() && self.halved == 0 {
+            while !self.ready {
+                if self.step()?.is_none() {
+                    return Ok(false);
+                }
+            }
+        } else {
+            let Some(mut rgba) = self.read()? else {
+                return Ok(false);
+            };
+            let mut size = self.size;
+            for _ in 0..self.halved {
+                rgba = halve(&rgba, size);
+                size = size.map(|side| (side / 2).max(1));
+            }
+            let mut texels = Vec::new();
+            with_gutter(&rgba, size[0], true, true, &mut texels);
+            self.pending = vec![(0, texels)];
+            self.ready = true;
+        }
+        Ok(true)
+    }
+
+    fn fail(&mut self, name: &str, error: &Error) -> Option<ImageRegion> {
+        log::warn!("UI image {}: {error}", name.trim_end_matches(PREVIEW));
+        self.asked = false;
+        if let Some(source) = &mut self.source {
+            source.failed = true;
+        }
+        self.leave()
     }
 }
 
@@ -153,12 +363,40 @@ impl Blit {
     }
 }
 
+/// A place on the first page with room, or on a new page while there may be one.
+fn allocate(pages: &mut Vec<ImagePage>, limit: u32, w: u32, h: u32) -> Option<ImageRegion> {
+    let known = pages.iter_mut().take(limit as usize).enumerate();
+    for (page, atlas) in known {
+        if let Some(blit) = atlas.allocate(w, h) {
+            return Some(ImageRegion {
+                page: page as u32,
+                blit,
+            });
+        }
+    }
+    let page = pages.len() as u32;
+    if page >= limit {
+        return None;
+    }
+    let mut atlas = ImagePage::default();
+    let blit = atlas.allocate(w, h).expect("validated UI image dimensions");
+    pages.push(atlas);
+    Some(ImageRegion { page, blit })
+}
+
 pub(crate) struct Images {
     pages: Vec<ImagePage>,
     names: IdMap<String, Image>,
     dirty: bool,
     targets: IdMap<String, TargetId>,
     page_limit: u32,
+    /// Counts composed frames.
+    frame: u64,
+    slots: u32,
+    /// A picture found no room, so the sheet should be packed anew.
+    crowded: bool,
+    /// Whether pictures are still to come, on the sheet or at their full size.
+    busy: bool,
 }
 
 impl Default for Images {
@@ -169,6 +407,10 @@ impl Default for Images {
             dirty: false,
             targets: IdMap::new(),
             page_limit: IMAGE_PAGES,
+            frame: 1,
+            slots: 0,
+            crowded: false,
+            busy: false,
         }
     }
 }
@@ -187,7 +429,10 @@ impl Images {
             + self
                 .names
                 .iter()
-                .map(|(name, image)| name.capacity() + image.pixels.capacity())
+                .map(|(name, image)| {
+                    let pending = image.pending.iter().map(|(_, rows)| rows.capacity());
+                    name.capacity() + image.pixels.capacity() + pending.sum::<usize>()
+                })
                 .sum::<usize>()
     }
 
@@ -195,8 +440,7 @@ impl Images {
     #[cfg(feature = "dev")]
     pub(super) fn occupied(&self) -> Vec<[u32; 2]> {
         let mut bounds = vec![[0; 2]; self.pages.len()];
-        for image in self.names.values() {
-            let ImageRegion { page, blit } = image.region;
+        for ImageRegion { page, blit } in self.names.values().filter_map(|image| image.region) {
             let [x, y] = &mut bounds[page as usize];
             *x = (*x).max(blit.x + blit.w + 1);
             *y = (*y).max(blit.y + blit.h + 1);
@@ -208,29 +452,17 @@ impl Images {
         self.dirty
     }
 
+    /// Whether pictures are still loading or wait for room.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy
+    }
+
     pub(super) fn fit_device(&mut self, limits: &Limits) {
         self.page_limit = if limits.max_texture_dimension_2d < IMAGE_SIDE {
             0
         } else {
             IMAGE_PAGES.min(limits.max_texture_array_layers)
         };
-    }
-
-    pub(super) fn upload(&mut self, queue: &Queue, sheet: &Texture, pages: u32, new: bool) {
-        if !std::mem::take(&mut self.dirty) && !new {
-            return;
-        }
-        for (name, image) in self.names.iter_mut() {
-            let ImageRegion { page, blit } = image.region;
-            if page < pages && (std::mem::take(&mut image.dirty) || new && image.restore(name)) {
-                let area = blit.with_gutter();
-                upload(queue, sheet, page, &image.pixels, area, area.w * 4);
-                image.dirty = false;
-                if image.source.is_some() {
-                    image.pixels = Vec::new();
-                }
-            }
-        }
     }
 
     pub(super) fn height(&self) -> u32 {
@@ -250,84 +482,460 @@ impl Images {
         while self.pages.pop_if(|page| page.live == 0).is_some() {}
     }
 
-    fn allocate(&mut self, w: u32, h: u32) -> Result<ImageRegion, Error> {
-        for (page, atlas) in self
-            .pages
-            .iter_mut()
-            .take(self.page_limit as usize)
-            .enumerate()
-        {
-            if let Some(blit) = atlas.allocate(w, h) {
-                return Ok(ImageRegion {
-                    page: page as u32,
-                    blit,
-                });
-            }
+    fn release(&mut self, region: Option<ImageRegion>) {
+        if let Some(ImageRegion { page, blit }) = region {
+            self.pages[page as usize].release(blit);
+            self.trim();
         }
-        let page = self.pages.len() as u32;
-        if page >= self.page_limit {
-            return Err("UI image atlas is full".into());
-        }
-        let mut atlas = ImagePage::default();
-        let blit = atlas.allocate(w, h).expect("validated UI image dimensions");
-        self.pages.push(atlas);
-        Ok(ImageRegion { page, blit })
     }
 
+    /// Starts a frame, before anything asks where a picture is. A renderer that is `gone` took
+    /// the sheet with it.
+    pub(crate) fn begin(&mut self, gone: bool) {
+        self.frame += 1;
+        if gone {
+            // Pictures on demand come back as they did at first: what is drawn at once or behind
+            // its preview, the others when there is time.
+            for index in 0..self.names.len() {
+                let image = &mut self.names[index];
+                if image.is_on_demand() && image.on_card {
+                    image.asked = true;
+                    let region = image.leave();
+                    self.release(region);
+                }
+            }
+        }
+        if self.frame.is_multiple_of(TIDY) {
+            self.tidy();
+        }
+    }
+
+    /// Packs the sheet anew without the pictures nobody drew for a while, if that frees at least
+    /// half of the pages or makes room for one that found none.
+    fn tidy(&mut self) {
+        let crowded = std::mem::take(&mut self.crowded);
+        if !crowded && !self.names.values().any(Image::is_on_demand) {
+            return;
+        }
+        let now = self.frame;
+        let recent = |image: &Image, frames: u64| now - image.used.get() <= frames;
+        let packed = if crowded {
+            self.pack(|image| recent(image, RECENT))
+                .or_else(|| self.pack(|image| recent(image, 1)))
+        } else {
+            let held = self.pages.len() as u32;
+            self.pack(|image| !image.is_on_demand() || recent(image, KEEP))
+                .filter(|(pages, _)| image_layers(held, pages.len() as u32) < held)
+        };
+        let Some((pages, regions)) = packed else {
+            return;
+        };
+        self.pages = pages;
+        for (image, region) in self.names.values_mut().zip(regions) {
+            image.stuck = false;
+            let Some(region) = region else {
+                image.leave();
+                continue;
+            };
+            let old = image.region.replace(region);
+            if image.on_card && image.moved.is_none() {
+                image.moved = old;
+            }
+        }
+    }
+
+    /// The pages that hold the pictures `keep` picks, tallest first, and their places by index.
+    #[allow(clippy::type_complexity)]
+    fn pack(
+        &self,
+        keep: impl Fn(&Image) -> bool,
+    ) -> Option<(Vec<ImagePage>, Vec<Option<ImageRegion>>)> {
+        let mut kept: Vec<(usize, Blit)> = self
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, image))| name.ends_with(PREVIEW) || keep(image))
+            .filter_map(|(index, (_, image))| Some((index, image.region?.blit)))
+            .collect();
+        kept.sort_by_key(|(_, blit)| std::cmp::Reverse((blit.h, blit.w)));
+        let mut pages = Vec::new();
+        let mut regions = vec![None; self.names.len()];
+        for (index, blit) in kept {
+            regions[index] = Some(allocate(&mut pages, self.page_limit, blit.w, blit.h)?);
+        }
+        Some((pages, regions))
+    }
+
+    /// Room for a picture. If there is none, those last drawn before the frame `before` leave, the
+    /// longest unused first and pictures on demand before the others.
+    fn make_room(&mut self, w: u32, h: u32, before: u64) -> Option<ImageRegion> {
+        if let Some(region) = allocate(&mut self.pages, self.page_limit, w, h) {
+            return Some(region);
+        }
+        let mut unused: Vec<_> = self
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, image))| {
+                image.region.is_some() && image.used.get() < before && !name.ends_with(PREVIEW)
+            })
+            .map(|(index, (_, image))| (!image.is_on_demand(), image.used.get(), index))
+            .collect();
+        unused.sort_unstable();
+        for (_, _, index) in unused {
+            let region = self.names[index].leave();
+            self.release(region);
+            if let Some(region) = allocate(&mut self.pages, self.page_limit, w, h) {
+                return Some(region);
+            }
+        }
+        self.crowded = true;
+        None
+    }
+
+    /// Gets a drawn picture onto the sheet for this frame, smaller if there is no room for its size.
+    fn load_now(&mut self, index: usize) {
+        let image = &self.names[index];
+        if image.source.as_ref().is_some_and(|source| source.failed) {
+            return;
+        }
+        let [w, h] = image.size;
+        if image.region.is_none() {
+            let placed = (0..w.max(h).ilog2() + 1).find_map(|halved| {
+                let [w, h] = [w, h].map(|side| (side >> halved).max(1));
+                Some((halved, self.make_room(w, h, self.frame)?))
+            });
+            let Some((halved, region)) = placed else {
+                return;
+            };
+            let image = &mut self.names[index];
+            image.region = Some(region);
+            image.halved = halved;
+        }
+        self.dirty = true;
+        let (name, image) = self.names.get_index_mut(index).unwrap();
+        let left = match image.fill() {
+            Ok(true) => {
+                image.asked = false;
+                None
+            }
+            Ok(false) => {
+                image.asked = true;
+                None
+            }
+            Err(error) => image.fail(name, &error),
+        };
+        self.release(left);
+    }
+
+    /// Tries for the full size of a picture that had to be shrunk.
+    fn enlarge(&mut self, index: usize) {
+        let [w, h] = self.names[index].size;
+        if let Some(region) = self.make_room(w, h, self.frame) {
+            let small = self.names[index].leave();
+            self.release(small);
+            self.names[index].region = Some(region);
+            self.load_now(index);
+        }
+    }
+
+    /// Loads strips of the pictures that can wait, those on screen first, until the frame has
+    /// spent its share.
+    fn load_ahead(&mut self) {
+        let mut asked: Vec<_> = (self.names.values().enumerate())
+            .filter(|(_, image)| image.asked)
+            .map(|(index, image)| (std::cmp::Reverse(image.used.get()), index))
+            .collect();
+        asked.sort_unstable();
+        let start = Instant::now();
+        let mut bytes = 0;
+        for (_, index) in asked {
+            if self.names[index].region.is_none() {
+                let ([w, h], used) = (self.names[index].size, self.names[index].used.get());
+                // One on screen may take the place of anything that is not.
+                let before = if used == self.frame {
+                    self.frame
+                } else {
+                    self.frame.saturating_sub(RECENT)
+                };
+                let region = self.make_room(w, h, before);
+                let image = &mut self.names[index];
+                image.region = region;
+                if region.is_none() {
+                    image.stuck = true;
+                    image.asked = false;
+                    continue;
+                }
+            }
+            while self.names[index].asked {
+                if bytes > 0 && (bytes >= STEP_BYTES || start.elapsed() >= STEP_TIME) {
+                    return;
+                }
+                let (name, image) = self.names.get_index_mut(index).unwrap();
+                match image.step() {
+                    Ok(Some(count)) => {
+                        bytes += count;
+                        image.asked = !image.ready;
+                        self.dirty = true;
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        let region = image.fail(name, &error);
+                        self.release(region);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Loads what the composed frame draws and what was asked for, and points the quads of pictures
+    /// that were not on the sheet at their place, or at their preview.
+    pub(super) fn settle(&mut self, paint: &mut Paint) {
+        let wanted: Vec<usize> = (self.names.values().enumerate())
+            .filter(|(_, image)| image.wanted.take())
+            .map(|(index, _)| index)
+            .collect();
+        let mut places = Vec::with_capacity(wanted.len());
+        for index in wanted {
+            let (name, image) = self.names.get_index(index).unwrap();
+            let mut shown = index;
+            if image.ready && image.halved > 0 {
+                if self.frame.is_multiple_of(TIDY) {
+                    self.enlarge(index);
+                }
+            } else if !image.ready
+                && let Some(preview) = self.names.get_index_of(&format!("{name}{PREVIEW}"))
+            {
+                shown = preview;
+                let failed = image.source.as_ref().is_some_and(|source| source.failed);
+                self.names[index].asked = !failed;
+                self.names[preview].used.set(self.frame);
+                if !self.names[preview].ready {
+                    self.load_now(preview);
+                }
+            } else {
+                self.load_now(index);
+            }
+            places.push((index, shown));
+        }
+        self.load_ahead();
+        let mut places: Vec<_> = places
+            .into_iter()
+            .filter_map(|(index, shown)| {
+                let (image, shown) = (&self.names[index], &self.names[shown]);
+                let region = shown.region.filter(|_| shown.ready)?;
+                Some((image.slot, image.size, region))
+            })
+            .collect();
+        places.sort_unstable_by_key(|place| place.0);
+        if !places.is_empty() {
+            point_at(paint, &places);
+        }
+        self.busy = (self.names.values())
+            .any(|image| image.asked || image.halved > 0 && image.used.get() == self.frame);
+    }
+
+    /// Where pictures the texture holds have moved to, as pairs of old and new places.
+    pub(super) fn take_moves(&mut self) -> Vec<[(u32, Blit); 2]> {
+        let mut moves = Vec::new();
+        for image in self.names.values_mut() {
+            if let (Some(old), Some(new)) = (image.moved.take(), image.region) {
+                moves.push([old, new].map(|region| (region.page, region.blit.with_gutter())));
+            }
+        }
+        moves
+    }
+
+    pub(super) fn upload(&mut self, queue: &Queue, sheet: &Texture, pages: u32, new: bool) {
+        if !std::mem::take(&mut self.dirty) && !new {
+            return;
+        }
+        for (name, image) in self.names.iter_mut() {
+            let Some(ImageRegion { page, blit }) = image.region.filter(|r| r.page < pages) else {
+                continue;
+            };
+            if new && image.on_card {
+                // The old texture is gone, and this frame's quads already point at the place.
+                image.ready = false;
+                image.pending.clear();
+                if let Some(source) = &mut image.source {
+                    source.next = 0;
+                }
+                match image.fill() {
+                    Ok(true) => {}
+                    Ok(false) => log::warn!("UI image {name}: its source has nothing any more"),
+                    Err(error) => log::warn!("UI image {name}: {error}"),
+                }
+            }
+            let area = blit.with_gutter();
+            if std::mem::take(&mut image.dirty) && image.halved == 0 {
+                upload(queue, sheet, page, &image.pixels, area, area.w * 4);
+                image.on_card = true;
+            }
+            for (top, texels) in image.pending.drain(..) {
+                let rows = Blit {
+                    y: area.y + top,
+                    h: texels.len() as u32 / (area.w * 4),
+                    ..area
+                };
+                upload(queue, sheet, page, &texels, rows, area.w * 4);
+                image.on_card = true;
+            }
+        }
+    }
+
+    fn check(size: [u32; 2], bytes: Option<usize>) -> Result<(), Error> {
+        let [w, h] = size;
+        if w == 0
+            || h == 0
+            || w > IMAGE_SIDE - 2
+            || h > IMAGE_SIDE - 2
+            || bytes.is_some_and(|bytes| bytes != (w * h * 4) as usize)
+        {
+            return Err("invalid UI image dimensions or RGBA pixels".into());
+        }
+        Ok(())
+    }
+
+    /// The entry for `name` without pixels, room or source, but with the room it had if `keep_room`.
+    fn entry(&mut self, name: &str, size: [u32; 2], keep_room: bool) -> &mut Image {
+        self.targets.swap_remove(name);
+        let old = self.names.get_mut(name);
+        let mut slot = None;
+        let mut pixels = Vec::new();
+        let mut region = None;
+        let mut on_card = false;
+        let mut moved = None;
+        if let Some(old) = old {
+            slot = Some(old.slot);
+            if keep_room && old.size == size && old.halved == 0 {
+                pixels = std::mem::take(&mut old.pixels);
+                region = old.region;
+                on_card = old.on_card;
+                moved = old.moved;
+            } else {
+                let room = old.leave();
+                self.release(room);
+            }
+        }
+        let slot = slot.unwrap_or_else(|| {
+            self.slots = (self.slots + 1) % (1 << 23);
+            self.slots
+        });
+        let image = Image {
+            slot,
+            size,
+            msdf_range: 0.0,
+            region,
+            halved: 0,
+            ready: false,
+            on_card,
+            moved,
+            pixels,
+            dirty: false,
+            source: None,
+            pending: Vec::new(),
+            used: Cell::new(self.frame),
+            wanted: Cell::new(false),
+            asked: false,
+            stuck: false,
+        };
+        self.names.insert(name.to_owned(), image);
+        self.names.get_mut(name).unwrap()
+    }
+
+    /// Registers an image with room on the sheet right away, if any is free. Without, it gets room
+    /// when it is drawn.
     pub(crate) fn register(
         &mut self,
         name: &str,
         size: [u32; 2],
         rgba: &[u8],
     ) -> Result<(), Error> {
-        let [w, h] = size;
-        if w == 0
-            || h == 0
-            || w > IMAGE_SIDE - 2
-            || h > IMAGE_SIDE - 2
-            || rgba.len() != (w * h * 4) as usize
-        {
-            return Err("invalid UI image dimensions or RGBA pixels".into());
-        }
-        let previous = self.names.get(name).map(|image| image.region);
-        if previous.is_none_or(|region| {
-            region.page >= self.page_limit || (w, h) != (region.blit.w, region.blit.h)
-        }) {
-            // Leave the old image available if the replacement cannot fit.
-            let region = self.allocate(w, h)?;
-            let image = Image {
-                msdf_range: 0.0,
-                region,
-                pixels: Vec::new(),
-                dirty: false,
-                source: None,
-            };
-            if let Some(previous) = previous {
-                self.pages[previous.page as usize].release(previous.blit);
-                self.trim();
-                *self.names.get_mut(name).unwrap() = image;
-            } else {
-                self.names.insert(name.to_owned(), image);
-            }
-        }
-        let image = self.names.get_mut(name).unwrap();
-        image.write(rgba);
-        image.msdf_range = 0.0;
-        image.source = None;
-        self.dirty = true;
-        self.targets.swap_remove(name);
+        Self::check(size, Some(rgba.len()))?;
+        self.remove(&format!("{name}{PREVIEW}"));
+        self.entry(name, size, true).write(rgba);
+        self.place_free(name);
         Ok(())
+    }
+
+    fn place_free(&mut self, name: &str) {
+        let image = self.names.get_mut(name).unwrap();
+        if image.region.is_none() {
+            let [w, h] = image.size;
+            image.region = allocate(&mut self.pages, self.page_limit, w, h);
+        }
+        image.ready = image.region.is_some();
+        self.dirty = true;
     }
 
     pub(crate) fn register_from(
         &mut self,
         name: &str,
         size: [u32; 2],
-        source: ImageSource,
+        source: impl Fn() -> Result<Vec<u8>, Error> + 'static,
     ) -> Result<(), Error> {
-        self.register(name, size, &source()?)?;
-        self.names.get_mut(name).unwrap().source = Some(source);
+        let rgba = source()?;
+        Self::check(size, Some(rgba.len()))?;
+        self.remove(&format!("{name}{PREVIEW}"));
+        let image = self.entry(name, size, true);
+        image.pixels = Vec::new();
+        let mut texels = Vec::new();
+        with_gutter(&rgba, size[0], true, true, &mut texels);
+        image.pending = vec![(0, texels)];
+        image.source = Some(Source {
+            read: Box::new(move |_| source().map(Some)),
+            rows: size[1],
+            on_demand: false,
+            next: 1,
+            failed: false,
+        });
+        self.place_free(name);
+        let image = self.names.get_mut(name).unwrap();
+        if image.region.is_none() {
+            image.leave();
+        }
         Ok(())
+    }
+
+    pub(crate) fn register_on_demand(
+        &mut self,
+        name: &str,
+        image: OnDemandImage,
+    ) -> Result<(), Error> {
+        Self::check(image.size, None)?;
+        if image.rows == 0 {
+            return Err("a UI image needs strips of at least one row".into());
+        }
+        if let Some((size, rgba)) = &image.preview {
+            Self::check(*size, Some(rgba.len()))?;
+        }
+        self.remove(&format!("{name}{PREVIEW}"));
+        self.entry(name, image.size, false).source = Some(Source {
+            read: image.source,
+            rows: image.rows.min(image.size[1]),
+            on_demand: true,
+            next: 0,
+            failed: false,
+        });
+        if let Some((size, rgba)) = image.preview {
+            self.register(&format!("{name}{PREVIEW}"), size, &rgba)?;
+        }
+        Ok(())
+    }
+
+    /// Asks for a picture on demand. True once there is nothing to wait for.
+    pub(crate) fn prefetch(&mut self, name: &str) -> bool {
+        let now = self.frame;
+        let Some(image) = self.names.get_mut(name) else {
+            return true;
+        };
+        image.used.set(now);
+        let failed = image.source.as_ref().is_some_and(|source| source.failed);
+        let done = image.ready || image.stuck || failed || !image.is_on_demand();
+        image.asked |= !done;
+        self.busy |= !done;
+        done
     }
 
     pub(crate) fn register_msdf(
@@ -354,35 +962,62 @@ impl Images {
         }
     }
 
-    pub(crate) fn unregister(&mut self, name: &str) -> bool {
-        if self.targets.swap_remove(name).is_some() {
-            return true;
-        }
-        let Some(Image { region, .. }) = self.names.swap_remove(name) else {
+    fn remove(&mut self, name: &str) -> bool {
+        let Some(mut image) = self.names.swap_remove(name) else {
             return false;
         };
-        self.pages[region.page as usize].release(region.blit);
-        self.trim();
+        self.release(image.leave());
         true
     }
 
+    pub(crate) fn unregister(&mut self, name: &str) -> bool {
+        self.remove(&format!("{name}{PREVIEW}"));
+        self.targets.swap_remove(name).is_some() || self.remove(name)
+    }
+
     pub(crate) fn clear(&mut self, prefix: &str) -> usize {
-        let before = self.names.len() + self.targets.len();
+        let before = self.targets.len();
         self.targets.retain(|name, _| !name.starts_with(prefix));
-        self.names.retain(|name, Image { region, .. }| {
-            if name.starts_with(prefix) {
-                self.pages[region.page as usize].release(region.blit);
-                false
-            } else {
-                true
+        let mut count = before - self.targets.len();
+        let pages = &mut self.pages;
+        self.names.retain(|name, image| {
+            if !name.starts_with(prefix) {
+                return true;
             }
+            if let Some(ImageRegion { page, blit }) = image.region {
+                pages[page as usize].release(blit);
+            }
+            count += usize::from(!name.ends_with(PREVIEW));
+            false
         });
         self.trim();
-        before - self.names.len() - self.targets.len()
+        count
     }
 
     pub(crate) fn has_mask_image(&self, name: &str) -> bool {
         self.names.contains_key(name)
+    }
+
+    /// The page and area a quad should sample. A picture that is not on the sheet gets a stand-in
+    /// that `settle` replaces.
+    fn place_of(&self, image: &Image) -> ImageRegion {
+        image.placed().unwrap_or(ImageRegion {
+            page: WAITING + image.slot,
+            blit: Blit {
+                x: 1,
+                y: 1,
+                w: image.size[0],
+                h: image.size[1],
+            },
+        })
+    }
+
+    /// Notes that this frame draws the picture.
+    fn mark(&self, image: &Image) {
+        image.used.set(self.frame);
+        if image.placed().is_none() {
+            image.wanted.set(true);
+        }
     }
 
     pub(crate) fn mask(&self, name: &str, rect: Rect, rotation: Rotation) -> Mask {
@@ -392,14 +1027,16 @@ impl Images {
         if rect.size.min_element() <= 0.0 || !rect.size.is_finite() {
             return Mask::EMPTY;
         }
+        self.mark(image);
+        let region = self.place_of(image);
         let origin = (rotation.inverse(Vec2::ZERO) - rect.min) / rect.size;
         Mask {
-            uv: image.region.blit.uv(IMAGE_SIDE),
+            uv: region.blit.uv(IMAGE_SIDE),
             x: [
                 rotation.axis.x / rect.size.x,
                 rotation.axis.y / rect.size.x,
                 origin.x,
-                image.region.page as f32 + 1.0,
+                region.page as f32 + 1.0,
             ],
             y: [
                 -rotation.axis.y / rect.size.y,
@@ -414,7 +1051,7 @@ impl Images {
     /// coordinates.
     #[cfg(test)]
     pub(crate) fn region(&self, name: &str) -> Option<[f32; 4]> {
-        Some(self.names.get(name)?.region.blit.uv(IMAGE_SIDE))
+        Some(self.names.get(name)?.region?.blit.uv(IMAGE_SIDE))
     }
 
     pub(crate) fn draw_target(
@@ -455,7 +1092,7 @@ impl Images {
         let ImageRegion {
             page,
             blit: mut region,
-        } = image.region;
+        } = self.place_of(image);
         if let Some([cols, rows, index]) = fill.cell {
             if !region.w.is_multiple_of(cols) || !region.h.is_multiple_of(rows) {
                 return;
@@ -528,6 +1165,10 @@ impl Images {
             }
         }
         let end = paint.instances.len() as u32;
+        // One scrolled or clipped away does not have to be there.
+        if (start as u32) < end {
+            self.mark(image);
+        }
         if fill.multiply && (start as u32) < end {
             if let Some(last) = paint.multiply.last_mut()
                 && last.end == start as u32
@@ -536,6 +1177,48 @@ impl Images {
             } else {
                 paint.multiply.push(start as u32..end);
             }
+        }
+    }
+}
+
+/// Turns the stand-in coordinates of the pictures in `places`, sorted by slot, into those of their
+/// place on the sheet, which can hold them at another size.
+fn point_at(paint: &mut Paint, places: &[(u32, [u32; 2], ImageRegion)]) {
+    let side = IMAGE_SIDE as f32;
+    let find = |page: f32| {
+        let slot = (page as u32).checked_sub(WAITING)?;
+        let index = places.binary_search_by_key(&slot, |place| place.0).ok()?;
+        let (_, size, ImageRegion { page, blit }) = places[index];
+        let scale = [
+            blit.w as f32 / size[0] as f32,
+            blit.h as f32 / size[1] as f32,
+        ];
+        let corner = [blit.x as f32, blit.y as f32];
+        // `inset` moves a coordinate back onto a texel's edge while it is scaled.
+        let map = move |uv: f32, axis: usize, inset: f32| {
+            (corner[axis] + (uv * side - inset - 1.0) * scale[axis] + inset) / side
+        };
+        Some((page as f32, scale[0], map))
+    };
+    for quad in &mut paint.instances {
+        if quad.parameters[0] == 3.0
+            && let Some((page, scale, map)) = find(quad.parameters[1])
+        {
+            quad.parameters[1] = page;
+            quad.uv = std::array::from_fn(|i| map(quad.uv[i], i % 2, 0.0));
+            if quad.parameters[2] > 0.0 {
+                quad.parameters[2] /= scale;
+            } else if quad.parameters[2] < 0.0 {
+                // A cell of a sheet: its bounds lie half a texel inside.
+                quad.parameters[2] = -map(-quad.parameters[2], 0, 0.5);
+                quad.border[1] = map(quad.border[1], 1, 0.5);
+                quad.border[2] = map(quad.border[2], 0, -0.5);
+                quad.border[3] = map(quad.border[3], 1, -0.5);
+            }
+        }
+        if let Some((page, _, map)) = find(quad.mask.x[3] - 1.0) {
+            quad.mask.x[3] = page + 1.0;
+            quad.mask.uv = std::array::from_fn(|i| map(quad.mask.uv[i], i % 2, 0.0));
         }
     }
 }
@@ -549,7 +1232,22 @@ impl Images {
         self.pages[0].shelf.place(2046, 2046, IMAGE_SIDE).unwrap();
         self.register(name, [8, 8], pixels).unwrap();
         self.pages[0] = first;
-        assert_eq!(self.names.get(name).unwrap().region.page, 1);
+        assert_eq!(self.names.get(name).unwrap().region.unwrap().page, 1);
+    }
+}
+
+#[cfg(test)]
+impl Images {
+    fn allocate(&mut self, w: u32, h: u32) -> Option<ImageRegion> {
+        allocate(&mut self.pages, self.page_limit, w, h)
+    }
+
+    pub(crate) fn is_ready(&self, name: &str) -> bool {
+        self.names[name].ready
+    }
+
+    pub(crate) fn limit_pages(&mut self, pages: u32) {
+        self.page_limit = pages;
     }
 }
 
@@ -681,7 +1379,7 @@ mod tests {
                     (page, 1, if page == 0 { 507 } else { 1 })
                 );
             }
-            assert!(images.allocate(1920, 1080).is_err());
+            assert!(images.allocate(1920, 1080).is_none());
         }
     }
 
@@ -696,7 +1394,6 @@ mod tests {
             compare_placements(seed, IMAGE_SIDE, page_limit, false, |w, h, _| {
                 images
                     .allocate(w, h)
-                    .ok()
                     .map(|r| (r.page, [r.blit.x, r.blit.y]))
             });
         }
@@ -708,7 +1405,7 @@ mod tests {
         for i in 0..16 * IMAGE_PAGES {
             assert_eq!(images.allocate(510, 510).unwrap().page, i / 16);
         }
-        assert!(images.allocate(510, 510).is_err());
+        assert!(images.allocate(510, 510).is_none());
     }
 
     #[test]
@@ -798,6 +1495,239 @@ mod tests {
             &mut paint,
         );
         assert_eq!(paint.instances[0].parameters, second.parameters);
+        Ok(())
+    }
+
+    fn solid(size: [u32; 2], shade: u8) -> Vec<u8> {
+        vec![shade; (size[0] * size[1] * 4) as usize]
+    }
+
+    /// Composes and settles a frame that draws `names`.
+    fn frame(images: &mut Images, names: &[&str]) -> Paint {
+        let rect = Rect::new(Vec2::ZERO, Vec2::splat(64.0));
+        let mut paint = Paint {
+            clip: rect,
+            ..Paint::default()
+        };
+        images.begin(false);
+        for name in names {
+            images.draw(name, rect, ImageFill::default(), [1.; 4], &mut paint);
+        }
+        images.settle(&mut paint);
+        paint
+    }
+
+    fn on_sheet(paint: &Paint) -> bool {
+        (paint.instances.iter()).all(|quad| quad.parameters[1] < WAITING as f32)
+    }
+
+    #[test]
+    fn a_full_sheet_makes_room_for_what_is_drawn() -> Result<(), Error> {
+        let mut images = Images::default();
+        images.limit_pages(2);
+        let size = [2046, 2046];
+        for name in ["a", "b", "c", "d"] {
+            images.register(name, size, &solid(size, 9))?;
+        }
+        assert_eq!(images.pages.len(), 2);
+        assert!(!images.is_ready("c"));
+        for drawn in [["a", "b"], ["c", "d"], ["b", "c"]] {
+            let paint = frame(&mut images, &drawn);
+            assert!(on_sheet(&paint));
+            assert_ne!(
+                paint.instances[0].parameters[1],
+                paint.instances[1].parameters[1]
+            );
+            for name in ["a", "b", "c", "d"] {
+                assert_eq!(images.is_ready(name), drawn.contains(&name), "{name}");
+            }
+        }
+        // It can never fit.
+        assert!(
+            images
+                .register("e", [2047, 1], &solid([2047, 1], 0))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_frame_that_draws_too_much_shrinks_a_picture_until_there_is_room() -> Result<(), Error> {
+        let mut images = Images::default();
+        images.limit_pages(1);
+        images.register("a", [2046, 1500], &solid([2046, 1500], 9))?;
+        images.register("b", [2000, 1000], &solid([2000, 1000], 7))?;
+        let paint = frame(&mut images, &["a", "b"]);
+        assert!(on_sheet(&paint));
+        let [left, _, right, _] = paint.instances[1].uv;
+        assert_eq!((right - left) * IMAGE_SIDE as f32, 1000.);
+        assert!(images.is_busy());
+        for _ in 0..=TIDY {
+            frame(&mut images, &["b"]);
+        }
+        assert_eq!(images.names["b"].halved, 0);
+        assert!(!images.is_busy());
+        Ok(())
+    }
+
+    #[test]
+    fn a_picture_on_demand_is_read_when_it_is_drawn_and_leaves_when_it_is_not() -> Result<(), Error>
+    {
+        let mut images = Images::default();
+        let reads = std::rc::Rc::new(Cell::new(0));
+        let size = [1200, 1200];
+        for name in ["a", "b", "c", "d"] {
+            let reads = reads.clone();
+            let source = move || {
+                reads.set(reads.get() + 1);
+                Ok(solid(size, 9))
+            };
+            images.register_on_demand(name, OnDemandImage::new(size, source))?;
+        }
+        assert_eq!((reads.get(), images.pages.len()), (0, 0));
+        assert!(on_sheet(&frame(&mut images, &["a", "b", "c", "d"])));
+        assert_eq!((reads.get(), images.pages.len()), (4, 4));
+        for _ in 0..KEEP + TIDY {
+            frame(&mut images, &["d"]);
+        }
+        assert_eq!((reads.get(), images.pages.len()), (4, 1));
+        assert!(on_sheet(&frame(&mut images, &["a", "d"])));
+        assert_eq!(reads.get(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn strips_wait_behind_the_preview_and_keep_to_the_budget() -> Result<(), Error> {
+        let mut images = Images::default();
+        let size = [1024, 2000];
+        let there = std::rc::Rc::new(Cell::new(false));
+        let ready = there.clone();
+        let image = OnDemandImage::in_strips(size, 128, move |strip| {
+            let rows = 128.min(2000 - strip * 128);
+            Ok(ready.get().then(|| solid([1024, rows], 9)))
+        });
+        images.register_on_demand("sky", image.preview([8, 16], solid([8, 16], 9)))?;
+        let width = |paint: &Paint| {
+            let [left, _, right, _] = paint.instances[0].uv;
+            (right - left) * IMAGE_SIDE as f32
+        };
+        // A download that has not come yet.
+        for _ in 0..3 {
+            assert_eq!(width(&frame(&mut images, &["sky"])), 8.);
+            assert!(images.is_busy());
+        }
+        there.set(true);
+        let mut frames = 0;
+        while !images.is_ready("sky") {
+            assert_eq!(width(&frame(&mut images, &["sky"])), 8.);
+            let sent: usize = images.names["sky"]
+                .pending
+                .drain(..)
+                .map(|(_, rows)| rows.len())
+                .sum();
+            assert!(sent > 0 && sent < STEP_BYTES + 2 * 128 * 1026 * 4, "{sent}");
+            frames += 1;
+        }
+        assert!(frames >= 8, "{frames}");
+        assert_eq!(width(&frame(&mut images, &["sky"])), 1024.);
+        assert!(!images.is_busy());
+        Ok(())
+    }
+
+    #[test]
+    fn prefetching_ends_for_pictures_that_come_fail_or_find_no_room() -> Result<(), Error> {
+        let mut images = Images::default();
+        images.limit_pages(1);
+        let size = [2046, 2046];
+        for name in ["first", "second"] {
+            let image = OnDemandImage::new(size, move || Ok(solid(size, 9)));
+            images.register_on_demand(name, image)?;
+        }
+        let broken = OnDemandImage::new([8, 8], || Err("gone".into()));
+        images.register_on_demand("broken", broken)?;
+        let names = ["first", "second", "broken", "unknown"];
+        let mut frames = 0;
+        while !names
+            .map(|name| images.prefetch(name))
+            .iter()
+            .all(|&done| done)
+        {
+            frame(&mut images, &[]);
+            frames += 1;
+            assert!(frames < 10);
+        }
+        assert!(images.is_ready("first") && !images.is_ready("second"));
+        // Drawn, it comes all the same. A broken one draws nothing.
+        assert!(on_sheet(&frame(&mut images, &["second"])));
+        assert!(!on_sheet(&frame(&mut images, &["broken"])));
+        Ok(())
+    }
+
+    #[test]
+    fn previews_go_with_their_picture() -> Result<(), Error> {
+        let mut images = Images::default();
+        let image = || {
+            OnDemandImage::new([8, 8], || Ok(solid([8, 8], 9))).preview([2, 2], solid([2, 2], 9))
+        };
+        images.register_on_demand("menu/a", image())?;
+        images.register_on_demand("menu/b", image())?;
+        assert!(images.unregister("menu/a"));
+        assert_eq!(images.clear("menu/"), 1);
+        images.register_on_demand("c", image())?;
+        images.register("c", [8, 8], &solid([8, 8], 9))?;
+        assert_eq!(images.names.len(), 1);
+        assert!(images.unregister("c"));
+        assert_eq!((images.names.len(), images.pages.len()), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn coordinates_scale_with_the_place_a_picture_gets() -> Result<(), Error> {
+        let mut images = Images::default();
+        images.limit_pages(1);
+        let rect = Rect::new(Vec2::ZERO, Vec2::splat(64.0));
+        let fills = [
+            ImageFill {
+                cell: Some([2, 1, 1]),
+                ..Default::default()
+            },
+            ImageFill {
+                tile_scale: Some(2.),
+                ..Default::default()
+            },
+        ];
+        // The first picture fills the sheet, so the second one is halved.
+        images.register("full", [2046, 1900], &solid([2046, 1900], 9))?;
+        images.register("sheet", [256, 256], &solid([256, 256], 9))?;
+        let mut paint = Paint {
+            clip: rect,
+            ..Paint::default()
+        };
+        images.begin(false);
+        images.draw("full", rect, ImageFill::default(), [1.; 4], &mut paint);
+        for fill in fills {
+            images.draw("sheet", rect, fill, [1.; 4], &mut paint);
+        }
+        paint.mask = Some(images.mask("sheet", rect, Rotation::IDENTITY));
+        images.draw("full", rect, ImageFill::default(), [1.; 4], &mut paint);
+        images.settle(&mut paint);
+        let blit = images.names["sheet"].region.unwrap().blit;
+        assert_eq!([blit.w, blit.h], [128, 128]);
+        let side = IMAGE_SIDE as f32;
+        let corner = [blit.x as f32, blit.y as f32];
+        let [_, cell, tile, masked] = &paint.instances[..] else {
+            panic!("four quads");
+        };
+        let texels = |uv: [f32; 4]| std::array::from_fn(|i| uv[i] * side - corner[i % 2]);
+        assert_eq!(texels(cell.uv), [64., 0., 128., 128.]);
+        assert_eq!(-cell.parameters[2] * side - corner[0], 64.5);
+        assert_eq!(cell.border[1] * side - corner[1], 0.5);
+        assert_eq!(cell.border[2] * side - corner[0], 127.5);
+        assert_eq!(cell.border[3] * side - corner[1], 127.5);
+        assert_eq!(texels(tile.uv), [0., 0., 128., 128.]);
+        assert_eq!(tile.parameters[2], 4.);
+        assert_eq!(texels(masked.mask.uv), [0., 0., 128., 128.]);
+        assert_eq!(masked.mask.x[3], 1.);
         Ok(())
     }
 }

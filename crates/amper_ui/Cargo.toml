@@ -29,6 +29,7 @@ rustc-hash = "2"
 log.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
+web-time.workspace = true
 
 [features]
 webgpu = ["amper_render/webgpu"]

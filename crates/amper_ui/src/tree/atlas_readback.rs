@@ -362,6 +362,114 @@ fn a_sourced_image_keeps_no_pixels_and_survives_growth_and_a_new_renderer() {
     assert_eq!(calls.get(), 2);
 }
 
+/// Texels that differ everywhere, so that a wrong row, column or strip shows.
+fn pattern([w, h]: [u32; 2], seed: u32) -> Vec<u8> {
+    (0..w * h)
+        .flat_map(|i| {
+            let [x, y] = [i % w, i / w];
+            [x * 7 + seed, y * 5 + seed, (x ^ y) + seed * 31, 255].map(|c| c as u8)
+        })
+        .collect()
+}
+
+#[test]
+fn pictures_on_demand_show_their_own_texels_through_eviction_packing_and_a_lost_renderer() {
+    let instance = w::Instance::default();
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+    let gpu = GpuCx::new(&device, &queue);
+    let mut ui = Ui::default();
+    ui.set_target_format(w::TextureFormat::Rgba8Unorm);
+    const SIZE: [u32; 2] = [100, 120];
+    let names: Vec<String> = (0..6).map(|i| format!("p{i}")).collect();
+    for (i, name) in names.iter().enumerate() {
+        let source = move |strip: u32| {
+            let rows = pattern(SIZE, i as u32);
+            let row = 100 * 4;
+            let from = strip as usize * 50 * row;
+            Ok(Some(rows[from..rows.len().min(from + 50 * row)].to_vec()))
+        };
+        let image = crate::OnDemandImage::in_strips(SIZE, 50, source);
+        ui.register_image_on_demand(name, image).unwrap();
+    }
+    ui.register_image("kept", SIZE, &pattern(SIZE, 40)).unwrap();
+    // Three of these need three pages.
+    let tall = [1100, 1100];
+    for name in ["x", "y", "z"] {
+        let image = crate::OnDemandImage::new(tall, move || Ok(vec![200; 1100 * 1100 * 4]));
+        ui.register_image_on_demand(name, image).unwrap();
+    }
+    let show = |ui: &mut Ui, name: &str| {
+        ui.compose([128, 128], Mat4::IDENTITY);
+        ui.images.draw(
+            name,
+            Rect::new(Vec2::ZERO, Vec2::new(100., 120.)),
+            Default::default(),
+            [1.; 4],
+            &mut ui.paint,
+        );
+        ui.ui_range = 0..ui.paint.instances.len() as u32;
+        ui.upload(&gpu);
+    };
+    let check = |ui: &mut Ui, name: &str, seed: u32| {
+        show(ui, name);
+        let frame = readback(ui, &gpu);
+        ui.frame_submitted();
+        for (y, row) in pattern(SIZE, seed).as_chunks::<400>().0.iter().enumerate() {
+            assert_eq!(&frame[y * 512..][..400], row, "{name}, row {y}");
+        }
+    };
+    for (i, name) in names.iter().enumerate() {
+        check(&mut ui, name, i as u32);
+    }
+    let small = ui.images.cpu_bytes();
+    for name in ["x", "y", "z"] {
+        show(&mut ui, name);
+    }
+    check(&mut ui, "kept", 40);
+    assert_eq!(ui.renderer.as_ref().unwrap().image_pages(), 3);
+    assert!(ui.images.cpu_bytes() < small + 10_000, "no second copy");
+
+    // The large ones are not drawn any more: the sheet is packed and the others move on the card.
+    for frame in 0..700 {
+        let i = frame % 3;
+        ui.images.begin(false);
+        for name in [&names[i], &names[i + 3]] {
+            assert!(ui.images.prefetch(name));
+        }
+    }
+    check(&mut ui, "p3", 3);
+    assert_eq!(ui.renderer.as_ref().unwrap().image_pages(), 1);
+    assert!(!ui.images.is_ready("x"));
+    for (i, name) in names.iter().enumerate() {
+        assert!(ui.images.is_ready(name));
+        check(&mut ui, name, i as u32);
+    }
+    check(&mut ui, "kept", 40);
+
+    // The device is lost between two frames, and once between composing and drawing.
+    ui.renderer = None;
+    check(&mut ui, "p2", 2);
+    check(&mut ui, "kept", 40);
+    ui.renderer = None;
+    ui.upload(&gpu);
+    let frame = readback(&ui, &gpu);
+    assert_eq!(&frame[..400], &pattern(SIZE, 40)[..400]);
+    for (i, name) in names.iter().enumerate() {
+        check(&mut ui, name, i as u32);
+    }
+
+    // With a single page, everything still draws in turn.
+    ui.images.limit_pages(1);
+    for name in ["x", "p4", "y", "p5", "z"] {
+        match name.strip_prefix('p') {
+            Some(i) => check(&mut ui, name, i.parse().unwrap()),
+            None => show(&mut ui, name),
+        }
+    }
+    check(&mut ui, "kept", 40);
+}
+
 #[test]
 fn an_interface_is_still_only_while_nothing_on_it_changes() {
     let instance = w::Instance::default();

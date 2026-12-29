@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, ops::Range};
 mod images;
 
 pub(crate) use images::Images;
+pub use images::OnDemandImage;
 use images::{IMAGE_SIDE, image_layers};
 
 pub type Rgba = [f32; 4];
@@ -602,7 +603,7 @@ impl Shelf {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Blit {
     pub(crate) x: u32,
     pub(crate) y: u32,
@@ -782,21 +783,43 @@ fn image_texture(device: &Device, pages: u32, height: u32) -> Texture {
     )
 }
 
-/// Copies what an atlas holds into the same place of its replacement.
-fn copy_layers(gpu: &GpuCx<'_>, old: &Texture, new: &Texture) {
-    let layers = old.depth_or_array_layers().min(new.depth_or_array_layers());
+/// Copies what an atlas holds into its replacement: the pairs of old and new areas in `moves`, or
+/// everything into the same place if there are none.
+fn copy_layers(gpu: &GpuCx<'_>, old: &Texture, new: &Texture, moves: &[[(u32, Blit); 2]]) {
     amper_client_core::heap_scope!(Wgpu, {
         // Commit independently of the caller's encoder, so later writes land on top.
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_texture(
-            old.as_image_copy(),
-            new.as_image_copy(),
-            Extent3d {
-                width: old.width(),
-                height: old.height().min(new.height()),
-                depth_or_array_layers: layers,
-            },
-        );
+        if moves.is_empty() {
+            encoder.copy_texture_to_texture(
+                old.as_image_copy(),
+                new.as_image_copy(),
+                Extent3d {
+                    width: old.width(),
+                    height: old.height().min(new.height()),
+                    depth_or_array_layers: old
+                        .depth_or_array_layers()
+                        .min(new.depth_or_array_layers()),
+                },
+            );
+        }
+        for &[(from, area), (to, place)] in moves {
+            let at = |layer, Blit { x, y, .. }| Origin3d { x, y, z: layer };
+            encoder.copy_texture_to_texture(
+                TexelCopyTextureInfo {
+                    origin: at(from, area),
+                    ..old.as_image_copy()
+                },
+                TexelCopyTextureInfo {
+                    origin: at(to, place),
+                    ..new.as_image_copy()
+                },
+                Extent3d {
+                    width: area.w,
+                    height: area.h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         gpu.queue.submit([encoder.finish()]);
     });
 }
@@ -1047,16 +1070,23 @@ impl Renderer {
 
     /// Fits the image texture to the pages in use, keeping what it holds. True if there is a
     /// new texture, which must be bound.
-    fn fit_images(&mut self, gpu: &GpuCx<'_>, images: &Images, new: bool) -> bool {
-        let pages = image_layers(self.image_pages, images.allocated_layers());
+    fn fit_images(&mut self, gpu: &GpuCx<'_>, images: &mut Images, new: bool) -> bool {
+        let moves = images.take_moves();
+        let packed = !moves.is_empty() && !new;
+        let pages = if packed {
+            images.allocated_layers()
+        } else {
+            image_layers(self.image_pages, images.allocated_layers())
+        };
         let mut height = images.height();
-        if pages >= self.image_pages {
+        if pages >= self.image_pages && !packed {
             height = height.max(self.images.height());
         }
         let was = std::mem::replace(&mut self.image_pages, pages);
         // Another page count can need the same layers, because GL pads one page to two.
         let resized = pages > 0
-            && (self.images.height() < height
+            && (packed
+                || self.images.height() < height
                 || was != pages
                     && (was == 0
                         || height < self.images.height()
@@ -1066,7 +1096,7 @@ impl Renderer {
             let texture = image_texture(gpu.device, pages, height);
             // A new renderer's texture holds nothing yet, and one without pages is a placeholder.
             if !new && was > 0 {
-                copy_layers(gpu, &self.images, &texture);
+                copy_layers(gpu, &self.images, &texture, &moves);
             }
             self.image_use
                 .replace(std::mem::replace(&mut self.images, texture));
@@ -1079,7 +1109,7 @@ impl Renderer {
     }
 
     /// Gives empty image pages back in a frame that draws nothing.
-    pub(crate) fn shrink_images(&mut self, gpu: &GpuCx<'_>, images: &Images) {
+    pub(crate) fn shrink_images(&mut self, gpu: &GpuCx<'_>, images: &mut Images) {
         if image_layers(self.image_pages, images.allocated_layers()) < self.image_pages
             && self.fit_images(gpu, images, false)
         {
@@ -1124,11 +1154,12 @@ impl Renderer {
         &mut self,
         gpu: &GpuCx<'_>,
         size: [u32; 2],
-        paint: &Paint,
+        paint: &mut Paint,
         images: &mut Images,
         text: &mut crate::text::Text,
         new: bool,
     ) -> FrameUploads {
+        images.settle(paint);
         let resized = self.fit_images(gpu, images, new);
         let image_pages = self.image_pages;
         let glyph_pages = text.atlas_layers();
@@ -1173,6 +1204,7 @@ impl Renderer {
         self.still = !new
             && !viewport_changed
             && !images.is_dirty()
+            && !images.is_busy()
             && changed.is_empty()
             && self.drawn == paint.instances.len();
         self.drawn = paint.instances.len();
