@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.34]
+
 ### Added
 
 - `RenderSetup::mobile_msaa` draws the scene with four samples per pixel on the
@@ -16,6 +18,11 @@ change a JSON key.
 - `SceneGpu` gained the public field `samples`, the sample count of the scene
   targets. A game pass that draws into the scene takes it in place of
   `Preset::samples`, and code that builds a `SceneGpu` itself has to set it.
+
+### Security
+
+- `zbus` 5.19.2 and `zvariant` 5.15.2 fix RUSTSEC-2026-0740 and RUSTSEC-2026-0741.
+  Another program on the Linux message bus could use up memory or end the connection.
 
 ## [0.3.33]
 
