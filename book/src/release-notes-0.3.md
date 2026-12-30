@@ -197,6 +197,20 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.34
+
+To upgrade from `v0.3.33`, change all Amper tags to `v0.3.34`, including
+the `wgpu-hal` patch. No data changes are required. Source changes are needed
+only in code that builds a `SceneGpu` itself: set its new field `samples`.
+
+- `RenderStatus::set_supersampling` draws a High scene up to 1.5 times as large as
+  the window. A game may change it on any frame, and a scale the player chose wins.
+- `RenderSetup::mobile_msaa` gives the Mobile preset four samples per pixel where the
+  device can resolve them. WebGL2 keeps one. A custom pass that draws into the scene
+  then takes its sample count from `SceneGpu::samples`.
+
+Both are off by default. See [video options](video-options.md).
+
 ## 0.3.33
 
 To upgrade from `v0.3.32`, change all Amper tags to `v0.3.33`, including

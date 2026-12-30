@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.34]
+
 ### Added
 
 - `RenderSetup::mobile_msaa` draws the scene with four samples per pixel on the
