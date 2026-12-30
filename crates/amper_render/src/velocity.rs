@@ -704,7 +704,12 @@ impl Lens {
         };
         let jitter_uv = jitter(self.index, t.size).w_axis * 0.5;
         let params = Params {
-            blur: [e.object_blur_only as u8 as f32, 0., 0., 0.],
+            blur: [
+                e.object_blur_only as u8 as f32,
+                (r.format.samples > 1) as u8 as f32,
+                0.,
+                0.,
+            ],
             earlier: if self.index < 2 { prev } else { self.earlier },
             jitter_uv: [
                 jitter_uv.x,

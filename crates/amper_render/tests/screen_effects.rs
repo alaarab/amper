@@ -2457,7 +2457,13 @@ fn camera_effect_images() -> Result<(), Error> {
     };
     let left = scene(-0.28);
     let right = scene(0.28);
-    for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+    for (preset, mobile_msaa) in [
+        (Preset::High, false),
+        (Preset::Medium, false),
+        (Preset::Mobile, false),
+        (Preset::Mobile, true),
+    ] {
+        setup.mobile_msaa = mobile_msaa;
         let mut r = Renderer::new(&gpu, FORMAT, preset, &setup)?;
         let shot = |r: &mut Renderer, s| capture(&gpu, r, s, SceneOverlays::default());
         let reference = shot(&mut r, &right)?;
@@ -2494,11 +2500,11 @@ fn camera_effect_images() -> Result<(), Error> {
         let still = shot(&mut r, &right)?;
         assert!(
             edge(&moving) < edge(&still),
-            "object velocity on {preset:?}"
+            "object velocity on {preset:?} {mobile_msaa}"
         );
         assert!(
             pixel(&moving, 20, 32)[1] > pixel(&still, 20, 32)[1] + 8,
-            "external shutter on {preset:?}"
+            "external shutter on {preset:?} {mobile_msaa}"
         );
         images.push(moving);
         let pan = capture_camera::<false>(
@@ -2603,7 +2609,10 @@ fn camera_effect_images() -> Result<(), Error> {
         assert!(pixel(&scaled, 45, 32)[0].abs_diff(pixel(&reference, 45, 32)[0]) < 3);
         images.push(scaled);
         if let Ok(dir) = std::env::var("AMPER_LENS_CAPTURE") {
-            std::fs::write(format!("{dir}/{preset:?}.rgba"), images.concat())?;
+            std::fs::write(
+                format!("{dir}/{preset:?}-{mobile_msaa}.rgba"),
+                images.concat(),
+            )?;
         }
     }
     Ok(())
