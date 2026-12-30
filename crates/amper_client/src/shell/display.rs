@@ -1209,6 +1209,7 @@ impl SurfaceGpu {
         ) && supports(depth, Flags::MULTISAMPLE_X4);
         crate::video::Capabilities {
             hdr_msaa,
+            large_mobile: false,
             recovering: false,
             deferred: false,
             starting: false,

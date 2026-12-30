@@ -2281,10 +2281,14 @@ impl Renderer {
 
     fn view_scale(&self, frame: &FrameGpu<'_>) -> f32 {
         self.manual_scale.unwrap_or_else(|| {
-            frame
-                .render_scale
-                .min(self.format.preset.scale())
-                .clamp(0.5, 1.0)
+            let preset = self.format.preset;
+            // Mobile's limit is meant for one sample. A game that asked for four picks the size.
+            let limit = if preset == Preset::Mobile && self.format.samples > 1 {
+                1.0
+            } else {
+                preset.scale()
+            };
+            frame.render_scale.min(limit).clamp(0.5, 1.0)
         })
     }
 

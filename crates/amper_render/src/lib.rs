@@ -1779,7 +1779,8 @@ pub struct RenderSetup {
     pub smooth_cutouts: bool,
     /// Draw the scene with four samples per pixel on [`Preset::Mobile`] too, where the device can
     /// resolve them, but not on WebGL2. Edges and thin lines hold together, for more memory and
-    /// some GPU time. The other presets keep their own count. Off by default.
+    /// some GPU time. The other presets keep their own count. The settings' render scale then counts
+    /// up to 1 on Mobile instead of up to 0.7, which stays the default size. Off by default.
     pub mobile_msaa: bool,
     /// Default image effects and colour grading.
     pub post: PostProcess,

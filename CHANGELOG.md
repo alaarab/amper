@@ -7,6 +7,12 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- On the Mobile preset with `RenderSetup::mobile_msaa`, the render scale of the settings
+  counts up to 1. It was held to 0.7, which is meant for one sample. The default stays 0.7.
+  A phone too slow for the larger scene goes back to 0.7 before its frame rate drops.
+
 ## [0.3.34]
 
 ### Added

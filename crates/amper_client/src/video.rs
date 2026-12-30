@@ -46,6 +46,8 @@ pub(crate) struct Capabilities {
     pub(crate) starting: bool,
     pub(crate) edge: u32,
     pub(crate) gl: bool,
+    /// The Mobile preset draws its scene as large as the settings ask.
+    pub(crate) large_mobile: bool,
     pub(crate) modes: Vec<PresentMode>,
 }
 
@@ -85,6 +87,7 @@ pub struct Video {
     handheld: bool,
     gamescope: bool,
     hdr_msaa: bool,
+    large_mobile: bool,
     scene: bool,
     particles: bool,
     save_failed: bool,
@@ -251,6 +254,7 @@ impl Video {
             handheld: false,
             gamescope: false,
             hdr_msaa: !gl,
+            large_mobile: false,
             scene: true,
             particles: true,
             save_failed: false,
@@ -287,10 +291,12 @@ impl Video {
         if !cx.video_caps.modes.is_empty()
             && (self.gl != cx.video_caps.gl
                 || self.modes != cx.video_caps.modes
-                || self.hdr_msaa != cx.video_caps.hdr_msaa)
+                || self.hdr_msaa != cx.video_caps.hdr_msaa
+                || self.large_mobile != cx.video_caps.large_mobile)
         {
             self.gl = cx.video_caps.gl;
             self.hdr_msaa = cx.video_caps.hdr_msaa;
+            self.large_mobile = cx.video_caps.large_mobile;
             self.modes.clone_from(&cx.video_caps.modes);
             self.last = None;
         }
@@ -580,6 +586,7 @@ impl Video {
                 d,
                 s,
                 self.gl || (row.key == "preset" && !self.hdr_msaa),
+                self.large_mobile,
             );
             if row.key == "monitor"
                 && s.placement
@@ -895,10 +902,21 @@ fn fallback_reason(reason: crate::shell::DisplayFallback) -> &'static str {
     }
 }
 
-fn label(key: &str, d: &DisplaySettings, s: &DisplayStatus, gl: bool) -> (String, bool) {
+fn label(
+    key: &str,
+    d: &DisplaySettings,
+    s: &DisplayStatus,
+    gl: bool,
+    large_mobile: bool,
+) -> (String, bool) {
     use WindowMode::*;
     let q = d.quality;
     let mobile = d.preset == QualityPreset::Mobile;
+    let ceiling = match d.render_profile().0 {
+        crate::render::Preset::Mobile if large_mobile => 1.0,
+        preset if gl => preset.fallback().scale(),
+        preset => preset.scale(),
+    };
     let i = output(d, s);
     let o = s.outputs.get(i);
     let modes = o.is_some_and(|o| !o.modes.is_empty());
@@ -991,11 +1009,7 @@ fn label(key: &str, d: &DisplaySettings, s: &DisplayStatus, gl: bool) -> (String
         ),
         "scale" if d.render_scale.is_some() && d.quality.scale_range[1] <= 1. => format!(
             "Render scale    /    {:.0}% (preset limit)",
-            100. * d.render_scale().min(if gl {
-                0.85
-            } else {
-                d.render_profile().0.scale()
-            })
+            100. * d.render_scale().min(ceiling)
         ),
         "scale" => format!(
             "Render scale    /    {}{:.0}%",
@@ -1005,11 +1019,7 @@ fn label(key: &str, d: &DisplaySettings, s: &DisplayStatus, gl: bool) -> (String
                 ""
             },
             d.render_scale
-                .unwrap_or_else(|| d.render_scale().min(if gl {
-                    0.85
-                } else {
-                    d.render_profile().0.scale()
-                }))
+                .unwrap_or_else(|| d.render_scale().min(ceiling))
                 * 100.
         ),
         "shadow" => format!(
@@ -1433,12 +1443,26 @@ mod tests {
                     key,
                     &DisplaySettings::default(),
                     &DisplayStatus::default(),
-                    true
+                    true,
+                    false
                 )
                 .1
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn the_scale_row_shows_what_a_phone_draws() {
+        let mut display = DisplaySettings::default();
+        display.set_preset(QualityPreset::Mobile);
+        let status = DisplayStatus::default();
+        let shown = |d: &DisplaySettings, gl, large| label("scale", d, &status, gl, large).0;
+        assert!(shown(&display, false, true).ends_with("Auto  70%"));
+        display.render_scale = Some(0.85);
+        assert!(shown(&display, false, true).contains("85%"));
+        assert!(shown(&display, false, false).contains("70%"));
+        assert!(shown(&display, true, false).contains("70%"), "WebGL2");
     }
 
     #[test]

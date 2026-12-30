@@ -282,7 +282,12 @@ scale, or a scale the player kept on this page above the preset's limits, wins.
 resolve them. WebGL2 keeps one. It is set in `Game::init`, is off by default, and leaves the other
 presets alone. A
 custom pass that draws into the scene must build its pipeline with `SceneGpu::samples`, not with
-`Preset::samples`.
+`Preset::samples`. With four samples, `DisplaySettings::render_scale` counts up to 1 on Mobile
+instead of up to 0.7. The size stays at 0.7 until the game or the player sets it. A phone that
+cannot hold its frame rate with a larger scene goes back to 0.7 after about four seconds and stays
+there until the app ends. Time spent loading does not count. Only if that is not enough does it
+drop to 30 frames per second. A scale
+the player kept on this page above the preset's limits is left alone.
 
 The default particle row reads Game managed. To enable it, call
 `.with_particle_budget()` on the loaded page. The normal desktop status line

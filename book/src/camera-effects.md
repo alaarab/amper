@@ -30,7 +30,8 @@ The [look points](look-bench.md#one-scene-per-point) example shows each switch i
 1. Set the main camera's view matrix in `FrameGpu.view`. Use metres for world
    distances. Set `FrameGpu.render_scale` to 0.75 to draw the scene at three
    quarters of the display width and height. The renderer clamps the scale
-   between 0.5 and the preset ceiling (1, 0.85 or 0.7). UI stays full size.
+   between 0.5 and the preset ceiling (1, 0.85 or 0.7; Mobile with four samples
+   goes up to 1). UI stays full size.
 2. Set the effects on your scene. They start disabled and stay set until you
    change them, so set them once and again when a player changes a setting.
    `RenderSetup::camera_effects` holds the starting values.
