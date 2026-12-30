@@ -326,9 +326,9 @@ pub struct InitCx<'a> {
 }
 
 impl InitCx<'_> {
-    /// Show the game's UI while the desktop Vulkan, Metal or D3D12 renderer builds.
+    /// Show the game's UI while the Vulkan, Metal or D3D12 renderer builds, on desktop and iOS.
     ///
-    /// Off by default. Other backends, mobile and headless runs keep their startup policy.
+    /// Off by default. Other backends, Android and headless runs keep their startup policy.
     /// Simulation, input, audio and asset loading run from the first frame. Until
     /// [`RenderStatus::pipelines_warm`] returns true, drawing includes the clear, any
     /// diagnostic triangle and both UI layers. Scene targets are unavailable to UI.
@@ -954,6 +954,10 @@ impl<G: Game> Runtime<G> {
         };
         if interactive && let Err(error) = enable(&mut audio) {
             log::warn!("could not enable audio output: {error}");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if interactive {
+            crate::shell::timing::mark("audio", "");
         }
         let mut ui = Ui::default();
         let mut input = Input::with_capacity(c.actions);
