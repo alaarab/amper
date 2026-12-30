@@ -197,6 +197,18 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.35
+
+To upgrade from `v0.3.34`, change all Amper tags to `v0.3.35`, including
+the `wgpu-hal` patch. No source or data changes are required.
+
+- With `RenderSetup::mobile_msaa`, the render scale of the settings now counts up to 1 on
+  the Mobile preset. It was held to 0.7. A game that sets no scale keeps 0.7.
+- A phone that is too slow for the larger scene goes back to 0.7 and stays there until the
+  app ends. Its frame rate drops to 30 only if that is not enough.
+
+See [video options](video-options.md).
+
 ## 0.3.34
 
 To upgrade from `v0.3.33`, change all Amper tags to `v0.3.34`, including

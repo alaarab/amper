@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.35]
+
 ### Fixed
 
 - On the Mobile preset with `RenderSetup::mobile_msaa`, the render scale of the settings
