@@ -1379,8 +1379,11 @@ struct Compiling {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Compiling {
+    /// Whether the renderer can be built on a thread of its own beside the menu. On iOS a frozen
+    /// main thread would also let the system end the app. Android can take the window away
+    /// in between, and GL has one context for everything.
     fn supported(surface: &SurfaceGpu) -> bool {
-        !cfg!(any(target_os = "android", target_os = "ios"))
+        !cfg!(target_os = "android")
             && surface.gpu.adapter.get_info().backend != crate::render::wgpu::Backend::Gl
     }
 
@@ -1792,7 +1795,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         if !surface.playing() {
             self.config.intro = crate::Intro::None;
         }
-        // Only desktop menu-first leaves constructor edits pending. The
+        // Only native menu-first leaves constructor edits pending. The
         // initial renderer uses the adapter's negotiated startup profile.
         let confirmed = if staged && !cfg!(target_arch = "wasm32") {
             confirmed

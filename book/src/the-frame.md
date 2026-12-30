@@ -22,8 +22,8 @@ and GPU exist. It loads content, registers models and screens, sets up actions a
 ### Show a menu while desktop shaders compile
 
 Call `cx.menu_first()` in the constructor to show your own menu on desktop Vulkan,
-D3D12 and Metal. The choice belongs to this launch. Existing `AppConfig` literals
-stay valid and games that skip the call keep the startup placeholder. Mobile, GL,
+D3D12 and Metal, and on iOS. The choice belongs to this launch. Existing `AppConfig` literals
+stay valid and games that skip the call keep the startup placeholder. Android, GL,
 headless runs and [browser startup](browser.md#pack-material-startup) keep their usual behavior.
 
 The first successful presentation draws the clear color, the diagnostic triangle

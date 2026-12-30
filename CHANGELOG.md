@@ -7,6 +7,16 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- On iOS a game that calls `InitCx::menu_first` shows its menu while the graphics
+  pipelines are built behind it, as on a computer. They were built on the main thread
+  before the first picture, which took a minute and longer on a cold start.
+
+### Added
+
+- The startup marks `amper:surface` and `amper:audio`.
+
 ## [0.3.31]
 
 ### Fixed
