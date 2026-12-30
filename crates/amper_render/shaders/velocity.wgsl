@@ -1,6 +1,6 @@
 struct Settings {
     inverse: mat4x4f, previous: mat4x4f, view: mat4x4f,
-    lens: vec4f, flags: vec4f, extra: vec4f,
+    lens: vec4f, flags: vec4f, extra: vec4f, jitter_uv: vec4f, earlier: mat4x4f, blur: vec4f,
 }
 @group(0) @binding(0) var<uniform> settings: Settings;
 struct Motion {
@@ -38,7 +38,7 @@ fn skin(indices:vec4u,w:vec4f)->mat4x4f {
     let raw = textureLoad(depth,vec2i(v.clip.xy),0).rgb;
     let z = select(dot(raw, vec3f(16711680,65280,255))/16777215.,raw.x,settings.flags.x==0.);
     // A resolved MSAA sample can lie up to half a pixel from the centre.
-    let tolerance = 4./16777215. + select(0.5*fwidth(v.clip.z),0.,settings.flags.x>0.);
+    let tolerance = 4./16777215. + select(0.,0.5*fwidth(v.clip.z),settings.blur.y>0.);
     if abs(z-v.clip.z)>tolerance || v.old.w<=0. {discard;}
     let ndc = v.old.xyz/v.old.w;
     let uv = v.clip.xy/vec2f(textureDimensions(depth));

@@ -2457,7 +2457,13 @@ fn camera_effect_images() -> Result<(), Error> {
     };
     let left = scene(-0.28);
     let right = scene(0.28);
-    for preset in [Preset::High, Preset::Medium, Preset::Mobile] {
+    for (preset, mobile_msaa) in [
+        (Preset::High, false),
+        (Preset::Medium, false),
+        (Preset::Mobile, false),
+        (Preset::Mobile, true),
+    ] {
+        setup.mobile_msaa = mobile_msaa;
         let mut r = Renderer::new(&gpu, FORMAT, preset, &setup)?;
         let shot = |r: &mut Renderer, s| capture(&gpu, r, s, SceneOverlays::default());
         let reference = shot(&mut r, &right)?;
@@ -2494,11 +2500,11 @@ fn camera_effect_images() -> Result<(), Error> {
         let still = shot(&mut r, &right)?;
         assert!(
             edge(&moving) < edge(&still),
-            "object velocity on {preset:?}"
+            "object velocity on {preset:?} {mobile_msaa}"
         );
         assert!(
             pixel(&moving, 20, 32)[1] > pixel(&still, 20, 32)[1] + 8,
-            "external shutter on {preset:?}"
+            "external shutter on {preset:?} {mobile_msaa}"
         );
         images.push(moving);
         let pan = capture_camera::<false>(
@@ -2603,7 +2609,10 @@ fn camera_effect_images() -> Result<(), Error> {
         assert!(pixel(&scaled, 45, 32)[0].abs_diff(pixel(&reference, 45, 32)[0]) < 3);
         images.push(scaled);
         if let Ok(dir) = std::env::var("AMPER_LENS_CAPTURE") {
-            std::fs::write(format!("{dir}/{preset:?}.rgba"), images.concat())?;
+            std::fs::write(
+                format!("{dir}/{preset:?}-{mobile_msaa}.rgba"),
+                images.concat(),
+            )?;
         }
     }
     Ok(())
@@ -4515,6 +4524,174 @@ fn smooth_cutouts_grade_the_edge_on_high_and_change_nothing_else() -> Result<(),
             "{preset:?} {slanted}"
         );
     }
+    Ok(())
+}
+
+/// Pixels on the border of a tilted card that are neither the card nor what is behind it.
+fn blended_edge(preset: Preset, mobile_msaa: bool) -> Result<usize, Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let id = ModelId(0xff04);
+    let corner = |x: f32, y: f32| {
+        Vertex::with_tangent(
+            Vec3::new(x, y, 0.),
+            Vec3::Z,
+            Vec3::X.extend(1.),
+            glam::Vec2::ZERO,
+            [0; 4],
+            [0; 4],
+        )
+    };
+    let mut model = amper_render::primitives::model(
+        vec![
+            corner(-0.5, -0.5),
+            corner(0.5, -0.5),
+            corner(0.5, 0.5),
+            corner(-0.5, 0.5),
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+    );
+    model.materials.push(amper_assets::Material {
+        shading: amper_assets::Shading::Pbr,
+        base_color: [0.8, 0.8, 0.8, 1.],
+        double_sided: true,
+        metallic: 0.,
+        roughness: 0.9,
+        ..Default::default()
+    });
+    model.meshes[0].primitives[0].material = Some(0);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0., 0., 0., 1.]);
+    setup.mobile_msaa = mobile_msaa;
+    setup.register_model(id, model);
+    let mut scene = Scene::default();
+    scene.mesh(id, Affine3A::from_rotation_z(0.3), &Look::default());
+    let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+    // Scaling a smaller scene up would blend its edges too.
+    renderer.set_main_view_scale(Some(1.));
+    let image = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    let value = |i: usize| u32::from(image[i * 4 + 1]);
+    let count = image.len() / 4;
+    let full = (0..count).map(value).max().unwrap();
+    assert!(full > 40, "the card is lit: {full}");
+    Ok((0..count)
+        .filter(|&i| (15..85).contains(&(value(i) * 100 / full)))
+        .count())
+}
+
+#[test]
+fn mobile_blends_its_edges_only_when_the_game_asks_for_four_samples() -> Result<(), Error> {
+    let (before, after) = (
+        blended_edge(Preset::Mobile, false)?,
+        blended_edge(Preset::Mobile, true)?,
+    );
+    assert!(before == 0 && after >= 12, "{before} to {after}");
+    for preset in [Preset::Medium, Preset::High] {
+        assert_eq!(blended_edge(preset, false)?, blended_edge(preset, true)?);
+    }
+    Ok(())
+}
+
+/// What reads the scene depth sees the same distances with one sample and with four.
+#[test]
+fn mobile_with_four_samples_reads_the_depth_it_reads_with_one() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let sky = amper_render::sky::Sky::default().load(|_| unreachable!())?;
+    let reader = ModelId(0xff05);
+    let draw = |name: &str, mobile_msaa: bool| {
+        let (mut setup, mut scene) = corner();
+        setup.post.ao = amper_render::Ao::Off;
+        setup.post.ssao = None;
+        setup.mobile_msaa = mobile_msaa;
+        setup.volumetric_fog = false;
+        setup.fog = Some(Default::default());
+        setup.register_model(reader, crease());
+        // As much of it shows as there is room behind it, as a soft edge does.
+        let near = "@fragment fn near(v: Fragment) -> @location(0) vec4<f32> {
+            let behind = reconstruct_world(v.clip.xy, load_scene_depth(vec2<i32>(v.clip.xy)));
+            return vec4(0., 0., 1., 1.) * saturate(distance(behind, v.world) * 0.5);
+        }";
+        setup.set_material_module(
+            reader,
+            MaterialModule {
+                label: "near".into(),
+                source: near.into(),
+                passes: vec![MaterialPass::new(
+                    MaterialPhase::Transparent,
+                    "mesh_vertex",
+                    Some("near"),
+                )],
+                textures: vec![],
+            },
+        );
+        if name == "reflections" {
+            let reflections = amper_render::Reflections {
+                screen_space: true,
+                ..Default::default()
+            };
+            setup.stock_material = reflections.stock_material(&device);
+            setup.reflections = Some(reflections);
+        }
+        let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Mobile, &setup)?;
+        renderer.set_main_view_scale(Some(1.));
+        if !matches!(name, "fog" | "reflections") {
+            scene.skip_fog();
+        }
+        match name {
+            "fog" => scene.set_fog_medium(0.12, [0., 0., 1.]),
+            "reader" => scene.mesh(
+                reader,
+                Affine3A::from_translation(Vec3::Z),
+                &Look::default(),
+            ),
+            "reflections" => {
+                // Smaller, so that the sky shows round it.
+                scene.clear();
+                let half = Affine3A::from_scale(Vec3::splat(0.5));
+                scene.mesh(ModelId(0xff01), half, &Look::default());
+                scene.set_sky(&sky);
+                scene.set_fog_medium(0.12, [0., 0., 1.]);
+            }
+            "lens" => renderer.set_camera_effects(amper_render::CameraEffects {
+                dof: Some(amper_render::DepthOfField {
+                    focus_distance: 3.6,
+                    focal_length_mm: 150.,
+                    aperture_f_number: 0.7,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            _ => {}
+        }
+        capture_camera::<true>(
+            &gpu,
+            &mut renderer,
+            &scene,
+            SceneOverlays::default(),
+            0.,
+            [SIDE; 2],
+            Vec3::ZERO,
+        )
+    };
+    let bare = draw("bare", false)?;
+    let mut wrong = Vec::new();
+    for name in ["fog", "reader", "reflections", "lens"] {
+        let (one, four) = (draw(name, false)?, draw(name, true)?);
+        assert!(one != bare, "{name} changes the picture");
+        // Edges may differ: they are what the samples are for.
+        let apart = (0..SIDE * SIDE)
+            .map(|i| {
+                (
+                    pixel(&one, i % SIDE, i / SIDE),
+                    pixel(&four, i % SIDE, i / SIDE),
+                )
+            })
+            .filter(|(a, b)| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 4))
+            .count();
+        wrong.extend((apart >= 200).then_some((name, apart)));
+    }
+    assert!(wrong.is_empty(), "pixels that differ: {wrong:?}");
     Ok(())
 }
 

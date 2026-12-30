@@ -267,6 +267,23 @@ Editing scale overrides the preset limits used in 0.3.1. Manual scale runs
 from 50% to 200%. Supersampling stops at the device texture limit or
 16.4 million pixels. GL stops at 100%. Auto follows the preset.
 
+A game can add detail of its own where the player left the scale on Auto or at 100%:
+
+```rust
+// In present: supersample while frames have time to spare.
+cx.render.set_supersampling(if spare { 1.5 } else { 1.0 });
+```
+
+`RenderStatus::set_supersampling` takes 1 to 1.5 and counts only on High at full size, within the
+same limits. At 1.5 the scene has 2.25 times the pixels, so measure the frame time first. A smaller
+scale, or a scale the player kept on this page above the preset's limits, wins.
+
+`RenderSetup::mobile_msaa` gives the Mobile preset four samples per pixel where the device can
+resolve them. WebGL2 keeps one. It is set in `Game::init`, is off by default, and leaves the other
+presets alone. A
+custom pass that draws into the scene must build its pipeline with `SceneGpu::samples`, not with
+`Preset::samples`.
+
 The default particle row reads Game managed. To enable it, call
 `.with_particle_budget()` on the loaded page. The normal desktop status line
 then says the particle budget is editable. Trials, errors and platform

@@ -584,7 +584,12 @@ pub(crate) struct Pass {
 }
 impl Pass {
     /// Builds the sky pipeline and sampler for the supplied cube and depth format.
-    pub fn new(gpu: &GpuCx<'_>, preset: Preset, depth: TextureFormat, cube: &TextureView) -> Self {
+    pub fn new(
+        gpu: &GpuCx<'_>,
+        (preset, samples): (Preset, u32),
+        depth: TextureFormat,
+        cube: &TextureView,
+    ) -> Self {
         let device = gpu.device;
         let frag = ShaderStages::FRAGMENT;
         let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -625,7 +630,7 @@ impl Pass {
             ),
             ("behind", "background"),
             &layout,
-            (preset.samples(), Some((depth, CompareFunction::LessEqual))),
+            (samples, Some((depth, CompareFunction::LessEqual))),
             &[Some(preset.color_format().into())],
         );
         Self {
@@ -1023,7 +1028,14 @@ mod tests {
         let gpu = GpuCx::new(&device, &queue);
         let preset = Preset::Medium;
         let cube = cube(&gpu, preset);
-        let view = || Pass::new(&gpu, preset, TextureFormat::Depth32Float, &cube);
+        let view = || {
+            Pass::new(
+                &gpu,
+                (preset, preset.samples()),
+                TextureFormat::Depth32Float,
+                &cube,
+            )
+        };
         let mut shared = Panoramas::new();
         let mut show = |pass: &mut Pass, sky: Sky| {
             let source = Source { sky, pixels: None };
@@ -1094,7 +1106,12 @@ mod tests {
         let gpu = GpuCx::new(&device, &queue);
         let preset = Preset::Mobile;
         let cube = cube(&gpu, preset);
-        let mut pass = Pass::new(&gpu, preset, TextureFormat::Depth32Float, &cube);
+        let mut pass = Pass::new(
+            &gpu,
+            (preset, preset.samples()),
+            TextureFormat::Depth32Float,
+            &cube,
+        );
         let mut shared = Panoramas::new();
         let light = crate::DirectionalLight {
             direction: Vec3::Y,
@@ -1133,7 +1150,12 @@ mod tests {
         let gpu = GpuCx::new(&device, &queue);
         let preset = Preset::Mobile;
         let cube = cube(&gpu, preset);
-        let mut pass = Pass::new(&gpu, preset, TextureFormat::Depth32Float, &cube);
+        let mut pass = Pass::new(
+            &gpu,
+            (preset, preset.samples()),
+            TextureFormat::Depth32Float,
+            &cube,
+        );
         let source = Sky::default().load(|_| unreachable!())?;
         let mut shared = Panoramas::new();
         let mut update = |hour, lit_for: f32, what: &str| {
@@ -1169,7 +1191,14 @@ mod tests {
         let gpu = GpuCx::new(&device, &queue);
         let preset = Preset::Mobile;
         let cube = cube(&gpu, preset);
-        let view = || Pass::new(&gpu, preset, TextureFormat::Depth32Float, &cube);
+        let view = || {
+            Pass::new(
+                &gpu,
+                (preset, preset.samples()),
+                TextureFormat::Depth32Float,
+                &cube,
+            )
+        };
         let (mut first, mut second) = (view(), view());
         let panorama = |color| Source {
             sky: Sky::Panorama {

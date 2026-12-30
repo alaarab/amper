@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 
@@ -29,6 +29,8 @@ struct Shared {
     /// Finished and all steps of the warm-up, once they can be counted.
     warming: Mutex<Option<(usize, usize)>>,
     scene: Mutex<Option<(Preset, ShadowSettings)>>,
+    /// The bits of the scale the game chose with `set_supersampling`.
+    supersampling: AtomicU32,
     retained_textures: Mutex<Vec<RetainedTexture>>,
     pipelines: Mutex<Option<crate::render::pipeline_stats::PipelineCollector>>,
     models: Mutex<Models>,
@@ -83,6 +85,7 @@ impl RenderStatus {
                 warm: AtomicBool::new(warm),
                 warming: Mutex::new(None),
                 scene: Mutex::new(None),
+                supersampling: AtomicU32::new(1.0_f32.to_bits()),
                 retained_textures: Mutex::new(Vec::new()),
                 pipelines: Mutex::new(None),
                 models: Mutex::default(),
@@ -298,6 +301,30 @@ impl RenderStatus {
             models.ahead.push_back(id);
         }
         asked && !queued
+    }
+
+    /// Draws the main scene up to 1.5 times as large as the window and averages it down, for
+    /// cleaner edges and calmer small detail. 1 is the usual size. It costs about as much more
+    /// as there are more pixels, so watch the frame time and lower it when frames run late. It
+    /// may change on any frame.
+    ///
+    /// It only counts where the settings ask for the High renderer at its full size. A smaller
+    /// scale, or any scale the player chose on the Video page, wins. WebGL stays at 1, and a
+    /// large window gets less, within the limits of the device. Values outside 1 to 1.5 are
+    /// brought inside.
+    pub fn set_supersampling(&self, scale: f32) {
+        let scale = if scale.is_finite() {
+            scale.clamp(1.0, 1.5)
+        } else {
+            1.0
+        };
+        self.shared
+            .supersampling
+            .store(scale.to_bits(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn supersampling(&self) -> f32 {
+        f32::from_bits(self.shared.supersampling.load(Ordering::Relaxed))
     }
 
     /// Bytes of models one frame may upload, 8 MiB unless set. A model larger than this, and than

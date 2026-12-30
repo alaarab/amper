@@ -1081,6 +1081,52 @@ struct PendingWarmup {
     later: later::Later,
 }
 
+/// Samples per pixel of the scene targets: the preset's, or four on Mobile where the game asks
+/// for them and the device draws and resolves them.
+fn scene_samples(device: &Device, setup: &RenderSetup, preset: Preset) -> u32 {
+    let flags = preset
+        .color_format()
+        .guaranteed_format_features(device.features())
+        .flags;
+    let backend = device.adapter_info().backend;
+    samples_on(backend, flags, setup.mobile_msaa, preset)
+}
+
+/// WebGL2 takes no part: its table of formats promises more than a phone's browser gives.
+fn samples_on(
+    backend: Backend,
+    flags: wgpu::TextureFormatFeatureFlags,
+    mobile_msaa: bool,
+    preset: Preset,
+) -> u32 {
+    use wgpu::TextureFormatFeatureFlags as Flags;
+    let resolves = flags.contains(Flags::MULTISAMPLE_X4 | Flags::MULTISAMPLE_RESOLVE);
+    if preset == Preset::Mobile && mobile_msaa && resolves && backend != Backend::Gl {
+        4
+    } else {
+        preset.samples()
+    }
+}
+
+#[test]
+fn mobile_takes_four_samples_only_where_they_resolve_and_never_on_gl() {
+    use wgpu::TextureFormatFeatureFlags as Flags;
+    let able = Flags::MULTISAMPLE_X4 | Flags::MULTISAMPLE_RESOLVE;
+    let mobile = |backend, flags, asked| samples_on(backend, flags, asked, Preset::Mobile);
+    for backend in [Backend::Vulkan, Backend::Metal, Backend::BrowserWebGpu] {
+        assert_eq!(mobile(backend, able, true), 4);
+        assert_eq!(mobile(backend, able, false), 1);
+        assert_eq!(mobile(backend, Flags::MULTISAMPLE_X4, true), 1);
+    }
+    assert_eq!(mobile(Backend::Gl, able, true), 1);
+    for preset in [Preset::Medium, Preset::High] {
+        assert_eq!(
+            samples_on(Backend::Vulkan, able, true, preset),
+            preset.samples()
+        );
+    }
+}
+
 impl Renderer {
     /// Changes [`RenderQuality::point_lights`] for the next frame.
     pub fn set_point_lights(&mut self, budget: usize) {
@@ -1480,6 +1526,7 @@ impl Renderer {
             .any(|pass| pass.stencil.is_enabled());
         let format = GeometryFormat {
             preset,
+            samples: scene_samples(device, setup, preset),
             // WebGL2 keeps its stencil format: no browser run has covered a sampled
             // `Depth32Float` scene depth there yet.
             depth: if !needs_stencil && device.adapter_info().backend != Backend::Gl {
@@ -1512,7 +1559,7 @@ impl Renderer {
                     ssao_normals,
                     (horizon, setup.post.smooth_ao),
                     preset.color_format(),
-                    (preset.samples(), format.depth),
+                    (format.samples, format.depth),
                     &collector,
                     gpu.cache,
                 )
@@ -1540,7 +1587,8 @@ impl Renderer {
         // The fullscreen passes share nothing with the materials. With threads, theirs builds
         // them while the material pipelines compile; without, they are built further down.
         let build_effects = || -> Result<_, Error> {
-            let depth_copy = DepthCopy::new(device, preset.samples() > 1, &collector, gpu.cache);
+            let depth_copy =
+                DepthCopy::new(device, preset, format.samples > 1, &collector, gpu.cache);
             let bloom = setup
                 .post
                 .bloom
@@ -1778,7 +1826,7 @@ impl Renderer {
             environment: crate::environment::Live::new(
                 setup,
                 quality,
-                (preset, format.depth),
+                (preset, format.samples, format.depth),
                 device,
                 workers,
                 initial,
@@ -1792,11 +1840,11 @@ impl Renderer {
             reflections: setup
                 .reflections
                 .as_ref()
-                .map(|r| crate::reflections::Pass::new(gpu, preset, r)),
+                .map(|r| crate::reflections::Pass::new(gpu, (preset, format.samples), r)),
             fog: initial_fog.map(|fog| {
                 crate::fog::Fog::new(
                     PipelineCtx::with_cache(device, &collector, gpu.cache),
-                    preset,
+                    (preset, format.samples),
                     fog,
                     setup.volumetric_fog,
                     format.depth,
@@ -3574,7 +3622,12 @@ impl Renderer {
             let preset = self.preset();
             let (cube, sky) = target.sky.get_or_insert_with(|| {
                 let cube = crate::sky::cube(gpu, preset);
-                let pass = crate::sky::Pass::new(gpu, preset, self.format.depth, &cube);
+                let pass = crate::sky::Pass::new(
+                    gpu,
+                    (preset, self.format.samples),
+                    self.format.depth,
+                    &cube,
+                );
                 (cube, pass)
             });
             sky.target = true;
@@ -4107,6 +4160,7 @@ impl Renderer {
                         points,
                         cones: &cones[..points.len()],
                         preset,
+                        samples: self.format.samples,
                         depth_format: self.format.depth,
                         scene_depth: &targets.scene_depth,
                         vfx_capture_depth: self.format.capture_vfx.then_some(self.format.shadow),
@@ -4133,9 +4187,9 @@ impl Renderer {
         }
         if let Some(source) = &frame.scene.sky {
             let cube = self.main_sky.as_ref().unwrap_or(self.defaults.sky());
-            let sky = self
-                .sky
-                .get_or_insert_with(|| crate::sky::Pass::new(gpu, preset, self.format.depth, cube));
+            let sky = self.sky.get_or_insert_with(|| {
+                crate::sky::Pass::new(gpu, (preset, self.format.samples), self.format.depth, cube)
+            });
             sky.update(
                 gpu,
                 cube,
@@ -9065,13 +9119,13 @@ impl PreviewWork {
             1,
             TextureUsages::TEXTURE_BINDING,
         );
-        let msaa = (preset.samples() > 1).then(|| {
+        let msaa = (renderer.format.samples > 1).then(|| {
             target(
                 device,
                 "preview MSAA colour",
                 size,
                 preset.color_format(),
-                preset.samples(),
+                renderer.format.samples,
                 TextureUsages::empty(),
             )
         });
@@ -9080,7 +9134,7 @@ impl PreviewWork {
             "preview depth",
             size,
             renderer.format.depth,
-            preset.samples(),
+            renderer.format.samples,
             TextureUsages::empty(),
         );
         let (post, post_params) = renderer.post.bind_target(device, &scene_color);
@@ -9373,7 +9427,7 @@ impl Targets {
 
     fn new(device: &Device, renderer: &Renderer, size: [u32; 2]) -> Self {
         let preset = renderer.format.preset;
-        let samples = preset.samples();
+        let samples = renderer.format.samples;
         let color = target(
             device,
             "scene color",
@@ -9414,16 +9468,11 @@ impl Targets {
                 view_formats: &[],
             })
         );
-        let depth_format = if samples > 1 {
-            TextureFormat::R32Float
-        } else {
-            TextureFormat::Rgba8Unorm
-        };
         let scene_depth = target(
             device,
             "resolved scene depth",
             size,
-            depth_format,
+            renderer.format.preset.scene_depth_format(),
             1,
             TextureUsages::COPY_SRC | TextureUsages::TEXTURE_BINDING,
         );

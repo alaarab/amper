@@ -209,7 +209,7 @@ impl Fog {
     /// View binding allocates the history textures.
     pub fn new(
         ctx: PipelineCtx<'_>,
-        preset: Preset,
+        (preset, samples): (Preset, u32),
         settings: &FogSettings,
         volumetric: bool,
         depth: TextureFormat,
@@ -257,7 +257,7 @@ impl Fog {
             &apply,
             if grid { "resolve_grid" } else { "analytic" },
             &layout,
-            (preset.samples(), Some(depth)),
+            (samples, Some(depth)),
             ColorTargetState {
                 format: preset.color_format(),
                 blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),

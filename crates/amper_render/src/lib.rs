@@ -1623,7 +1623,18 @@ impl Preset {
         }
     }
 
-    /// Scene samples per pixel, four on High and one otherwise.
+    /// How the scene depth is stored for the passes that read it: packed into colour on the
+    /// presets below High, whose readers unpack it, however many samples the scene has.
+    pub(crate) fn scene_depth_format(self) -> wgpu::TextureFormat {
+        if self.reduced() {
+            wgpu::TextureFormat::Rgba8Unorm
+        } else {
+            wgpu::TextureFormat::R32Float
+        }
+    }
+
+    /// Scene samples per pixel, four on High and one otherwise. [`RenderSetup::mobile_msaa`] can
+    /// raise it on Mobile: a pass drawn into the scene takes [`SceneGpu::samples`].
     pub fn samples(self) -> u32 {
         match self {
             Self::High => 4,
@@ -1766,6 +1777,10 @@ pub struct RenderSetup {
     /// instead of a hard one. It needs the four samples of High and does nothing elsewhere. A
     /// game's own shader can call `cutout_samples`. Off by default.
     pub smooth_cutouts: bool,
+    /// Draw the scene with four samples per pixel on [`Preset::Mobile`] too, where the device can
+    /// resolve them, but not on WebGL2. Edges and thin lines hold together, for more memory and
+    /// some GPU time. The other presets keep their own count. Off by default.
+    pub mobile_msaa: bool,
     /// Default image effects and colour grading.
     pub post: PostProcess,
     /// Camera effects until a scene sets its own with [`Scene::set_camera_effects`].
@@ -1838,6 +1853,7 @@ impl Default for RenderSetup {
             stock_material: None,
             highlights: Highlights::default(),
             smooth_cutouts: false,
+            mobile_msaa: false,
             post: PostProcess::default(),
             camera_effects: CameraEffects::default(),
             film_grain: None,
@@ -2554,6 +2570,9 @@ pub struct SceneGpu<'a> {
     pub cones: &'a [([f32; 4], f32)],
     /// Active quality tier after renderer fallback.
     pub preset: Preset,
+    /// Samples per pixel of the scene's colour and depth, which a pipeline that draws into them
+    /// must match.
+    pub samples: u32,
     /// Format to match when creating a depth attachment pipeline.
     pub depth_format: wgpu::TextureFormat,
     /// Opaque depth texture available to effect shaders, for this frame only. It holds the frame's
