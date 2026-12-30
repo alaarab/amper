@@ -67,6 +67,7 @@ fn assembled_shaders() {
         ("gtao", crate::ssao::GTAO_WGSL),
         ("depth-copy", crate::post::DEPTH_COPY_WGSL),
         ("depth-pack", crate::post::DEPTH_PACK_WGSL),
+        ("depth-resolve-pack", crate::post::DEPTH_RESOLVE_PACK_WGSL),
         ("scene-multiply", crate::post::SCENE_MULTIPLY_WGSL),
         ("screen-multiply", crate::post::MULTIPLY_WGSL),
         ("debug", crate::debug_view::DEBUG_PRESENT_WGSL),

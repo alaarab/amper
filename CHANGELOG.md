@@ -13,8 +13,9 @@ change a JSON key.
   Mobile preset, where the device can resolve them. Off by default.
 - `RenderStatus::set_supersampling` draws a High scene up to 1.5 times as large
   as the window. A game may change it on any frame. A scale the player chose wins.
-- `SceneGpu::samples` is the sample count of the scene targets. A game pass that
-  draws into the scene takes it in place of `Preset::samples`.
+- `SceneGpu` gained the public field `samples`, the sample count of the scene
+  targets. A game pass that draws into the scene takes it in place of
+  `Preset::samples`, and code that builds a `SceneGpu` itself has to set it.
 
 ## [0.3.33]
 

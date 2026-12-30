@@ -4583,6 +4583,109 @@ fn mobile_blends_its_edges_only_when_the_game_asks_for_four_samples() -> Result<
     Ok(())
 }
 
+/// What reads the scene depth sees the same distances with one sample and with four.
+#[test]
+fn mobile_with_four_samples_reads_the_depth_it_reads_with_one() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let sky = amper_render::sky::Sky::default().load(|_| unreachable!())?;
+    let reader = ModelId(0xff05);
+    let draw = |name: &str, mobile_msaa: bool| {
+        let (mut setup, mut scene) = corner();
+        setup.post.ao = amper_render::Ao::Off;
+        setup.post.ssao = None;
+        setup.mobile_msaa = mobile_msaa;
+        setup.volumetric_fog = false;
+        setup.fog = Some(Default::default());
+        setup.register_model(reader, crease());
+        // As much of it shows as there is room behind it, as a soft edge does.
+        let near = "@fragment fn near(v: Fragment) -> @location(0) vec4<f32> {
+            let behind = reconstruct_world(v.clip.xy, load_scene_depth(vec2<i32>(v.clip.xy)));
+            return vec4(0., 0., 1., 1.) * saturate(distance(behind, v.world) * 0.5);
+        }";
+        setup.set_material_module(
+            reader,
+            MaterialModule {
+                label: "near".into(),
+                source: near.into(),
+                passes: vec![MaterialPass::new(
+                    MaterialPhase::Transparent,
+                    "mesh_vertex",
+                    Some("near"),
+                )],
+                textures: vec![],
+            },
+        );
+        if name == "reflections" {
+            let reflections = amper_render::Reflections {
+                screen_space: true,
+                ..Default::default()
+            };
+            setup.stock_material = reflections.stock_material(&device);
+            setup.reflections = Some(reflections);
+        }
+        let mut renderer = Renderer::new(&gpu, FORMAT, Preset::Mobile, &setup)?;
+        renderer.set_main_view_scale(Some(1.));
+        if !matches!(name, "fog" | "reflections") {
+            scene.skip_fog();
+        }
+        match name {
+            "fog" => scene.set_fog_medium(0.12, [0., 0., 1.]),
+            "reader" => scene.mesh(
+                reader,
+                Affine3A::from_translation(Vec3::Z),
+                &Look::default(),
+            ),
+            "reflections" => {
+                // Smaller, so that the sky shows round it.
+                scene.clear();
+                let half = Affine3A::from_scale(Vec3::splat(0.5));
+                scene.mesh(ModelId(0xff01), half, &Look::default());
+                scene.set_sky(&sky);
+                scene.set_fog_medium(0.12, [0., 0., 1.]);
+            }
+            "lens" => renderer.set_camera_effects(amper_render::CameraEffects {
+                dof: Some(amper_render::DepthOfField {
+                    focus_distance: 3.6,
+                    focal_length_mm: 150.,
+                    aperture_f_number: 0.7,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            _ => {}
+        }
+        capture_camera::<true>(
+            &gpu,
+            &mut renderer,
+            &scene,
+            SceneOverlays::default(),
+            0.,
+            [SIDE; 2],
+            Vec3::ZERO,
+        )
+    };
+    let bare = draw("bare", false)?;
+    let mut wrong = Vec::new();
+    for name in ["fog", "reader", "reflections", "lens"] {
+        let (one, four) = (draw(name, false)?, draw(name, true)?);
+        assert!(one != bare, "{name} changes the picture");
+        // Edges may differ: they are what the samples are for.
+        let apart = (0..SIDE * SIDE)
+            .map(|i| {
+                (
+                    pixel(&one, i % SIDE, i / SIDE),
+                    pixel(&four, i % SIDE, i / SIDE),
+                )
+            })
+            .filter(|(a, b)| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 4))
+            .count();
+        wrong.extend((apart >= 200).then_some((name, apart)));
+    }
+    assert!(wrong.is_empty(), "pixels that differ: {wrong:?}");
+    Ok(())
+}
+
 fn woven(threads: f32) -> amper_assets::Lobes {
     amper_assets::Lobes {
         weave: 1.,

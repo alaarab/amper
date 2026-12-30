@@ -1623,6 +1623,16 @@ impl Preset {
         }
     }
 
+    /// How the scene depth is stored for the passes that read it: packed into colour on the
+    /// presets below High, whose readers unpack it, however many samples the scene has.
+    pub(crate) fn scene_depth_format(self) -> wgpu::TextureFormat {
+        if self.reduced() {
+            wgpu::TextureFormat::Rgba8Unorm
+        } else {
+            wgpu::TextureFormat::R32Float
+        }
+    }
+
     /// Scene samples per pixel, four on High and one otherwise. [`RenderSetup::mobile_msaa`] can
     /// raise it on Mobile: a pass drawn into the scene takes [`SceneGpu::samples`].
     pub fn samples(self) -> u32 {
@@ -1768,8 +1778,8 @@ pub struct RenderSetup {
     /// game's own shader can call `cutout_samples`. Off by default.
     pub smooth_cutouts: bool,
     /// Draw the scene with four samples per pixel on [`Preset::Mobile`] too, where the device can
-    /// resolve them. Edges and thin lines hold together, for more memory and some GPU time. The
-    /// other presets keep their own count. Off by default.
+    /// resolve them, but not on WebGL2. Edges and thin lines hold together, for more memory and
+    /// some GPU time. The other presets keep their own count. Off by default.
     pub mobile_msaa: bool,
     /// Default image effects and colour grading.
     pub post: PostProcess,

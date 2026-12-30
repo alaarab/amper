@@ -279,7 +279,8 @@ same limits. At 1.5 the scene has 2.25 times the pixels, so measure the frame ti
 scale, or a scale the player kept on this page above the preset's limits, wins.
 
 `RenderSetup::mobile_msaa` gives the Mobile preset four samples per pixel where the device can
-resolve them. It is set in `Game::init`, is off by default, and leaves the other presets alone. A
+resolve them. WebGL2 keeps one. It is set in `Game::init`, is off by default, and leaves the other
+presets alone. A
 custom pass that draws into the scene must build its pipeline with `SceneGpu::samples`, not with
 `Preset::samples`.
 

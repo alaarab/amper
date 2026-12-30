@@ -1084,16 +1084,46 @@ struct PendingWarmup {
 /// Samples per pixel of the scene targets: the preset's, or four on Mobile where the game asks
 /// for them and the device draws and resolves them.
 fn scene_samples(device: &Device, setup: &RenderSetup, preset: Preset) -> u32 {
-    use wgpu::TextureFormatFeatureFlags as Flags;
     let flags = preset
         .color_format()
         .guaranteed_format_features(device.features())
         .flags;
+    let backend = device.adapter_info().backend;
+    samples_on(backend, flags, setup.mobile_msaa, preset)
+}
+
+/// WebGL2 takes no part: its table of formats promises more than a phone's browser gives.
+fn samples_on(
+    backend: Backend,
+    flags: wgpu::TextureFormatFeatureFlags,
+    mobile_msaa: bool,
+    preset: Preset,
+) -> u32 {
+    use wgpu::TextureFormatFeatureFlags as Flags;
     let resolves = flags.contains(Flags::MULTISAMPLE_X4 | Flags::MULTISAMPLE_RESOLVE);
-    if preset == Preset::Mobile && setup.mobile_msaa && resolves {
+    if preset == Preset::Mobile && mobile_msaa && resolves && backend != Backend::Gl {
         4
     } else {
         preset.samples()
+    }
+}
+
+#[test]
+fn mobile_takes_four_samples_only_where_they_resolve_and_never_on_gl() {
+    use wgpu::TextureFormatFeatureFlags as Flags;
+    let able = Flags::MULTISAMPLE_X4 | Flags::MULTISAMPLE_RESOLVE;
+    let mobile = |backend, flags, asked| samples_on(backend, flags, asked, Preset::Mobile);
+    for backend in [Backend::Vulkan, Backend::Metal, Backend::BrowserWebGpu] {
+        assert_eq!(mobile(backend, able, true), 4);
+        assert_eq!(mobile(backend, able, false), 1);
+        assert_eq!(mobile(backend, Flags::MULTISAMPLE_X4, true), 1);
+    }
+    assert_eq!(mobile(Backend::Gl, able, true), 1);
+    for preset in [Preset::Medium, Preset::High] {
+        assert_eq!(
+            samples_on(Backend::Vulkan, able, true, preset),
+            preset.samples()
+        );
     }
 }
 
@@ -1557,7 +1587,8 @@ impl Renderer {
         // The fullscreen passes share nothing with the materials. With threads, theirs builds
         // them while the material pipelines compile; without, they are built further down.
         let build_effects = || -> Result<_, Error> {
-            let depth_copy = DepthCopy::new(device, format.samples > 1, &collector, gpu.cache);
+            let depth_copy =
+                DepthCopy::new(device, preset, format.samples > 1, &collector, gpu.cache);
             let bloom = setup
                 .post
                 .bloom
@@ -9437,16 +9468,11 @@ impl Targets {
                 view_formats: &[],
             })
         );
-        let depth_format = if samples > 1 {
-            TextureFormat::R32Float
-        } else {
-            TextureFormat::Rgba8Unorm
-        };
         let scene_depth = target(
             device,
             "resolved scene depth",
             size,
-            depth_format,
+            renderer.format.preset.scene_depth_format(),
             1,
             TextureUsages::COPY_SRC | TextureUsages::TEXTURE_BINDING,
         );

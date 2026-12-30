@@ -669,6 +669,156 @@ fn world_space_particles_stay_where_the_emitter_left_them() -> Result<(), Error>
     Ok(())
 }
 
+/// A mark on the ground and a soft particle find the floor with one sample and with four.
+#[test]
+fn ground_quads_and_soft_particles_look_the_same_with_four_samples_on_mobile() -> Result<(), Error>
+{
+    use amper_render::{Look, ModelId, primitives};
+    use glam::{Affine3A, Quat};
+    let instance = Instance::default();
+    let Ok(adapter) =
+        pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+    else {
+        assert!(std::env::var_os("CI").is_none());
+        return Ok(());
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))?;
+    let gpu = GpuCx::new(&device, &queue);
+    let format = TextureFormat::Rgba8Unorm;
+    let floor = ModelId(921);
+    let size = Extent3d {
+        width: 128,
+        height: 128,
+        depth_or_array_layers: 1,
+    };
+    let draw = |what: &str, mobile_msaa: bool| -> Result<Vec<u8>, Error> {
+        let mut setup = RenderSetup::default();
+        let mut ground = primitives::sphere(24, 16);
+        ground.meshes[0].primitives[0].material = Some(0);
+        ground.materials.push(amper_assets::Material {
+            shading: amper_assets::Shading::Pbr,
+            base_color: [0.1, 0.1, 0.1, 1.],
+            ..Default::default()
+        });
+        setup.register_model(floor, ground);
+        setup.mobile_msaa = mobile_msaa;
+        let mut renderer = Renderer::new(&gpu, format, Preset::Mobile, &setup)?;
+        renderer.set_main_view_scale(Some(1.));
+        let mut scene = Scene::default();
+        scene.mesh(
+            floor,
+            Affine3A::from_scale_rotation_translation(
+                Vec3::new(9., 0.01, 9.),
+                Quat::IDENTITY,
+                Vec3::ZERO,
+            ),
+            &Look::default(),
+        );
+        let mut fx = Vfx::with_capacity(1);
+        match what {
+            "ground" => fx.frame_quads.push(crate::Quad {
+                right: Vec3::X,
+                up: -Vec3::Z,
+                tint: [0., 0., 1., 1.],
+                projection_height: 0.3,
+                ..Default::default()
+            }),
+            "soft" => {
+                fx.load_recipes(&DataPath::from_bytes(
+                    "puff.json",
+                    br#"{"recipe":"puff","life":2,"anchor":"point","priority":"ambient",
+ "clock":"world","layers":[{"burst":{"count":1,"size":[[0,2],[1,2]],"speed":[0,0]}}]}"#
+                        .to_vec(),
+                    0,
+                ))?;
+                let at = Vec3::Y * 0.4;
+                let puff = fx.recipe("puff").unwrap();
+                let handle = fx.spawn(puff, Anchor::Point(at), &SpawnParams::default());
+                let i = fx.instances.get_mut(handle).unwrap();
+                i.resolved = Some(Anchored::point(at));
+                i.layer_ages.fill(0.4);
+                fx.batch.particles.soft_distance = 4.;
+            }
+            _ => {}
+        }
+        let target = device.create_texture(&TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let buffer = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 128 * 128 * 4,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let eye = Vec3::new(0., 6., 5.);
+        let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let projection = glam::camera::rh::proj::directx::perspective(0.6, 1., 0.1, 60.);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.encode(
+            &gpu,
+            &mut encoder,
+            &target.create_view(&Default::default()),
+            &FrameGpu {
+                time: Default::default(),
+                size: [128, 128],
+                scene: &scene,
+                palettes: &PaletteArena::new(1, 1),
+                view_projection: projection * view,
+                view: Some(view),
+                eye: Some(eye),
+                render_scale: 1.,
+            },
+            &Assets::default(),
+            SceneOverlays {
+                vfx: Some(&mut fx),
+                ui: None,
+            },
+        )?;
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(128 * 4),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        let submission = queue.submit([encoder.finish()]);
+        buffer.slice(..).map_async(MapMode::Read, |r| r.unwrap());
+        device.poll(PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(Duration::from_secs(30)),
+        })?;
+        Ok(buffer.slice(..).get_mapped_range()?.to_vec())
+    };
+    let apart = |a: &[u8], b: &[u8]| {
+        let pixels = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0);
+        pixels
+            .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 6))
+            .count()
+    };
+    let bare = draw("bare", false)?;
+    let mut wrong = Vec::new();
+    for what in ["ground", "soft"] {
+        let (one, four) = (draw(what, false)?, draw(what, true)?);
+        assert!(apart(&one, &bare) > 400, "{what} shows with one sample");
+        let differ = apart(&one, &four);
+        wrong.extend((differ >= 150).then_some((what, differ)));
+    }
+    assert!(wrong.is_empty(), "pixels that differ: {wrong:?}");
+    Ok(())
+}
+
 #[test]
 fn moving_camera_with_scatter_and_particles() -> Result<(), Error> {
     use amper_render::{

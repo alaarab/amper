@@ -752,7 +752,9 @@ impl Batch {
                     screen: [
                         scene.size[0] as f32,
                         scene.size[1] as f32,
-                        f32::from(scene.preset.reduced()),
+                        f32::from(
+                            scene.scene_depth.texture().format() == TextureFormat::Rgba8Unorm,
+                        ),
                         0.0,
                     ],
                     game,

@@ -562,6 +562,16 @@ pub(crate) const DEPTH_COPY_WGSL: &str = concat!(
                 return textureLoad(opaque_depth, vec2<i32>(v.position.xy), 0);
             }",
 );
+/// Resolves the MSAA opaque depth of a tier that stores it packed, as `DEPTH_PACK_WGSL` does.
+pub(crate) const DEPTH_RESOLVE_PACK_WGSL: &str = concat!(
+    include_str!("../shaders/fullscreen.wgsl"),
+    "@group(0) @binding(0) var opaque_depth: texture_depth_multisampled_2d;
+            @fragment fn copy(v: Screen) -> @location(0) vec4<f32> {
+                let depth = textureLoad(opaque_depth, vec2<i32>(v.position.xy), 0);
+                let n = u32(round(clamp(depth, 0.0, 1.0) * 16777215.0));
+                return vec4(vec3<f32>(vec3<u32>(n >> 16u, (n >> 8u) & 255u, n & 255u)) / 255.0, 1.0);
+            }",
+);
 /// Packs the opaque depth of a tier without MSAA as `amper_depth_color` does. Read through a
 /// nearest sampler: WebGL2 has no texel fetch from a depth texture whose own filter is linear.
 pub(crate) const DEPTH_PACK_WGSL: &str = concat!(
@@ -715,10 +725,11 @@ pub(crate) struct DepthCopy {
 }
 
 impl DepthCopy {
-    /// Builds the full-screen pipeline used to copy depth into a sampleable texture. With
-    /// `msaa` it resolves to `R32Float`, without it packs into `Rgba8Unorm`.
+    /// Builds the full-screen pipeline used to copy depth into a sampleable texture of
+    /// [`Preset::scene_depth_format`]. With `msaa` it takes the first sample.
     pub fn new(
         device: &Device,
+        preset: Preset,
         msaa: bool,
         collector: &crate::pipeline_stats::PipelineCollector,
         cache: Option<&PipelineCache>,
@@ -750,18 +761,14 @@ impl DepthCopy {
         let pipeline = fullscreen(
             crate::pipeline_stats::PipelineCtx::with_cache(device, collector, cache),
             "scene depth copy",
-            if msaa {
-                DEPTH_COPY_WGSL
-            } else {
-                DEPTH_PACK_WGSL
+            match (msaa, preset.reduced()) {
+                (true, false) => DEPTH_COPY_WGSL,
+                (true, true) => DEPTH_RESOLVE_PACK_WGSL,
+                (false, _) => DEPTH_PACK_WGSL,
             },
             "copy",
             &layout,
-            if msaa {
-                TextureFormat::R32Float
-            } else {
-                TextureFormat::Rgba8Unorm
-            },
+            preset.scene_depth_format(),
         );
         let nearest = (!msaa).then(|| {
             device.create_sampler(&SamplerDescriptor {
