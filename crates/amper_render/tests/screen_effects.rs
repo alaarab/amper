@@ -4592,6 +4592,41 @@ fn mobile_blends_its_edges_only_when_the_game_asks_for_four_samples() -> Result<
     Ok(())
 }
 
+/// The size limit of Mobile is for one sample. With four, the size the settings ask for counts.
+#[test]
+fn mobile_with_four_samples_draws_as_large_as_the_settings_ask() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (mut setup, scene) = corner();
+    // It builds up over several pictures.
+    setup.post.ao = amper_render::Ao::Off;
+    setup.post.ssao = None;
+    for (preset, mobile_msaa, limit) in [
+        (Preset::Mobile, false, 0.7),
+        (Preset::Mobile, true, 1.0),
+        (Preset::Medium, true, 0.85),
+    ] {
+        setup.mobile_msaa = mobile_msaa;
+        let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+        let mut draw = |asked: f32, exact: Option<f32>| {
+            renderer.set_main_view_scale(exact);
+            let overlays = SceneOverlays::default();
+            let view = (Vec3::ZERO, asked);
+            capture_scaled::<false>(&gpu, &mut renderer, &scene, overlays, 0., [SIDE; 2], view)
+        };
+        for asked in [0.6, 0.7, 0.85, 1.0_f32] {
+            let expected = draw(1.0, Some(if asked < limit { asked } else { limit }))?;
+            let drawn = draw(asked, None)?;
+            assert!(drawn == expected, "{preset:?} {mobile_msaa} at {asked}");
+        }
+        assert!(
+            draw(1.0, Some(0.6))? != draw(1.0, Some(limit))?,
+            "size shows"
+        );
+    }
+    Ok(())
+}
+
 /// What reads the scene depth sees the same distances with one sample and with four.
 #[test]
 fn mobile_with_four_samples_reads_the_depth_it_reads_with_one() -> Result<(), Error> {

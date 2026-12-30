@@ -862,6 +862,10 @@ pub(crate) struct Runtime<G> {
     watch_still: bool,
     /// Whether the last frame showed a still menu, see [`Game::slow_still_menus`].
     still_menu: bool,
+    /// Whether the last frame drew a Mobile scene above the usual size with nothing else going on
+    /// that could slow it, and whether this device proved too slow for that size.
+    large_scene: bool,
+    usual_size: bool,
     last_background: Option<crate::core::Rgb>,
     /// Set when the scene first grew past `scene_capacity`, so the log line is printed once.
     scene_growth_reported: bool,
@@ -1063,6 +1067,8 @@ impl<G: Game> Runtime<G> {
             last_render: Default::default(),
             watch_still: false,
             still_menu: false,
+            large_scene: false,
+            usual_size: false,
             last_background: None,
             scene_growth_reported: false,
             #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
@@ -1543,6 +1549,23 @@ impl<G: Game> Runtime<G> {
             } else {
                 visible.legacy_scale()
             };
+            let usual = crate::render::Preset::Mobile.scale();
+            // WebGL2 keeps one sample, and with it the usual size.
+            self.video_caps.large_mobile =
+                self.render.mobile_msaa && !self.video_caps.gl && !self.usual_size;
+            let above = visible.preset == crate::settings::QualityPreset::Mobile
+                && manual_scale.is_none()
+                && render_scale > usual;
+            let render_scale = if above && self.usual_size {
+                usual
+            } else {
+                render_scale
+            };
+            self.large_scene = above
+                && self.video_caps.large_mobile
+                && self.render_status.pipelines_warm()
+                && !self.render_status.preparing()
+                && !self.assets.is_loading();
             let quiet = self.watch_still
                 && options.draw_ui
                 && self.input.last_device() != crate::input::DeviceClass::Gamepad
@@ -2278,6 +2301,16 @@ impl<G: Game> Runtime<G> {
         self.watch_still = watch;
     }
 
+    /// Whether the last frame shows what a Mobile scene above the usual size costs this device.
+    pub(crate) fn large_scene(&self) -> bool {
+        self.large_scene
+    }
+
+    /// Holds a Mobile scene to the usual size from now on.
+    pub(crate) fn keep_usual_size(&mut self) {
+        self.usual_size = true;
+    }
+
     /// Whether the last frame showed a menu in which nothing moves.
     pub(crate) fn still_menu(&self) -> bool {
         self.still_menu
@@ -2587,7 +2620,12 @@ mod tests {
         )?;
         let mut clock = Clock::fixed(0.016);
         let mut traces = Traces::default();
-        let mut draw = |display: &DisplaySettings, size, gl, wish: f32| -> Result<_, Error> {
+        let mut draw = |runtime: &mut Runtime<TestGame>,
+                        display: &DisplaySettings,
+                        size,
+                        gl,
+                        wish: f32|
+         -> Result<_, Error> {
             runtime.render_status.set_supersampling(wish);
             runtime.video_caps.gl = gl;
             let mut scales = None;
@@ -2612,26 +2650,65 @@ mod tests {
         let hd = [1920, 1080];
         let mut display = DisplaySettings::default();
         display.set_preset(High);
-        assert_eq!(draw(&display, hd, false, 1.0)?, (1., None));
-        assert_eq!(draw(&display, hd, false, 1.5)?, (1.5, Some(1.5)));
-        assert_eq!(draw(&display, hd, false, 9.0)?, (1.5, Some(1.5)));
+        assert_eq!(draw(&mut runtime, &display, hd, false, 1.0)?, (1., None));
+        assert_eq!(
+            draw(&mut runtime, &display, hd, false, 1.5)?,
+            (1.5, Some(1.5))
+        );
+        assert_eq!(
+            draw(&mut runtime, &display, hd, false, 9.0)?,
+            (1.5, Some(1.5))
+        );
         for wrong in [0.2, f32::NAN, f32::INFINITY] {
-            assert_eq!(draw(&display, hd, false, wrong)?, (1., None));
+            assert_eq!(draw(&mut runtime, &display, hd, false, wrong)?, (1., None));
         }
-        assert_eq!(draw(&display, hd, true, 1.5)?, (1., None), "WebGL");
-        let (large, _) = draw(&display, [3840, 2160], false, 1.5)?;
+        assert_eq!(
+            draw(&mut runtime, &display, hd, true, 1.5)?,
+            (1., None),
+            "WebGL"
+        );
+        let (large, _) = draw(&mut runtime, &display, [3840, 2160], false, 1.5)?;
         assert!((1.0..1.5).contains(&large), "{large}");
         for preset in [Low, Medium, Mobile] {
             display.set_preset(preset);
-            assert!(draw(&display, hd, false, 1.5)?.1.is_none(), "{preset:?}");
+            assert!(
+                draw(&mut runtime, &display, hd, false, 1.5)?.1.is_none(),
+                "{preset:?}"
+            );
         }
+        // A phone draws as large as asked, until it proves too slow for that.
+        display.render_scale = Some(0.85);
+        for (msaa, gl, large) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            runtime.render.mobile_msaa = msaa;
+            assert_eq!(draw(&mut runtime, &display, hd, gl, 1.)?, (0.85, None));
+            assert_eq!(runtime.large_scene(), large, "samples {msaa}, WebGL2 {gl}");
+        }
+        // A frame that something else may slow says nothing about the scene.
+        runtime.set_pipelines_warm(false);
+        draw(&mut runtime, &display, hd, false, 1.)?;
+        assert!(!runtime.large_scene(), "warming up");
+        runtime.set_pipelines_warm(true);
+        runtime.keep_usual_size();
+        assert_eq!(draw(&mut runtime, &display, hd, false, 1.)?, (0.7, None));
+        assert!(!runtime.large_scene());
+        // A smaller choice stays.
+        display.render_scale = Some(0.6);
+        assert_eq!(draw(&mut runtime, &display, hd, false, 1.)?, (0.6, None));
+        display.render_scale = None;
         // The player's choice wins, below and above the full size.
         display.set_preset(High);
         display.render_scale = Some(0.75);
-        assert_eq!(draw(&display, hd, false, 1.5)?, (0.75, None));
+        assert_eq!(draw(&mut runtime, &display, hd, false, 1.5)?, (0.75, None));
         display.render_scale = Some(1.0);
         display.quality.scale_range = [0.5, 2.0];
-        assert_eq!(draw(&display, hd, false, 1.5)?, (1.0, Some(1.0)));
+        assert_eq!(
+            draw(&mut runtime, &display, hd, false, 1.5)?,
+            (1.0, Some(1.0))
+        );
         Ok(())
     }
 

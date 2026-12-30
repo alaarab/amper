@@ -232,6 +232,9 @@ where
         #[cfg(target_arch = "wasm32")]
         pacer: super::frame_pacer::FramePacer::default(),
         rate: super::phone_rate::PhoneRate::default(),
+        large_scene: super::phone_rate::LargeScene::default(),
+        #[cfg(not(target_arch = "wasm32"))]
+        background: false,
         still_menu: super::phone_rate::StillMenu::default(),
         rate_cap: None,
         rate_epoch: Instant::now(),
@@ -553,6 +556,12 @@ impl<G: Game> super::startup::StageBHandoff for StageBHandoff<'_, G> {
 }
 
 impl<G: Game> Live<G> {
+    /// Whether the last frame shows what a large phone scene costs: not one of a startup screen
+    /// or an intro video.
+    fn shows_large_scene(&self) -> bool {
+        self.runtime.large_scene() && !self.startup.scene_suppressed() && !self.surface.playing()
+    }
+
     /// Tells the game how far the scene renderer's warm-up is.
     fn report_warmup(&self) {
         if self.startup.stage() == super::startup::StartupStage::Warming {
@@ -1099,7 +1108,9 @@ impl<G: Game> DisplayHost for DisplayApplier<'_, G> {
         }
         self.surface.discard(self.acquired.take());
         self.surface.apply(&display, self.window);
+        let large_mobile = self.runtime.video_caps.large_mobile;
         self.runtime.video_caps = self.surface.video_caps();
+        self.runtime.video_caps.large_mobile = large_mobile;
         self.traces.set_present(
             format!("{:?}", display.present_mode),
             format!("{:?}", self.surface.present_mode()),
@@ -1572,6 +1583,11 @@ struct App<G, F> {
     pacer: super::frame_pacer::FramePacer,
     /// Lowers the cap on a phone that needs it, with the cap it last chose.
     rate: super::phone_rate::PhoneRate,
+    /// Makes a phone's scene smaller first, where a game draws it larger than usual.
+    large_scene: super::phone_rate::LargeScene,
+    /// Whether the last frame was drawn slowly on purpose.
+    #[cfg(not(target_arch = "wasm32"))]
+    background: bool,
     /// Lowers it further while a phone shows a menu in which nothing moves.
     still_menu: super::phone_rate::StillMenu,
     rate_cap: Option<u32>,
@@ -2422,6 +2438,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             let background = minimized || !self.focused && display.cap_unfocused;
             // A background frame is slow on purpose.
             self.rate_cap = if background { Some(30) } else { wanted };
+            self.background = background;
             let refresh = self.window_status.refresh;
             let cap = frame_cap(
                 wanted,
@@ -2747,6 +2764,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             if self.phone {
                 let now = self.rate_epoch.elapsed();
                 self.rate.drew(now, self.rate_cap);
+                let counts = !self.background && live.shows_large_scene();
+                if self.large_scene.drew(now, self.rate_cap, counts) {
+                    live.runtime.keep_usual_size();
+                    self.rate.restart();
+                }
                 self.still_menu.drew(now, live.runtime.still_menu());
             }
             if live.runtime.debug_held() {
@@ -3571,13 +3593,16 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 match self.frame(event_loop, &window) {
                     Ok(()) if self.live.is_some() => {
                         self.pacer.drew(now);
-                        if self.phone {
+                        if self.phone
+                            && let Some(live) = &mut self.live
+                        {
                             self.rate.drew(now, self.rate_cap);
-                            let still = self
-                                .live
-                                .as_ref()
-                                .is_some_and(|live| live.runtime.still_menu());
-                            self.still_menu.drew(now, still);
+                            let counts = live.shows_large_scene();
+                            if self.large_scene.drew(now, self.rate_cap, counts) {
+                                live.runtime.keep_usual_size();
+                                self.rate.restart();
+                            }
+                            self.still_menu.drew(now, live.runtime.still_menu());
                         }
                         window.request_redraw();
                     }

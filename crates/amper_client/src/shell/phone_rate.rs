@@ -7,8 +7,10 @@ const WINDOW: Duration = Duration::from_secs(2);
 /// A longer gap is loading or a paused app, not a slow frame.
 const PAUSE: Duration = Duration::from_millis(250);
 const FEWEST_FRAMES: u32 = 10;
-/// Slow windows in a row before the rate drops. Dynamic resolution gets this long to help first.
+/// Slow windows in a row before the rate drops. [`LargeScene`] gets this long to help first.
 const SLOW_WINDOWS: u32 = 3;
+/// Slow windows in a row before a large scene gets smaller.
+const LARGE_WINDOWS: u32 = 2;
 const FIRST_RETRY: Duration = Duration::from_secs(30);
 const LAST_RETRY: Duration = Duration::from_secs(480);
 /// Good windows in a row that make the next drop start from the short retry again.
@@ -45,7 +47,8 @@ impl PhoneRate {
         wanted
     }
 
-    fn restart(&mut self) {
+    /// Starts the measurement again, for frames that will cost something else from now on.
+    pub(crate) fn restart(&mut self) {
         self.last = None;
         self.window = None;
         self.slow_windows = 0;
@@ -92,6 +95,62 @@ impl PhoneRate {
             self.retry = Some((wait * 2).min(LAST_RETRY));
             self.low_until = Some(now + wait);
         }
+    }
+}
+
+/// Finds out that a phone is too slow for a scene above the usual size of the Mobile preset. The
+/// answer holds until the app ends, because a size that comes and goes is seen more than a small
+/// one. So only frames that show the cost of the scene count, and only their own time.
+#[derive(Debug, Default)]
+pub(crate) struct LargeScene {
+    last: Option<Duration>,
+    measured: Duration,
+    frames: u32,
+    slow_frames: u32,
+    slow_windows: u32,
+    too_slow: bool,
+}
+
+impl LargeScene {
+    /// Records a frame drawn at `now` under `cap`. `counts` is false for a frame without a large
+    /// scene and for one that something else makes slow, such as loading. Returns true once, when
+    /// the scene has to get smaller.
+    pub(crate) fn drew(&mut self, now: Duration, cap: Option<u32>, counts: bool) -> bool {
+        if self.too_slow {
+            return false;
+        }
+        if !counts {
+            self.last = None;
+            return false;
+        }
+        let Some(gap) = self.last.replace(now).map(|last| now.saturating_sub(last)) else {
+            return false;
+        };
+        if gap > PAUSE {
+            self.next_window();
+            return false;
+        }
+        let target = cap.filter(|&hz| hz > 0).unwrap_or(60).min(60);
+        self.measured += gap;
+        self.frames += 1;
+        self.slow_frames += u32::from(gap > Duration::from_secs_f64(1.25 / f64::from(target)));
+        if self.measured < WINDOW {
+            return false;
+        }
+        if self.slow_frames * 2 > self.frames {
+            self.slow_windows += 1;
+        } else {
+            self.slow_windows = 0;
+        }
+        self.next_window();
+        self.too_slow = self.slow_windows >= LARGE_WINDOWS;
+        self.too_slow
+    }
+
+    fn next_window(&mut self) {
+        self.measured = Duration::ZERO;
+        self.frames = 0;
+        self.slow_frames = 0;
     }
 }
 
@@ -210,6 +269,116 @@ mod tests {
         assert_eq!(play(&mut rate, &mut now, 32, 33), Some(60), "tries again");
         assert_eq!(play(&mut rate, &mut now, 10, 33), Some(30));
         assert_eq!(play(&mut rate, &mut now, 40, 33), Some(30), "waits longer");
+    }
+
+    /// Draws for `seconds` on a phone that needs `large` milliseconds for a frame until its scene
+    /// gets smaller, then `usual`. Returns whether it did, and the last cap.
+    fn play_large(
+        phone: &mut (LargeScene, PhoneRate, Duration),
+        seconds: u64,
+        [large, usual]: [u64; 2],
+        wanted: u32,
+        hot: bool,
+    ) -> (bool, Option<u32>) {
+        let (scene, rate, now) = phone;
+        let end = *now + Duration::from_secs(seconds);
+        let mut cap = None;
+        while *now < end {
+            cap = rate.cap(*now, Some(wanted), hot);
+            let least = cap.map_or(0, |hz| u64::from(1000 / hz));
+            let cost = if scene.too_slow { usual } else { large };
+            *now += Duration::from_millis(cost.max(least));
+            rate.drew(*now, cap);
+            if scene.drew(*now, cap, !scene.too_slow) {
+                rate.restart();
+            }
+        }
+        (scene.too_slow, cap)
+    }
+
+    #[test]
+    fn a_large_scene_gets_smaller_before_the_rate_drops() {
+        let mut phone = Default::default();
+        // Fast enough: nothing changes.
+        assert_eq!(
+            play_large(&mut phone, 60, [17, 17], 60, false),
+            (false, Some(60))
+        );
+        // Too slow for the large scene only: it shrinks, keeps the full rate and stays small.
+        assert_eq!(
+            play_large(&mut phone, 3, [25, 17], 60, false),
+            (false, Some(60))
+        );
+        assert_eq!(
+            play_large(&mut phone, 3, [25, 17], 60, false),
+            (true, Some(60))
+        );
+        assert_eq!(
+            play_large(&mut phone, 300, [25, 17], 60, false),
+            (true, Some(60))
+        );
+        // Too slow for either: the size goes first, the rate after it.
+        let mut phone = Default::default();
+        assert_eq!(
+            play_large(&mut phone, 6, [33, 33], 60, false),
+            (true, Some(60))
+        );
+        assert_eq!(
+            play_large(&mut phone, 7, [33, 33], 60, false),
+            (true, Some(30))
+        );
+    }
+
+    #[test]
+    fn a_large_scene_too_slow_for_a_low_cap_gets_smaller() {
+        // The player's own cap, then a hot phone.
+        for (wanted, hot) in [(30, false), (60, true)] {
+            for (cost, small) in [(33, false), (50, true)] {
+                assert_eq!(
+                    play_large(&mut Default::default(), 20, [cost, 33], wanted, hot),
+                    (small, Some(30)),
+                    "{cost} ms, hot: {hot}"
+                );
+            }
+        }
+        assert_eq!(
+            play_large(&mut Default::default(), 20, [50, 50], 20, false),
+            (false, Some(20))
+        );
+    }
+
+    #[test]
+    fn a_scene_made_large_after_the_rate_dropped_still_gets_smaller() {
+        let mut phone = (LargeScene::default(), PhoneRate::default(), Duration::ZERO);
+        let (_, rate, now) = &mut phone;
+        assert_eq!(play(rate, now, 10, 33), Some(30));
+        assert_eq!(
+            play_large(&mut phone, 6, [50, 33], 60, false),
+            (true, Some(30))
+        );
+    }
+
+    #[test]
+    fn slow_loading_does_not_make_a_large_scene_smaller() {
+        let (mut scene, mut now) = (LargeScene::default(), Duration::ZERO);
+        let mut draw = |frames: u32, gap: u64, counts: bool| {
+            (0..frames).any(|_| {
+                now += Duration::from_millis(gap);
+                scene.drew(now, Some(60), counts)
+            })
+        };
+        assert!(!draw(600, 100, false), "a loading screen");
+        // Something loads now and then: its own slow frames and the gap to them do not count.
+        for _ in 0..200 {
+            assert!(!draw(5, 17, true));
+            assert!(!draw(10, 120, false));
+        }
+        for _ in 0..100 {
+            assert!(!draw(4, 17, true));
+            assert!(!draw(6, 900, true), "a pause");
+        }
+        assert!(draw(200, 25, true), "the scene itself is slow");
+        assert!(!draw(200, 25, true), "reported once");
     }
 
     #[test]
