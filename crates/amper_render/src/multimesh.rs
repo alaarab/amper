@@ -402,7 +402,7 @@ pub fn pipeline(
 ) -> RenderPipeline {
     let collector = PipelineCollector::default();
     let ctx = PipelineCtx::new(device, &collector);
-    make_pipeline(ctx, format, depth, surface, preset, webgl, false)
+    make_pipeline(ctx, format, depth, surface, preset, webgl, None)
 }
 fn make_pipeline(
     ctx: PipelineCtx<'_>,
@@ -411,8 +411,10 @@ fn make_pipeline(
     surface: Surface,
     preset: Preset,
     webgl: bool,
-    scene_pass: bool,
+    // Samples per pixel of the scene it draws into, None for a view of its own.
+    scene_samples: Option<u32>,
 ) -> RenderPipeline {
+    let scene_pass = scene_samples.is_some();
     let cheap =
         webgl || cfg!(all(target_arch = "wasm32", feature = "webgl2")) || preset == Preset::Mobile;
     let (vs, fs) = match surface {
@@ -477,7 +479,7 @@ fn make_pipeline(
             fragment: Some(fragment),
             primitive: Default::default(),
             multisample: MultisampleState {
-                count: if scene_pass { preset.samples() } else { 1 },
+                count: scene_samples.unwrap_or(1),
                 ..Default::default()
             },
             depth_stencil: depth.map(|format| DepthStencilState {
@@ -578,7 +580,7 @@ pub struct SceneBatch {
 }
 
 struct SceneState {
-    key: ([u32; 2], Preset, TextureFormat),
+    key: ([u32; 2], (Preset, u32), TextureFormat),
     pipeline: RenderPipeline,
     settings: Buffer,
     inverse: Buffer,
@@ -608,7 +610,9 @@ impl SceneBatch {
         let format = preset.color_format();
         // Only the snapshot and its bindings depend on the size.
         let pipeline = match &self.state {
-            Some(old) if (old.key.1, old.key.2) == (preset, s.depth_format) => old.pipeline.clone(),
+            Some(old) if (old.key.1, old.key.2) == ((preset, s.samples), s.depth_format) => {
+                old.pipeline.clone()
+            }
             _ => make_pipeline(
                 PipelineCtx::with_cache(device, &gpu.collector, gpu.cache),
                 format,
@@ -616,7 +620,7 @@ impl SceneBatch {
                 self.surface,
                 preset,
                 false,
-                true,
+                Some(s.samples),
             ),
         };
         let uniform = |size| {
@@ -678,7 +682,7 @@ impl SceneBatch {
             entries: &entries,
         });
         SceneState {
-            key: (s.size, preset, s.depth_format),
+            key: (s.size, (preset, s.samples), s.depth_format),
             pipeline,
             settings,
             inverse,
@@ -701,7 +705,8 @@ impl crate::PassContributor for SceneBatch {
         s: &crate::SceneGpu<'_>,
     ) {
         if self.state.as_ref().is_none_or(|state| {
-            state.key != (s.size, s.preset, s.depth_format) || state.depth != *s.scene_depth
+            state.key != (s.size, (s.preset, s.samples), s.depth_format)
+                || state.depth != *s.scene_depth
         }) {
             self.state = Some(self.resources(gpu, s));
         }
@@ -728,7 +733,7 @@ impl crate::PassContributor for SceneBatch {
         pass.set_vertex_buffer(0, self.positions.slice(..));
         pass.set_index_buffer(self.indices.slice(..), IndexFormat::Uint32);
         self.batch
-            .draw_in(pass, self.view, s.key.0, s.key.1, |_| false);
+            .draw_in(pass, self.view, s.key.0, s.key.1.0, |_| false);
     }
 }
 

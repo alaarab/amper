@@ -347,6 +347,7 @@ fn mesh_gradient_and_death_on_device() -> Result<(), Error> {
             points: &[],
             cones: &[],
             preset,
+            samples: preset.samples(),
             depth_format: TextureFormat::Depth32Float,
             scene_depth: &depth.create_view(&Default::default()),
             vfx_capture_depth: None,
@@ -440,6 +441,7 @@ fn view_scene(scene_depth: &TextureView) -> SceneGpu<'_> {
         points: &[],
         cones: &[],
         preset: Preset::High,
+        samples: 4,
         depth_format: TextureFormat::Depth32Float,
         scene_depth,
         vfx_capture_depth: None,
@@ -584,6 +586,7 @@ fn world_space_particles_stay_where_the_emitter_left_them() -> Result<(), Error>
         points: &[],
         cones: &[],
         preset: Preset::High,
+        samples: 4,
         depth_format: TextureFormat::Depth32Float,
         scene_depth: &depth.create_view(&Default::default()),
         vfx_capture_depth: None,
@@ -721,7 +724,12 @@ fn moving_camera_with_scatter_and_particles() -> Result<(), Error> {
         1.2,
         0.,
     ));
-    for preset in [Preset::Mobile, Preset::Medium, Preset::High] {
+    for (preset, mobile_msaa) in [
+        (Preset::Mobile, false),
+        (Preset::Mobile, true),
+        (Preset::Medium, false),
+        (Preset::High, false),
+    ] {
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             required_limits: Limits::downlevel_defaults(),
             ..Default::default()
@@ -730,6 +738,7 @@ fn moving_camera_with_scatter_and_particles() -> Result<(), Error> {
         let mut setup = RenderSetup::default();
         setup.register_model(model, sphere.clone());
         setup.post.bloom = Some(Default::default());
+        setup.mobile_msaa = mobile_msaa;
         let reflections = Reflections {
             screen_space: true,
             ..Default::default()
@@ -930,6 +939,7 @@ fn moving_camera_with_scatter_and_particles() -> Result<(), Error> {
         assert!(median < Duration::from_millis(500));
         if let Some(bytes) = bytes {
             let mib = match preset {
+                Preset::Mobile if mobile_msaa => 48,
                 Preset::Mobile => 32,
                 Preset::Medium => 64,
                 _ => 128,

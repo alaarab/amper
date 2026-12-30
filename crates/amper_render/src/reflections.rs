@@ -217,7 +217,7 @@ fn cube(device: &Device, queue: &Queue, size: u32, data: &[u8]) -> TextureView {
 
 impl Pass {
     /// Prepares probe textures and the tracing pipelines supported by the device and tier.
-    pub fn new(gpu: &GpuCx<'_>, preset: Preset, config: &Reflections) -> Self {
+    pub fn new(gpu: &GpuCx<'_>, (preset, samples): (Preset, u32), config: &Reflections) -> Self {
         let device = gpu.device;
         let ctx = PipelineCtx::with_cache(device, &gpu.collector, gpu.cache);
         let ssr = config.screen_space && device.adapter_info().backend != Backend::Gl;
@@ -335,7 +335,7 @@ impl Pass {
                 "probes"
             },
             &layout,
-            (preset.samples(), None),
+            (samples, None),
             ColorTargetState {
                 format: preset.color_format(),
                 blend: Some(BlendState {
@@ -441,7 +441,9 @@ impl Pass {
                 size,
                 self.preset.color_format(),
                 1,
-                TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                TextureUsages::TEXTURE_BINDING
+                    | TextureUsages::COPY_DST
+                    | TextureUsages::RENDER_ATTACHMENT,
             )
         });
         // Keep the four receiver tags separate from the nearest ray-hit color.
@@ -603,6 +605,13 @@ impl Pass {
                 pass.set_pipeline(resolve);
                 pass.set_bind_group(0, &inputs.levels[0].1, &[]);
                 pass.draw(0..3, 0..1);
+            } else if color.texture().sample_count() > 1 {
+                let desc = RenderPassDescriptor {
+                    label: Some("resolve opaque colour for reflections"),
+                    color_attachments: &[attachment(color, Some(snapshot), LoadOp::Load)],
+                    ..Default::default()
+                };
+                drop(stats.begin_pass(encoder, &desc, FrameStage::Opaque));
             } else {
                 encoder.copy_texture_to_texture(
                     color.texture().as_image_copy(),

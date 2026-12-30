@@ -663,6 +663,8 @@ pub(crate) fn debug_material_wgsl_source(
 #[derive(Clone)]
 pub(crate) struct GeometryFormat {
     pub preset: Preset,
+    /// Samples per pixel of the scene targets.
+    pub samples: u32,
     pub depth: TextureFormat,
     pub shadow: TextureFormat,
     /// Default rasterizer bias for shadow casters; game materials may override it per pass.
@@ -3470,7 +3472,7 @@ fn material_pipeline(
                 count: if shadow || depth_normals || mask {
                     1
                 } else {
-                    format.preset.samples()
+                    format.samples
                 },
                 ..Default::default()
             },
@@ -5583,6 +5585,7 @@ fn checked_workers_isolate_errors_and_share_repeated_sources() -> Result<(), Err
     let layouts = Layouts::new(&device, false);
     let format = GeometryFormat {
         preset: Preset::High,
+        samples: 4,
         depth: TextureFormat::Depth32Float,
         shadow: TextureFormat::Depth32Float,
         shadow_bias: DepthBiasState::default(),
@@ -6084,6 +6087,7 @@ mod tests {
             for depth_normals in [false, true] {
                 let format = GeometryFormat {
                     preset,
+                    samples: preset.samples(),
                     depth_normals,
                     ..format()
                 };
@@ -6113,6 +6117,7 @@ mod tests {
     fn format() -> GeometryFormat {
         GeometryFormat {
             preset: Preset::High,
+            samples: 4,
             depth: TextureFormat::Depth24PlusStencil8,
             shadow: TextureFormat::Depth32Float,
             shadow_bias: DepthBiasState::default(),

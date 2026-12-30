@@ -318,6 +318,7 @@ struct Resources {
     device: Device,
     token: Option<amper_render::DeviceToken>,
     preset: Preset,
+    samples: u32,
     depth_format: TextureFormat,
     vfx_capture_depth: Option<TextureFormat>,
     uniform: Buffer,
@@ -698,11 +699,12 @@ impl Batch {
         let resources = self.resources.as_mut().expect("batch allocated");
         // The layouts and image bindings are independent of the render formats.
         if new_device
-            || resources.preset != scene.preset
+            || (resources.preset, resources.samples) != (scene.preset, scene.samples)
             || resources.depth_format != scene.depth_format
             || resources.vfx_capture_depth != scene.vfx_capture_depth
         {
             resources.preset = scene.preset;
+            resources.samples = scene.samples;
             resources.depth_format = scene.depth_format;
             resources.vfx_capture_depth = scene.vfx_capture_depth;
             for shader in self.shaders.values_mut() {
@@ -957,6 +959,7 @@ impl Resources {
             device: device.clone(),
             token: gpu.token.cloned(),
             preset: scene.preset,
+            samples: scene.samples,
             depth_format: scene.depth_format,
             vfx_capture_depth: scene.vfx_capture_depth,
             uniform: uniform.clone(),
@@ -1065,7 +1068,7 @@ impl Resources {
                 depth_compare: Some(if projected { CompareFunction::Always } else { CompareFunction::LessEqual }),
                 stencil: StencilState::default(), bias: DepthBiasState::default(),
             }),
-            multisample: MultisampleState { count: if coverage { 1 } else { self.preset.samples() }, ..Default::default() },
+            multisample: MultisampleState { count: if coverage { 1 } else { self.samples }, ..Default::default() },
             fragment: Some(FragmentState {
                 module: &shader, entry_point: Some(if coverage { program.coverage } else { program.fragment }), compilation_options: Default::default(),
                 targets: &[Some(ColorTargetState {
@@ -1637,6 +1640,7 @@ mod tests {
                 points: &[],
                 cones: &[],
                 preset: Preset::Medium,
+                samples: 1,
                 depth_format: TextureFormat::Depth32Float,
                 scene_depth,
                 vfx_capture_depth: None,

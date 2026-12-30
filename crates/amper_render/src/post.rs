@@ -868,7 +868,7 @@ impl SceneMultiplyPass {
             SCENE_MULTIPLY_WGSL,
             "scene_multiply",
             &layout,
-            (format.preset.samples(), Some(format.depth)),
+            (format.samples, Some(format.depth)),
             multiply_color_target(format.preset.color_format()),
         );
         Self { pipeline, inputs }

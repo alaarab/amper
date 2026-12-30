@@ -333,7 +333,7 @@ impl WarmDraw {
                 continue;
             }
             let single = matches!(phase, DepthNormals | Shadow | CaptureMask | VfxCoverage);
-            let samples = if single { 1 } else { format.preset.samples() };
+            let samples = if single { 1 } else { format.samples };
             let color = (phase != Shadow).then(|| {
                 super::target(
                     device,

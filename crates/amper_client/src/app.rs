@@ -1524,7 +1524,18 @@ impl<G: Game> Runtime<G> {
                         && !options.native_resolution
                         && scale.is_finite()
                 })
-                .map(|scale| scale.clamp(0.5, self.video_caps.scale_limit(options.size)));
+                .map(|scale| scale.clamp(0.5, self.video_caps.scale_limit(options.size)))
+                .or_else(|| {
+                    // The game's own choice, where the player's settings leave the scene whole.
+                    let full = visible.render_profile().0.is_high()
+                        && !options.native_resolution
+                        && visible.legacy_scale() == 1.0;
+                    let scale = self
+                        .render_status
+                        .supersampling()
+                        .min(self.video_caps.scale_limit(options.size));
+                    (full && scale > 1.0).then_some(scale)
+                });
             let render_scale = if let Some(scale) = manual_scale {
                 scale
             } else if options.native_resolution {
@@ -2559,6 +2570,68 @@ mod tests {
         assert_eq!(draw(&applied)?, (1.25, Some(1.25)));
         applied.set_preset(Medium);
         assert_eq!(draw(&applied)?, (0.85, None));
+        Ok(())
+    }
+
+    #[test]
+    fn a_game_supersamples_only_a_whole_high_scene() -> Result<(), Error> {
+        use crate::settings::QualityPreset::{High, Low, Medium, Mobile};
+
+        let mut runtime = Runtime::new(
+            &AppConfig::default(),
+            Settings::default(),
+            Box::new(crate::platform::Desktop),
+            None,
+            false,
+            |_| Ok(TestGame::default()),
+        )?;
+        let mut clock = Clock::fixed(0.016);
+        let mut traces = Traces::default();
+        let mut draw = |display: &DisplaySettings, size, gl, wish: f32| -> Result<_, Error> {
+            runtime.render_status.set_supersampling(wish);
+            runtime.video_caps.gl = gl;
+            let mut scales = None;
+            runtime.frame(
+                &mut clock,
+                &mut traces,
+                FrameOptions {
+                    applied_display: Some(display),
+                    native_resolution: false,
+                    size,
+                    ..frame_options(false)
+                },
+                &mut (),
+                |(), _| (),
+                |(), frame| {
+                    scales = Some((frame.render_scale, frame.manual_scale));
+                    Ok(RenderSample::default())
+                },
+            )?;
+            Ok(scales.expect("frame drawn"))
+        };
+        let hd = [1920, 1080];
+        let mut display = DisplaySettings::default();
+        display.set_preset(High);
+        assert_eq!(draw(&display, hd, false, 1.0)?, (1., None));
+        assert_eq!(draw(&display, hd, false, 1.5)?, (1.5, Some(1.5)));
+        assert_eq!(draw(&display, hd, false, 9.0)?, (1.5, Some(1.5)));
+        for wrong in [0.2, f32::NAN, f32::INFINITY] {
+            assert_eq!(draw(&display, hd, false, wrong)?, (1., None));
+        }
+        assert_eq!(draw(&display, hd, true, 1.5)?, (1., None), "WebGL");
+        let (large, _) = draw(&display, [3840, 2160], false, 1.5)?;
+        assert!((1.0..1.5).contains(&large), "{large}");
+        for preset in [Low, Medium, Mobile] {
+            display.set_preset(preset);
+            assert!(draw(&display, hd, false, 1.5)?.1.is_none(), "{preset:?}");
+        }
+        // The player's choice wins, below and above the full size.
+        display.set_preset(High);
+        display.render_scale = Some(0.75);
+        assert_eq!(draw(&display, hd, false, 1.5)?, (0.75, None));
+        display.render_scale = Some(1.0);
+        display.quality.scale_range = [0.5, 2.0];
+        assert_eq!(draw(&display, hd, false, 1.5)?, (1.0, Some(1.0)));
         Ok(())
     }
 

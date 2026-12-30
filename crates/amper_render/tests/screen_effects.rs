@@ -4518,6 +4518,71 @@ fn smooth_cutouts_grade_the_edge_on_high_and_change_nothing_else() -> Result<(),
     Ok(())
 }
 
+/// Pixels on the border of a tilted card that are neither the card nor what is behind it.
+fn blended_edge(preset: Preset, mobile_msaa: bool) -> Result<usize, Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let id = ModelId(0xff04);
+    let corner = |x: f32, y: f32| {
+        Vertex::with_tangent(
+            Vec3::new(x, y, 0.),
+            Vec3::Z,
+            Vec3::X.extend(1.),
+            glam::Vec2::ZERO,
+            [0; 4],
+            [0; 4],
+        )
+    };
+    let mut model = amper_render::primitives::model(
+        vec![
+            corner(-0.5, -0.5),
+            corner(0.5, -0.5),
+            corner(0.5, 0.5),
+            corner(-0.5, 0.5),
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+    );
+    model.materials.push(amper_assets::Material {
+        shading: amper_assets::Shading::Pbr,
+        base_color: [0.8, 0.8, 0.8, 1.],
+        double_sided: true,
+        metallic: 0.,
+        roughness: 0.9,
+        ..Default::default()
+    });
+    model.meshes[0].primitives[0].material = Some(0);
+    let mut setup = RenderSetup::default();
+    setup.set_clear_color([0., 0., 0., 1.]);
+    setup.mobile_msaa = mobile_msaa;
+    setup.register_model(id, model);
+    let mut scene = Scene::default();
+    scene.mesh(id, Affine3A::from_rotation_z(0.3), &Look::default());
+    let mut renderer = Renderer::new(&gpu, FORMAT, preset, &setup)?;
+    // Scaling a smaller scene up would blend its edges too.
+    renderer.set_main_view_scale(Some(1.));
+    let image = capture(&gpu, &mut renderer, &scene, SceneOverlays::default())?;
+    let value = |i: usize| u32::from(image[i * 4 + 1]);
+    let count = image.len() / 4;
+    let full = (0..count).map(value).max().unwrap();
+    assert!(full > 40, "the card is lit: {full}");
+    Ok((0..count)
+        .filter(|&i| (15..85).contains(&(value(i) * 100 / full)))
+        .count())
+}
+
+#[test]
+fn mobile_blends_its_edges_only_when_the_game_asks_for_four_samples() -> Result<(), Error> {
+    let (before, after) = (
+        blended_edge(Preset::Mobile, false)?,
+        blended_edge(Preset::Mobile, true)?,
+    );
+    assert!(before == 0 && after >= 12, "{before} to {after}");
+    for preset in [Preset::Medium, Preset::High] {
+        assert_eq!(blended_edge(preset, false)?, blended_edge(preset, true)?);
+    }
+    Ok(())
+}
+
 fn woven(threads: f32) -> amper_assets::Lobes {
     amper_assets::Lobes {
         weave: 1.,

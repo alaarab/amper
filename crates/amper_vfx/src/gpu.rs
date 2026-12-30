@@ -510,6 +510,7 @@ impl Emitters {
 struct Resources {
     device: Device,
     preset: Preset,
+    samples: u32,
     depth: TextureFormat,
     simulate: ComputePipeline,
     sort: ComputePipeline,
@@ -535,7 +536,7 @@ fn group(device: &Device, layout: &BindGroupLayout, items: &[BindingResource<'_>
 }
 
 impl Resources {
-    fn new(g: &GpuCx<'_>, preset: Preset, depth: TextureFormat) -> Self {
+    fn new(g: &GpuCx<'_>, (preset, samples): (Preset, u32), depth: TextureFormat) -> Self {
         let d = g.device;
         let module = g.collector.create_shader_module(
             d,
@@ -590,7 +591,7 @@ impl Resources {
                 }),
                 primitive: Default::default(),
                 multisample: MultisampleState {
-                    count: preset.samples(),
+                    count: samples,
                     ..Default::default()
                 },
                 multiview_mask: None,
@@ -600,6 +601,7 @@ impl Resources {
         Self {
             device: d.clone(),
             preset,
+            samples,
             depth,
             simulate,
             sort,
@@ -724,9 +726,15 @@ impl Emitters {
 
     pub(super) fn ensure_resources(&mut self, g: &GpuCx<'_>, scene: &SceneGpu<'_>) {
         if self.resources.as_ref().is_none_or(|r| {
-            r.device != *g.device || r.preset != scene.preset || r.depth != scene.depth_format
+            r.device != *g.device
+                || (r.preset, r.samples) != (scene.preset, scene.samples)
+                || r.depth != scene.depth_format
         }) {
-            self.resources = Some(Resources::new(g, scene.preset, scene.depth_format));
+            self.resources = Some(Resources::new(
+                g,
+                (scene.preset, scene.samples),
+                scene.depth_format,
+            ));
         }
     }
 
