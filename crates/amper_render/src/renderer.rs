@@ -334,9 +334,10 @@ pub struct Renderer {
     lighting: LightingFrame,
     inputs: FrameInputs,
     clear: Color,
-    worlds: Vec<Option<StaticWorldDesc>>,
-    /// Bumped when a world is built, replaced or dropped, so the kept jobs resolve again.
-    world_revisions: Vec<u64>,
+    worlds: BTreeMap<usize, StaticWorldDesc>,
+    next_world: usize,
+    /// Bumped when a world is built or replaced, so the kept jobs resolve again.
+    world_revisions: BTreeMap<usize, u64>,
     /// Worlds whose id a scene set but which are dropped or were never built, logged once.
     warned_worlds: BTreeSet<u32>,
     warned_short_palette: bool,
@@ -1861,7 +1862,8 @@ impl Renderer {
             inputs: setup.frame_inputs.clone(),
             clear: Color { r, g, b, a },
             worlds: setup.worlds.descs.clone(),
-            world_revisions: vec![0; setup.worlds.descs.len()],
+            next_world: setup.worlds.next as usize,
+            world_revisions: setup.worlds.descs.keys().map(|&id| (id, 0)).collect(),
             warned_worlds: BTreeSet::new(),
             warned_short_palette: false,
             layouts,
@@ -2502,7 +2504,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Applies the worlds a frame built, replaced or dropped. The runtime calls this before
+    /// Applies the worlds a frame built or replaced. The runtime calls this before
     /// encoding, so a world a frame sets in its present hook draws that same frame. A caller
     /// driving a [`Renderer`] directly does the same before [`encode`](Self::encode).
     pub fn apply_worlds(&mut self, worlds: &mut StaticWorlds) {
@@ -2513,20 +2515,18 @@ impl Renderer {
         let commands = core::mem::take(&mut worlds.commands);
         for command in commands {
             let index = command.id().0 as usize;
-            if self.worlds.len() <= index {
-                self.worlds.resize_with(index + 1, || None);
-                self.world_revisions.resize(index + 1, 0);
-            }
+            self.next_world = self.next_world.max(index + 1);
             match command {
                 crate::WorldCommand::Build(_) | crate::WorldCommand::Replace(_) => {
-                    if let Some(desc) = worlds.descs.get(index).and_then(Option::as_ref) {
-                        self.worlds[index] = Some(desc.clone());
-                        self.world_revisions[index] = self.world_revisions[index].wrapping_add(1);
+                    if let Some(desc) = worlds.descs.get(&index) {
+                        self.worlds.insert(index, desc.clone());
+                        let revision = self.world_revisions.entry(index).or_default();
+                        *revision = revision.wrapping_add(1);
                     }
                 }
                 crate::WorldCommand::Drop(_) => {
-                    self.worlds[index] = None;
-                    self.world_revisions[index] = self.world_revisions[index].wrapping_add(1);
+                    self.worlds.remove(&index);
+                    self.world_revisions.remove(&index);
                 }
             }
         }
@@ -5461,11 +5461,11 @@ impl Renderer {
     pub fn presentation_copy_bytes(&self) -> usize {
         use amper_client_core::vec_bytes;
 
-        vec_bytes(&self.worlds)
+        self.worlds.len() * size_of::<(usize, StaticWorldDesc)>()
+            + self.world_revisions.len() * size_of::<(usize, u64)>()
             + self
                 .worlds
-                .iter()
-                .flatten()
+                .values()
                 .map(|world| vec_bytes(&world.meshes))
                 .sum::<usize>()
             + self
@@ -5820,10 +5820,10 @@ impl Renderer {
         self.jobs.clear();
         let world = frame.scene.world.map(|id| id.0 as usize);
         let world = match world {
-            Some(world) if self.worlds.get(world).is_some_and(Option::is_some) => Some(world),
+            Some(world) if self.worlds.contains_key(&world) => Some(world),
             Some(world) => {
                 if self.warned_worlds.insert(world as u32) {
-                    if world < self.worlds.len() {
+                    if world < self.next_world {
                         log::warn!(
                             "the scene uses static world {world}, which was dropped; nothing is drawn"
                         );
@@ -5839,7 +5839,7 @@ impl Renderer {
         };
         // Release this view's buffers before a smaller world can inherit them.
         if let Some(last) = self.world_jobs.world
-            && self.worlds.get(last).is_none_or(Option::is_none)
+            && !self.worlds.contains_key(&last)
         {
             self.world_jobs = WorldJobs::default();
             self.world_instances = buffer(
@@ -6304,10 +6304,10 @@ impl Renderer {
         may_wait: bool,
         stats: &mut FrameStats,
     ) -> Result<(), Error> {
-        let Some(revision) = self.world_revisions.get(world).copied() else {
+        let Some(revision) = self.world_revisions.get(&world).copied() else {
             return Ok(());
         };
-        if self.worlds.get(world).is_none_or(Option::is_none) {
+        if !self.worlds.contains_key(&world) {
             return Ok(());
         }
         let kept = &mut self.world_jobs;
@@ -6318,7 +6318,7 @@ impl Renderer {
             kept.revision = revision;
             kept.models.clear();
             kept.slots.clear();
-            if let Some(desc) = self.worlds[world].as_ref() {
+            if let Some(desc) = self.worlds.get(&world) {
                 for (model, ..) in &desc.meshes {
                     let slot = kept
                         .models
@@ -6346,7 +6346,7 @@ impl Renderer {
         let kept = &self.world_jobs;
         stale |= kept.arrived && !(may_wait && kept.waits(kept.now()));
         if stale {
-            let Some(desc) = self.worlds[world].as_ref() else {
+            let Some(desc) = self.worlds.get(&world) else {
                 return Ok(());
             };
             let kept = &mut self.world_jobs;
@@ -10888,6 +10888,29 @@ pub(crate) mod shared_texture_tests {
         scene.baked_gi = None;
         assert!(second.sync_bake(&gpu, &scene, &mut shared));
         assert_eq!(old.strong_count(), 0, "the last view frees the atlas");
+        Ok(())
+    }
+
+    #[test]
+    fn retired_world_storage_in_the_renderer_is_bounded() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut renderer = Renderer::new(
+            &gpu,
+            wgpu::TextureFormat::Rgba8Unorm,
+            Preset::High,
+            &RenderSetup::default(),
+        )?;
+        let mut worlds = crate::StaticWorlds::default();
+        for _ in 0..100_000 {
+            let id = worlds.build(&StaticWorldDesc::default());
+            renderer.apply_worlds(&mut worlds);
+            assert!(worlds.drop(id));
+            renderer.apply_worlds(&mut worlds);
+            assert!(!worlds.is_live(id));
+        }
+        assert!(renderer.worlds.len() <= 1);
+        assert!(renderer.world_revisions.len() <= 1);
         Ok(())
     }
 

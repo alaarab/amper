@@ -250,10 +250,7 @@ impl Renderer {
             .map(|draw| draw.model.0)
             .chain(scene.multimeshes.iter().map(|entry| entry.model.0))
             .collect();
-        if let Some(world) = scene
-            .world
-            .and_then(|id| self.worlds.get(id.0 as usize)?.as_ref())
-        {
+        if let Some(world) = scene.world.and_then(|id| self.worlds.get(&(id.0 as usize))) {
             ids.extend(world.meshes.iter().map(|(id, ..)| id.0));
         }
         let ids: Vec<_> = ids.into_iter().map(ModelId).collect();
