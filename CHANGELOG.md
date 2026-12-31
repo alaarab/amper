@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.37]
+
 ### Changed
 
 - `Ui::node` finds a node by name in an index of its screen. It compared the name with every
