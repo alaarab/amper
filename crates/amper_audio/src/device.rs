@@ -14,9 +14,10 @@ use std::{
     time::Duration,
 };
 
+use kira::backend::cpal::cpal::{self, ErrorKind};
 #[cfg(not(test))]
 use kira::backend::cpal::cpal::{
-    self, Device, ErrorKind, StreamConfig,
+    Device, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use kira::backend::{Renderer, cpal::Error};
@@ -35,6 +36,8 @@ const STALLED_CHECKS: u32 = 8;
 const STARTUP: Duration = Duration::from_secs(15);
 /// How long the start waits for a new device to ask for samples, so that the first sounds of a game are not skipped.
 const FIRST_CALLBACK: Duration = Duration::from_millis(250);
+/// The number of the stream that the first attempt opens. If that fails, no stream has it.
+const FIRST: u32 = 1;
 /// The rate to mix at until there is a device.
 const RATE: u32 = 48_000;
 
@@ -56,12 +59,19 @@ pub(crate) struct Found {
 
 /// The system's side of the output. Tests have one without a device.
 pub(crate) trait Driver: Send {
+    /// Called once on the keeper's thread, before the first look for a device.
+    fn prepare(&mut self) {}
     /// Whether the keeper must compare the default device with the one that plays. False if a stream follows it alone.
     fn watched(&self) -> bool;
     /// The default output device now.
     fn find(&mut self) -> Result<Found, Error>;
     /// Plays on the device found last, until the result is dropped.
     fn open(&mut self, loan: Loan, line: Line) -> Result<Box<dyn Any + Send>, Error>;
+    /// Who makes the first attempt in a test.
+    #[cfg(test)]
+    fn opener(&self) -> tests::Opener {
+        tests::Opener::Start
+    }
 }
 
 /// What the game thread, the keeper's thread and the streams tell each other.
@@ -74,6 +84,8 @@ struct Shared {
     /// The number of the last stream the game knows of. Until then a stream is silent: the cues that the lost one left
     /// in the mixer would sound late, and all at once.
     known: AtomicU32,
+    /// The first attempt to open the device has not ended yet.
+    opening: AtomicBool,
     /// Counts the game's frames.
     beat: AtomicU32,
     /// The app is in the background.
@@ -437,16 +449,25 @@ impl Keeper {
             .unwrap_or_else(|_| self.wait())
     }
 
-    #[cfg(not(test))]
-    fn run(mut self, tried: std::sync::mpsc::SyncSender<()>) {
-        let mut wait = self.guarded(Self::attempt);
+    /// The first attempt. Only a stream it opens has the number [`FIRST`].
+    fn begin(&mut self) -> Duration {
+        self.driver.prepare();
+        let wait = self.attempt();
+        self.opened = self.opened.max(FIRST);
+        wait
+    }
+
+    fn run(mut self) {
+        let mut wait = self.guarded(Self::begin);
+        // A panic on the way may have left it.
+        self.opened = self.opened.max(FIRST);
         // wall-clock: bounded wait for a device that has just started
         let start = std::time::Instant::now();
         self.shared.wait_for_callback(|| {
             std::thread::sleep(Duration::from_millis(1));
             start.elapsed()
         });
-        let _ = tried.send(());
+        self.shared.opening.store(false, Ordering::SeqCst);
         loop {
             std::thread::park_timeout(wait);
             if self.shared.stop.load(Ordering::SeqCst) {
@@ -463,9 +484,8 @@ pub(crate) struct Speaker {
     /// The stream that played at the last call of [`Speaker::running`].
     seen: AtomicU32,
     driver: Option<Box<dyn Driver>>,
-    #[cfg(not(test))]
     thread: Option<std::thread::Thread>,
-    /// Tests have no thread and call [`Speaker::check`].
+    /// Most tests have no thread and call [`Speaker::check`].
     #[cfg(test)]
     keeper: Option<Box<Keeper>>,
 }
@@ -477,7 +497,6 @@ impl Speaker {
             shared: Arc::default(),
             seen: AtomicU32::new(0),
             driver: Some(driver),
-            #[cfg(not(test))]
             thread: None,
             #[cfg(test)]
             keeper: None,
@@ -485,8 +504,8 @@ impl Speaker {
         (speaker, RATE)
     }
 
-    /// Waits for the first attempt to open the device, and shortly for its first callback. Without a device, starts to
-    /// look for one.
+    /// Starts to open the device on the keeper's thread and returns at once: the system can take seconds. Without a
+    /// device, the keeper goes on looking for one.
     ///
     /// # Errors
     /// Fails if the thread cannot start.
@@ -496,25 +515,53 @@ impl Speaker {
     pub fn start(&mut self, renderer: Renderer) -> Result<(), Error> {
         let driver = self.driver.take().expect("a speaker starts once");
         let keeper = Keeper::new(driver, Arc::clone(&self.shared), renderer, RATE);
-        #[cfg(not(test))]
-        {
-            let (tried, first) = std::sync::mpsc::sync_channel(1);
-            let thread = std::thread::Builder::new()
-                .name("sound device".into())
-                .spawn(move || keeper.run(tried))
-                .map_err(|error| {
-                    cpal::Error::with_message(ErrorKind::ResourceExhausted, error.to_string())
-                })?;
-            self.thread = Some(thread.thread().clone());
-            let _ = first.recv();
-        }
+        self.shared.opening.store(true, Ordering::SeqCst);
         #[cfg(test)]
-        {
-            self.keeper
-                .insert(Box::new(keeper))
-                .guarded(Keeper::attempt);
+        if keeper.driver.opener() != tests::Opener::Thread {
+            let now = keeper.driver.opener() == tests::Opener::Start;
+            self.keeper = Some(Box::new(keeper));
+            if now {
+                self.open_first();
+            }
+            return Ok(());
         }
+        let thread = std::thread::Builder::new()
+            .name("sound device".into())
+            .spawn(move || keeper.run())
+            .map_err(|error| {
+                cpal::Error::with_message(ErrorKind::ResourceExhausted, error.to_string())
+            })?;
+        self.thread = Some(thread.thread().clone());
         Ok(())
+    }
+
+    /// The first attempt to open the device, as the keeper's thread makes it.
+    #[cfg(test)]
+    pub(crate) fn open_first(&mut self) {
+        let keeper = self.keeper.as_mut().expect("started");
+        keeper.guarded(Keeper::begin);
+        keeper.opened = keeper.opened.max(FIRST);
+        self.shared.opening.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the first attempt to open the device still goes on, so that sounds can wait for it.
+    pub(crate) fn opening(&self) -> bool {
+        self.shared.opening.load(Ordering::SeqCst)
+    }
+
+    /// Lets the first stream play as soon as it opens, without an acknowledgement: the game may be busy loading.
+    /// Call it with a finished mixer, before anything is played.
+    pub(crate) fn expect_first(&self, ports: &Arc<crate::layout::Ports>) {
+        self.shared.ports.get_or_init(|| Arc::clone(ports));
+        self.shared.known.store(FIRST, Ordering::SeqCst);
+    }
+
+    /// Whether the sounds given to the mixer for the first stream would come too late: it did not open or is gone, a
+    /// call holds the session, or the app is in the background.
+    pub(crate) fn first_missed(&self) -> bool {
+        self.interrupted()
+            || self.shared.resting.load(Ordering::SeqCst)
+            || (!self.opening() && self.shared.live.load(Ordering::SeqCst) != FIRST)
     }
 
     /// Whether a device plays, and the app is not in the background. Call it once a frame: without frames nobody looks for a missing device. False once for
@@ -571,7 +618,6 @@ impl Speaker {
         self.shared.resting.store(resting, Ordering::SeqCst);
         if !resting {
             self.shared.woken.store(true, Ordering::SeqCst);
-            #[cfg(not(test))]
             if let Some(thread) = &self.thread {
                 thread.unpark();
             }
@@ -591,7 +637,6 @@ impl Speaker {
 impl Drop for Speaker {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        #[cfg(not(test))]
         if let Some(thread) = &self.thread {
             thread.unpark();
         }
@@ -601,10 +646,29 @@ impl Drop for Speaker {
 /// The system's default device through cpal.
 #[cfg(not(test))]
 #[derive(Default)]
-pub(crate) struct System(Option<(Device, StreamConfig)>);
+pub(crate) struct System {
+    found: Option<(Device, StreamConfig)>,
+    prepare: Option<Box<dyn FnOnce() + Send>>,
+}
+
+#[cfg(not(test))]
+impl System {
+    pub fn after(prepare: Box<dyn FnOnce() + Send>) -> Self {
+        Self {
+            found: None,
+            prepare: Some(prepare),
+        }
+    }
+}
 
 #[cfg(not(test))]
 impl Driver for System {
+    fn prepare(&mut self) {
+        if let Some(prepare) = self.prepare.take() {
+            prepare();
+        }
+    }
+
     fn watched(&self) -> bool {
         // On macOS a stream follows the default device alone, and asking for the device while it plays can crackle
         // (https://github.com/tesselode/kira/issues/38). Android's default device and rate are constants here, and a
@@ -627,12 +691,12 @@ impl Driver for System {
                 .map_or_else(|_| String::new(), |id| id.to_string()),
             rate: config.sample_rate,
         };
-        self.0 = Some((device, config));
+        self.found = Some((device, config));
         Ok(found)
     }
 
     fn open(&mut self, mut loan: Loan, line: Line) -> Result<Box<dyn Any + Send>, Error> {
-        let (device, config) = self.0.take().ok_or(Error::NoDefaultOutputDevice)?;
+        let (device, config) = self.found.take().ok_or(Error::NoDefaultOutputDevice)?;
         let channels = config.channels;
         let stream = device.build_output_stream(
             config,
@@ -660,8 +724,24 @@ mod tests {
         tests::pcm_wave,
     };
 
+    /// Who makes the first attempt to open the device.
+    #[derive(Clone, Copy, Default, PartialEq)]
+    pub(crate) enum Opener {
+        /// The start, before it returns.
+        #[default]
+        Start,
+        /// The test, with `open_first`.
+        Test,
+        /// The keeper's thread, as in a game.
+        Thread,
+    }
+
     #[derive(Default)]
     struct Desk {
+        opener: Opener,
+        /// Opening the device waits for this.
+        busy: Option<std::sync::mpsc::Receiver<()>>,
+        prepared: bool,
         device: Option<Found>,
         /// How often the device still refuses to open.
         refusals: u32,
@@ -739,6 +819,14 @@ mod tests {
     }
 
     impl Driver for Fake {
+        fn opener(&self) -> Opener {
+            self.0.lock().unwrap().opener
+        }
+
+        fn prepare(&mut self) {
+            self.0.lock().unwrap().prepared = true;
+        }
+
         fn watched(&self) -> bool {
             true
         }
@@ -754,7 +842,13 @@ mod tests {
         }
 
         fn open(&mut self, mut loan: Loan, line: Line) -> Result<Box<dyn Any + Send>, Error> {
+            let busy = self.0.lock().unwrap().busy.take();
+            if let Some(busy) = busy {
+                // An end, so that a start that waits for the device fails its test instead of hanging.
+                let _ = busy.recv_timeout(Duration::from_secs(5));
+            }
             let mut desk = self.0.lock().unwrap();
+            assert!(desk.prepared, "opened before it was prepared");
             if desk.refusals > 0 {
                 desk.refusals -= 1;
                 desk.leaked.push(loan);
@@ -1458,6 +1552,161 @@ mod tests {
         assert!(music.has_output());
         assert_eq!(music.music_layers()[0].map(|layer| layer.sound), theme);
         assert!(music.music_layers()[1].is_none());
+    }
+
+    /// A game that has started while its device is still being opened.
+    fn early(id: &str) -> (Fake, Audio) {
+        let fake = Fake::with(id);
+        fake.0.lock().unwrap().opener = Opener::Test;
+        let audio = audio(&fake);
+        (fake, audio)
+    }
+
+    fn open_first(audio: &mut Audio) {
+        audio.output.as_mut().unwrap().open_first();
+    }
+
+    #[test]
+    fn a_device_that_takes_long_to_open_does_not_hold_up_the_start() {
+        let fake = Fake::with("headset");
+        let (release, busy) = std::sync::mpsc::channel();
+        {
+            let mut desk = fake.0.lock().unwrap();
+            desk.opener = Opener::Thread;
+            desk.busy = Some(busy);
+        }
+        let mut audio = audio(&fake);
+        assert_eq!(fake.opens(), 0, "the start waited for the device");
+        assert!(!audio.has_output());
+        play(&mut audio, "shot", Emit::Ui);
+        release.send(()).unwrap();
+        // The game is busy: no frame, no other call.
+        // wall-clock: a real thread opens the device
+        let start = std::time::Instant::now();
+        while fake.opens() == 0 || audio.output.as_mut().unwrap().opening() {
+            assert!(start.elapsed() < Duration::from_secs(10), "never opened");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!((0..8).any(|_| fake.hear().unwrap().iter().any(|&s| s > 0.05)));
+    }
+
+    #[test]
+    fn what_is_played_while_the_first_device_opens_is_not_lost() {
+        let (one, mut single) = early("headset");
+        play(&mut single, "line", Emit::Ui);
+        open_first(&mut single);
+        let single = one.loud().unwrap()[255];
+
+        let (fake, mut audio) = early("headset");
+        play(&mut audio, "line", Emit::Ui);
+        let theme = audio.sound("theme");
+        audio.music(theme, 0.0);
+        frame(&mut audio, 1.0);
+        // Another cue, well after the start.
+        play(&mut audio, "line", Emit::Ui);
+        frame(&mut audio, 2.5);
+        assert!(!audio.has_output());
+        assert_eq!(audio.active_voices(Bus::Master), 2);
+        assert!(audio.music_layers()[0].is_none());
+
+        open_first(&mut audio);
+        let both = fake.loud().unwrap()[255];
+        assert!(single > 0.1 && (both - 2. * single).abs() < 0.01, "{both}");
+        frame(&mut audio, 2.6);
+        assert!(audio.has_output());
+        assert_eq!(audio.music_layers()[0].map(|layer| layer.sound), theme);
+        assert_eq!(audio.stats().dropped_while_suspended, 0);
+        assert_eq!(audio.stats().expired_before_unlock, 0);
+        // An unplugged device still has its second of grace.
+        fake.unplug();
+        frame(&mut audio, 2.7);
+        assert!(audio.active_voices(Bus::Master) >= 1);
+    }
+
+    #[test]
+    fn cues_for_a_first_device_that_does_not_open_never_sound_on_the_next_one() {
+        // With and without a frame between the failure and the next device.
+        for noticed in [true, false] {
+            let (fake, mut audio) = early("headset");
+            fake.refuse(1);
+            play(&mut audio, "hum", Emit::Ui);
+            for _ in 0..4 {
+                play(&mut audio, "shot", Emit::Ui);
+            }
+            open_first(&mut audio);
+            if noticed {
+                frame(&mut audio, 0.5);
+                assert_eq!(audio.active_voices(Bus::Master), 1);
+            }
+            audio.output.as_mut().unwrap().running();
+            check(&mut audio);
+            assert_eq!(fake.opens(), 1);
+            assert_eq!(fake.hear().unwrap(), [0.0; 256]);
+            frame(&mut audio, 1.0);
+            assert!(audio.has_output());
+            assert_eq!(audio.active_voices(Bus::Master), 1);
+            assert_eq!(audio.stats().dropped_while_suspended, 4);
+            let alone = fake.loud().unwrap()[255];
+            assert!((0.1..0.3).contains(&alone), "{alone}");
+        }
+    }
+
+    #[test]
+    fn no_device_at_the_start_drops_the_early_cues_too() {
+        let (fake, mut audio) = early("headset");
+        fake.unplug();
+        play(&mut audio, "shot", Emit::Ui);
+        open_first(&mut audio);
+        fake.plug("speakers", 44_100);
+        // The first stream that opens is not the first attempt's.
+        audio.output.as_mut().unwrap().running();
+        check(&mut audio);
+        assert_eq!(fake.opens(), 1);
+        assert_eq!(fake.loud().unwrap(), [0.0; 256]);
+        frame(&mut audio, 1.0);
+        assert_eq!(audio.active_voices(Bus::Master), 0);
+        assert_eq!(fake.loud().unwrap(), [0.0; 256]);
+    }
+
+    #[test]
+    fn a_cue_stopped_before_the_first_device_opens_makes_no_sound() {
+        let (fake, mut audio) = early("headset");
+        let shot = audio.sound("line").unwrap();
+        let voice = audio.play(shot, Emit::Ui, &PlayParams::default()).unwrap();
+        audio.stop(voice, 0.15);
+        open_first(&mut audio);
+        for _ in 0..16 {
+            assert_eq!(fake.hear().unwrap(), [0.0; 256]);
+        }
+    }
+
+    #[test]
+    fn early_cues_do_not_wait_for_an_app_in_the_background_or_a_call() {
+        for call in [false, true] {
+            let (fake, mut audio) = early("headset");
+            play(&mut audio, "shot", Emit::Ui);
+            if call {
+                audio.set_interrupted(true);
+            } else {
+                audio.set_suspended(true);
+            }
+            let shot = audio.sound("shot").unwrap();
+            open_first(&mut audio);
+            frame(&mut audio, 5.0);
+            assert!(audio.play(shot, Emit::Ui, &PlayParams::default()).is_none());
+            if call {
+                audio.set_interrupted(false);
+            } else {
+                audio.set_suspended(false);
+            }
+            fake.hear();
+            check(&mut audio);
+            frame(&mut audio, 5.1);
+            frame(&mut audio, 5.2);
+            assert!(audio.has_output());
+            assert_eq!(audio.active_voices(Bus::Master), 0);
+            assert_eq!(fake.loud().unwrap(), [0.0; 256]);
+        }
     }
 
     #[test]

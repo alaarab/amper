@@ -9,9 +9,14 @@ Compare two readings to check whether the output is pulling samples.
 Silence and muting still advance the count. Without a mixer it returns `None`.
 
 On a native device, `Audio::has_output()` stays false until the first callback.
-Opening the output waits up to a quarter of a second for it.
-A new device gets at least 15 seconds to start. While it starts, one-shots
-are skipped and loops and music wait. A one-shot already playing can
+Opening the output does not wait for the device, which can take seconds on
+a phone. What the game plays meanwhile is kept: a one-shot sounds as soon as
+the device opens, even if the game is still loading, and loops and music
+start with the next frame or the next call that plays something. If the
+device does not open, those one-shots are dropped.
+A device that is open gets at least 15 seconds to start. If it still has not
+asked for samples after a quarter of a second, new one-shots are skipped until
+it does, and loops and music wait. A one-shot already playing can
 resume after a device switch if it missed less than a second of playback.
 This includes silence during a long frame. A call during the switch
 ends any one-shot waiting for the new device. If the app is suspended,

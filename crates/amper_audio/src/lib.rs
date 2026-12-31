@@ -747,6 +747,9 @@ pub struct Audio {
     ready: bool,
     /// Whether the output has ever run: tells a context that stopped from one still waiting for its gesture.
     unlocked: bool,
+    /// One-shots are in the mixer for a device that is still being opened for the first time.
+    #[cfg(not(target_arch = "wasm32"))]
+    early: bool,
     /// Frame-clock time before which a stopped context is not asked to resume again.
     #[cfg(target_arch = "wasm32")]
     resume_after: f64,
@@ -814,6 +817,8 @@ impl Audio {
             wants_output: false,
             ready: false,
             unlocked: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            early: false,
             #[cfg(target_arch = "wasm32")]
             resume_after: 0.0,
             output: None,
@@ -851,6 +856,9 @@ impl Audio {
     /// Call during initialization, before loading banks or playing cues.
     /// Without a sound device it succeeds too, and sound begins once there is one; see
     /// `Audio::has_output`.
+    /// Does not wait for the device, which the system can take seconds to hand out. What is
+    /// played meanwhile sounds once it is open. If it does not open, one-shots are dropped,
+    /// and loops and music wait for another device.
     pub fn enable_output(&mut self) -> Result<(), Error> {
         amper_client_core::heap_scope!(Audio);
         if self.wants_output {
@@ -865,6 +873,29 @@ impl Audio {
             self.output_enabled();
         }
         self.wants_output = true;
+        Ok(())
+    }
+
+    /// [`Self::enable_output`], with a call on the thread that opens the device, before it looks
+    /// for one. For what the system must know first, such as the audio session of an iPhone.
+    ///
+    /// # Errors
+    /// Fails as [`Self::enable_output`] does.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn enable_output_after(
+        &mut self,
+        prepare: impl FnOnce() + Send + 'static,
+    ) -> Result<(), Error> {
+        amper_client_core::heap_scope!(Audio);
+        if self.wants_output {
+            return Ok(());
+        }
+        if !self.sounds.is_empty() || !self.voices.is_empty() || self.current_music.is_some() {
+            return Err("enable audio output before loading banks or playing cues".into());
+        }
+        let output = Output::prepared(self.capacity, &self.applied, &self.buses, prepare)?;
+        self.install_output(Box::new(output))?;
+        self.output_enabled();
         Ok(())
     }
 
@@ -951,7 +982,11 @@ impl Audio {
         let running = self.output.as_mut().and_then(|output| output.running());
         self.ready = running.unwrap_or(true);
         if let Some(output) = &mut self.output {
-            output.acknowledge();
+            if !self.ready && output.opening() {
+                output.expect_first();
+            } else {
+                output.acknowledge();
+            }
         }
         self.unlocked = true;
         self.wants_output = true;
@@ -961,12 +996,36 @@ impl Audio {
     /// ask for sounds there. Only `begin_frame` reports that a device is gone: this does nothing while one plays.
     #[cfg(not(target_arch = "wasm32"))]
     fn look_again(&mut self) {
+        self.drop_missed();
         if !self.ready
             && self.wants_output
             && let Some(output) = &mut self.output
             && output.running() == Some(true)
         {
             self.output_running(true);
+        }
+    }
+
+    /// Whether a one-shot can go to the mixer already, to sound as soon as the first device has opened.
+    fn opening(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return !self.ready
+            && !self.suspended
+            && self.output.as_mut().is_some_and(|output| output.opening());
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    /// Takes back the one-shots that were to sound on the first device, once that will not happen: they would all
+    /// sound late and at once on the next one.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn drop_missed(&mut self) {
+        if self.early
+            && let Some(output) = &mut self.output
+            && output.first_missed()
+        {
+            self.early = false;
+            self.cut_one_shots(false);
         }
     }
 
@@ -1549,12 +1608,14 @@ impl Audio {
             self.decode_now(sound);
         }
         self.retire_voices();
+        let opening = self.opening();
         let cue = self.sounds.get_index(sound.0 as usize).map(|(_, cue)| cue);
         if cue.is_none() && self.wants_output {
             return None;
         }
         let looped = looped.unwrap_or_else(|| cue.is_some_and(|cue| cue.looped));
-        if self.wants_output && (!self.ready || self.suspended) && !looped {
+        let early = !looped && opening;
+        if self.wants_output && (!self.ready || self.suspended) && !looped && !early {
             if self.unlocked {
                 self.stats.dropped_while_suspended += 1;
             } else {
@@ -1727,7 +1788,11 @@ impl Audio {
         } else if unplaced {
             // The frame's update starts a rig cue with the rig's gain and pan. Started here it would begin
             // silent and centred and ramp in, which removes the attack of an impact or a footstep.
-        } else if let Some(output) = self.output.as_mut().filter(|_| self.ready) {
+        } else if let Some(output) = self.output.as_mut().filter(|_| self.ready || early) {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.early |= early;
+            }
             output.start_at(
                 bus,
                 handle,
@@ -1742,7 +1807,7 @@ impl Audio {
                 cue.sequence = cue.sequence.wrapping_add(1);
             }
         }
-        if !self.wants_output || self.ready {
+        if !self.wants_output || self.ready || (early && !unplaced) {
             self.trigger(class.event());
         }
         Some(handle)
@@ -1773,6 +1838,12 @@ impl Audio {
             // Nothing is sounding: the slot is free at once.
             self.voices.remove(handle);
             return true;
+        };
+        // Before the first device plays, the mixer has not begun the cue: it must not begin only to fade.
+        let fade = if self.ready || output.started(bus, handle) {
+            fade
+        } else {
+            0.0
         };
         output.stop(bus, handle, fade);
         if fade > 0.0 {
@@ -2217,6 +2288,8 @@ impl Audio {
         #[cfg(target_arch = "wasm32")]
         self.sync_output();
         #[cfg(not(target_arch = "wasm32"))]
+        self.drop_missed();
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(output) = &mut self.output
             && let Some(running) = output.running()
         {
@@ -2434,6 +2507,10 @@ impl Audio {
         if running {
             self.cut_at = f64::INFINITY;
             self.unlocked = true;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.early = false;
+            }
             drain_pending_cues(&mut self.voices, |voice, sample| {
                 output.start(voice.bus, voice.handle, sample);
                 for rule in &mut self.ducking {
