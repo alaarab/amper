@@ -3154,15 +3154,19 @@ impl Renderer {
         }
     }
 
-    /// Applies queued streamed events until the frame's upload or decode budget is spent.
-    /// The next mip can cross the budget, which lets large authored mips make progress.
-    fn pump_stream(&mut self, gpu: &GpuCx<'_>, assets: &Assets) {
+    fn resolve_materials(&mut self, gpu: &GpuCx<'_>) {
         // Behind a warm-up `prepare_later` and `finish_drawn` do this.
         let waits = cfg!(not(target_arch = "wasm32")) && self.pending_warmup.is_some();
         if !waits && !self.pending_programs.is_empty() {
             self.resolve_programs(gpu, &(0..self.programs.len()).collect());
         }
         self.replace_failed_programs(gpu);
+    }
+
+    /// Applies queued streamed events until the frame's upload or decode budget is spent.
+    /// The next mip can cross the budget, which lets large authored mips make progress.
+    fn pump_stream(&mut self, gpu: &GpuCx<'_>, assets: &Assets) {
+        self.resolve_materials(gpu);
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
         self.poll_shaders(gpu);
         while let Some(event) = self.stream_deferred.front() {
@@ -3510,6 +3514,7 @@ impl Renderer {
         self.model_uploads = 0;
         self.model_upload_bytes = 0;
         self.discard_unloaded(assets);
+        self.resolve_materials(gpu);
         let mut stats = FrameStats::default();
         let result =
             self.encode_target_view(gpu, encoder, target, (frame, assets), false, &mut stats);

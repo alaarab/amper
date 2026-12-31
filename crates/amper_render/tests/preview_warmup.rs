@@ -348,3 +348,55 @@ fn a_rejected_material_reports_its_label_once() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn standalone_preview_recovers_a_rejected_variant() -> Result<(), Error> {
+    let (device, queue) = device()?;
+    let gpu = GpuCx::new(&device, &queue);
+    let (unit, prop) = (ModelId(0xff40), ModelId(0xff41));
+    let mut setup = RenderSetup::default();
+    setup.preset = Preset::High;
+    setup.register_model(unit, plane());
+    setup.pipelines_on_demand(true);
+    let mut module = unit_module();
+    module.passes[0] = MaterialPass::new(
+        MaterialPhase::Opaque,
+        "mesh_vertex",
+        Some("missing_fragment"),
+    );
+    setup.set_material_module(unit, module);
+    // The prop keeps the built-in material.
+    setup.register_model(prop, plane());
+    let mut renderer = Renderer::new(&gpu, FORMAT, Preset::High, &setup)?;
+    let mut scene = Scene::default();
+    scene.mesh(unit, Affine3A::IDENTITY, &Look::default());
+    scene.mesh(prop, Affine3A::from_translation(Vec3::X), &Look::default());
+
+    let mut target = renderer.create_target(&gpu, [96, 128])?;
+    let eye = Vec3::new(0.0, 5.0, 0.0);
+    let mut draws = 0;
+    for _ in 0..4 {
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        draws = renderer.encode_target(
+            &gpu,
+            &mut encoder,
+            &mut target,
+            &TargetFrame {
+                view: TargetView {
+                    view: rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Z),
+                    projection: rh::proj::directx::orthographic(-2.0, 2.0, -2.0, 2.0, 4.0, 6.0),
+                    eye,
+                    clear: Color::TRANSPARENT,
+                    lighting: None,
+                },
+                time: Default::default(),
+                scene: &scene,
+                palettes: &PaletteArena::new(0, 0),
+            },
+            &Assets::default(),
+        )?;
+        queue.submit([encoder.finish()]);
+    }
+    assert_eq!(draws, 3, "both models and the target post should draw");
+    Ok(())
+}
