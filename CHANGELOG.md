@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.39]
+
 ### Fixed
 
 - The start of a game does not wait for the sound device, which can take seconds on a phone.
