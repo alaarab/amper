@@ -1,0 +1,53 @@
+name: CI retry without a runner
+
+# GitHub gives up on a hosted job after 15 minutes without a free runner, which
+# makes a CI run red although no test ran. In the last days of December 2026
+# that hit 3 of 25 macOS jobs. This asks for the missing jobs again, so the
+# same run finishes with their real result.
+#
+# It retries only when every job that did not pass never got a runner. One
+# failed, timed-out or stopped job leaves the whole run as it is, so a
+# rerun can never turn a test failure green. Two retries, then it stays red.
+#
+# workflow_run uses this file and the script from the default branch, never
+# from the commit under test.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion != 'success'
+      && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # rerun the jobs
+      checks: read # GitHub's annotation on a job without a runner
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: ci
+      - name: Rerun the jobs that never got a runner
+        run: |
+          set -euo pipefail
+          unpassed="$(bash ci/unpassed-jobs.sh "$RUN_ID" "$RUN_ATTEMPT")"
+          printf '%s\n' "$unpassed"
+          if [ -z "$unpassed" ] || grep -q '^failed' <<<"$unpassed"; then
+            echo "Not retried: a job failed for another reason, or none is missing."
+            exit 0
+          fi
+          gh run rerun "$RUN_ID" --failed
+          echo "Attempt $RUN_ATTEMPT of run $RUN_ID had jobs without a runner; asked for them again." >> "$GITHUB_STEP_SUMMARY"
