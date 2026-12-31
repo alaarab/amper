@@ -64,31 +64,25 @@ impl Timeline {
         fade_in * (1. - smooth(0., 0.2, t - ready))
     }
 
-    // Artwork is composited onto coal. Keep that backdrop opaque until
-    // both the publisher and any loading indicator have disappeared.
+    // Artwork is composited onto coal, which hides the game. Both stay until there is a game to
+    // show, however long that takes. Then the artwork leaves, and halfway through the coal
+    // begins to clear, so no frame shows neither the artwork nor the game.
     fn sample(&self, t: f32) -> [f32; 2] {
-        let art = 1. - smooth(2.15, 2.42, t);
-        let Some(ready) = self.ready.filter(|&r| r <= t) else {
-            return [art, 1.];
+        let Some(ready) = self.ready else {
+            return [1., 1.];
         };
-        let reveal = if ready > 3. {
-            ready + 0.2
+        let leave = ready.max(2.15);
+        let start = self.skip.map_or(leave, |skip| skip.max(ready));
+        // A skip that comes while it leaves anyway changes nothing.
+        let (start, art, end) = if start < leave {
+            (start, 0.15, 0.30)
         } else {
-            ready.max(2.42)
+            (leave, 0.27, 0.45)
         };
-        let end = if ready <= 2.42 { 2.60 } else { reveal + 0.45 };
-        let backdrop = 1. - smooth(reveal, end, t);
-        let Some(skip) = self.skip.filter(|&s| s <= t) else {
-            return [art, backdrop];
-        };
-        let start = skip.max(ready);
-        let exit = if start < 2.42 {
-            start + 0.15
-        } else {
-            start.max(reveal)
-        };
-        let art = art.min(1. - smooth(start, start + 0.15, t));
-        [art, backdrop.min(1. - smooth(exit, exit + 0.15, t))]
+        [
+            1. - smooth(start, start + art, t),
+            1. - smooth(start + art * 0.5, start + end, t),
+        ]
     }
 }
 
@@ -818,29 +812,29 @@ mod tests {
         assert_eq!(timeline.sample(0.), [1., 1.]);
         assert_eq!(timeline.sample(2.15), [1., 1.]);
         assert!((timeline.sample(2.285)[0] - 0.5).abs() < 0.001);
-        assert_eq!(timeline.sample(2.42), [0., 1.]);
-        assert!((timeline.sample(2.51)[1] - 0.5).abs() < 0.001);
+        assert_eq!(timeline.sample(2.42)[0], 0.);
         for t in [2.61, 5., 500.] {
-            assert_eq!(timeline.sample(t)[1], 0.);
+            assert_eq!(timeline.sample(t), [0., 0.]);
         }
     }
     #[test]
-    fn late_game_holds_coal() {
+    fn late_game_keeps_the_logo() {
         let timeline = Timeline {
             ready: Some(15.),
             skip: None,
         };
-        for t in [2.61, 10., 15.] {
-            assert_eq!(timeline.sample(t), [0., 1.]);
+        for t in [2.15, 2.42, 2.61, 10., 15.] {
+            assert_eq!(timeline.sample(t), [1., 1.]);
         }
+        // Without a game there is no end to it.
+        assert_eq!(Timeline::default().sample(600.), [1., 1.]);
         assert_eq!(timeline.cue(3.), 0.);
         assert!((timeline.cue(3.09) - 0.5).abs() < 0.001);
         assert_eq!(timeline.cue(15.), 1.);
         assert!((timeline.cue(15.1) - 0.5).abs() < 0.001);
-        assert_eq!(timeline.sample(15.1), [0., 1.]);
         assert_eq!(timeline.cue(15.21), 0.);
-        assert!((timeline.sample(15.425)[1] - 0.5).abs() < 0.001);
-        assert_eq!(timeline.sample(15.7), [0., 0.]);
+        assert!((timeline.sample(15.135)[0] - 0.5).abs() < 0.001);
+        assert_eq!(timeline.sample(15.46), [0., 0.]);
     }
     #[test]
     fn skip_before_or_after_ready() {
@@ -849,16 +843,16 @@ mod tests {
                 ready: Some(ready),
                 skip: Some(skip),
             };
+            assert_eq!(timeline.sample(1.), [1., 1.]);
             assert!((timeline.sample(1.075)[0] - 0.5).abs() < 0.001);
-            assert_eq!(timeline.sample(1.15), [0., 1.]);
-            assert!((timeline.sample(1.225)[1] - 0.5).abs() < 0.001);
+            assert_eq!(timeline.sample(1.15)[0], 0.);
             assert_eq!(timeline.sample(1.31), [0., 0.]);
         }
     }
 
     #[test]
-    fn foregrounds_never_overlap_or_reappear() {
-        for ready in [0., 1.5, 2.28, 2.45, 2.99, 3.08, 6.] {
+    fn no_empty_frame_between_the_logo_and_the_game() {
+        for ready in [0., 1.5, 2.1, 2.28, 2.45, 2.99, 3.08, 6.] {
             for skip in [
                 None,
                 Some(0.1),
@@ -874,14 +868,15 @@ mod tests {
                 let mut previous = [1., 1.];
                 for ms in 0..7500 {
                     let t = ms as f32 / 1000.;
+                    let at = format!("ready={ready} skip={skip:?} t={t}");
                     let [art, backdrop] = timeline.sample(t);
-                    assert!(art <= previous[0] && backdrop <= previous[1]);
-                    if backdrop < 1. {
-                        assert_eq!(
-                            [art, timeline.cue(t)],
-                            [0., 0.],
-                            "ready={ready} skip={skip:?} t={t}"
-                        );
+                    assert!(art <= previous[0] && backdrop <= previous[1], "{at}");
+                    // The backdrop hides the game, so without the logo there would be nothing.
+                    assert!(art >= 0.2 || backdrop <= 0.95, "empty: {at}");
+                    // The logo never lies on a game that can be seen well.
+                    assert!(art <= 0.5 || backdrop == 1., "both: {at}");
+                    if t < ready {
+                        assert_eq!([art, backdrop], [1., 1.], "{at}");
                     }
                     previous = [art, backdrop];
                 }
@@ -1057,6 +1052,29 @@ mod tests {
                     );
                 }
             }
+            // A game that takes long: the mark in the corner stands beside the whole logo.
+            let [x, y] = [center[3] as usize, center[4] as usize];
+            let mut frame = |cue| -> Result<[bool; 2], crate::Error> {
+                let view = tex.create_view(&Default::default());
+                art.draw(
+                    &gpu.device,
+                    &gpu.queue,
+                    &view,
+                    center,
+                    [3.18, 1., 1., cue],
+                    false,
+                );
+                copy.submit(&gpu, &tex);
+                let image = copy.read(&gpu)?;
+                let mark = image.rgba[(y * size[0] as usize + x) * 4] > 175;
+                let rows = image.rgba.chunks_exact(size[0] as usize * 4);
+                let logo = rows
+                    .take(size[1] as usize * 3 / 4)
+                    .any(|row| row.as_chunks::<4>().0.iter().any(|p| p[0] > 175));
+                Ok([logo, mark])
+            };
+            assert_eq!(frame(0.)?, [true, false]);
+            assert_eq!(frame(1.)?, [true, true]);
         }
         Ok(())
     }
