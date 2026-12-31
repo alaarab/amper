@@ -515,7 +515,8 @@ fn pipeline_threads_for(backend: wgpu::Backend, requested: Option<usize>, cores:
 }
 
 /// Runs `work` on up to `threads` threads, this one among them. `work` returns when nothing is
-/// left to take, so if the system refuses a thread, those that run do its share. A panic in one
+/// left to take, so if the system refuses a thread, those that run do its share. They are as
+/// urgent as this one, see [`crate::urgency`]. A panic in one
 /// panics here once the others are done.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn drain_on_threads(threads: usize, work: impl Fn() + Sync) {
@@ -528,10 +529,17 @@ fn drain_with(
     threads: usize,
     work: &(impl Fn() + Sync),
 ) {
+    let urgent = crate::urgency::is_waited_for();
+    let beside = || {
+        if urgent {
+            crate::urgency::player_waits();
+        }
+        work();
+    };
     std::thread::scope(|scope| {
         for _ in 1..threads {
             let thread = builder().name("pipelines".into());
-            if let Err(error) = thread.spawn_scoped(scope, work) {
+            if let Err(error) = thread.spawn_scoped(scope, beside) {
                 log::warn!("could not start a pipeline thread: {error}");
                 break;
             }

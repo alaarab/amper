@@ -1431,6 +1431,7 @@ impl Compiling {
         std::thread::Builder::new()
             .name("renderer startup".into())
             .spawn(move || {
+                crate::render::urgency::player_waits();
                 let result = Renderer::new_with_collector(
                     &gpu,
                     format,
