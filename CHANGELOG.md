@@ -7,6 +7,37 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.37]
+
+### Changed
+
+- `Ui::node` finds a node by name in an index of its screen. It compared the name with every
+  node of the screen before, which cost most in games that ask for many nodes each frame. It
+  finds the same node as before.
+
+## [0.3.36]
+
+### Fixed
+
+- On iOS a game that calls `InitCx::menu_first` shows its menu while the graphics
+  pipelines are built behind it, as on a computer. They were built on the main thread
+  before the first picture, which took a minute and longer on a cold start.
+- `ClientSession` and `MatchLink` keep their large buffers on the heap. In a game with
+  128 entity slots, starting local practice used about 360 KB of stack in these two alone,
+  and the main thread of an iPhone app has 1 MB.
+- A server match keeps the views it makes snapshots from in three buffers on the heap, shared
+  by its connections. They were on the stack, 384 KB in one function with 128 entity slots,
+  and local practice runs the match on the main thread.
+
+### Added
+
+- The startup marks `amper:intro-surface` and `amper:audio`.
+
+### Changed
+
+- On iOS, after a menu-first start, a change of the graphics preset builds what is on
+  screen first and the rest behind it, as on a computer.
+
 ## [0.3.35]
 
 ### Fixed

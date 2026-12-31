@@ -120,7 +120,7 @@ pub(crate) mod startup;
 #[cfg(target_arch = "wasm32")]
 mod status;
 #[cfg(not(target_arch = "wasm32"))]
-mod timing;
+pub(crate) mod timing;
 mod window;
 
 pub use outputs::{DisplayApplied, DisplayFallback, DisplayOutput, DisplayStatus};

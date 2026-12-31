@@ -22,8 +22,8 @@ and GPU exist. It loads content, registers models and screens, sets up actions a
 ### Show a menu while desktop shaders compile
 
 Call `cx.menu_first()` in the constructor to show your own menu on desktop Vulkan,
-D3D12 and Metal. The choice belongs to this launch. Existing `AppConfig` literals
-stay valid and games that skip the call keep the startup placeholder. Mobile, GL,
+D3D12 and Metal, and on iOS. The choice belongs to this launch. Existing `AppConfig` literals
+stay valid and games that skip the call keep the startup placeholder. Android, GL,
 headless runs and [browser startup](browser.md#pack-material-startup) keep their usual behavior.
 
 The first successful presentation draws the clear color, the diagnostic triangle
@@ -66,9 +66,9 @@ What you ask for is built next, before everything else. `Vfx::recipe_models` lis
 of an effect. A frame that draws a model too early is still complete: it waits for the
 pipelines and says so in the log. `amper:pipelines-ready` in the start-up log marks the end.
 
-On a desktop with Vulkan, D3D12 or Metal, after a menu-first start, a change of the graphics
+With Vulkan, D3D12 or Metal, except on Android, after a menu-first start, a change of the graphics
 preset works the same way and also takes the models you last asked for with the first ones.
-On phones, on OpenGL and without a menu-first start, the picture stands still until all
+On Android, on OpenGL and without a menu-first start, the picture stands still until all
 materials are ready. In a browser, a model is missing until its own are, and `pipelines_warm`
 stays true. There, offer the preset on a loading screen or in a menu without a scene.
 
@@ -109,7 +109,7 @@ the GPU finishes its warm-up draws. A submission that stalls for more than
 
 With menu-first startup, one deadline runs from stage A until the first scene presents. Only drawable
 time counts. Hiding, minimizing, occluding or suspending the window pauses both
-limits. The shell allows 120 seconds without progress. On FXC, completed
+limits. The shell allows 120 seconds without progress. On FXC and iOS, completed
 initial pipelines and submitted warm-up batches reset that interval.
 
 The hard limit is 240 drawable seconds from stage A. Cold FXC startup on the
@@ -138,7 +138,8 @@ Native timings run from shell initialization to presentation bookkeeping.
 measures the first scene. Menu-first adds `amper:first-scene` for the first
 presentation with scene drawing enabled, and `amper:pipelines-ready` once the
 last material behind that scene is built. These three carry `pipelines=`, the
-number built by then. `amper:window` is the moment the window shows. In the `practice` example,
+number built by then. `amper:window` is the moment the window shows, `amper:intro-surface`
+the first surface image for the intro and `amper:audio` the moment sound output is enabled. In the `practice` example,
 set `AMPER_FIRST_FRAME_PROBE=1` to show the test panel and
 `AMPER_PRACTICE_MENU_FIRST=1` to opt in. Unset the latter for the baseline.
 

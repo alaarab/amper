@@ -782,6 +782,10 @@ struct Dom {
     tab: u32,
     tree: TaffyTree<usize>,
     instances: Vec<Instance>,
+    /// The instances of every node name, in the order they were made. An instance keeps its place and its
+    /// node for as long as the tree lives, and a screen that loads again gets a new tree, so
+    /// [Dom::create] is the only place that writes here.
+    named: IdMap<String, Vec<usize>>,
     children: Vec<usize>,
     root: usize,
     tick: u64,
@@ -803,6 +807,7 @@ impl Dom {
         let mut dom = Self {
             tree: TaffyTree::with_capacity(doc.nodes.len()),
             instances: Vec::with_capacity(doc.nodes.len()),
+            named: IdMap::with_capacity(doc.nodes.len()),
             children: Vec::with_capacity(doc.nodes.len()),
             root: 0,
             tick: 0,
@@ -833,6 +838,12 @@ impl Dom {
         let id = NodeRef(*next);
         *next = next.checked_add(1).expect("UI node ID space exhausted");
         let node = self.tree.new_leaf_with_context(style, index).unwrap();
+        match self.named.get_mut(&spec.name) {
+            Some(named) => named.push(index),
+            None => {
+                self.named.insert(spec.name.clone(), vec![index]);
+            }
+        }
         self.instances.push(Instance {
             def,
             id,
@@ -1683,17 +1694,20 @@ impl Screen {
     /// The instance a lookup of id `name` finds: the first in tree order. In a screen with
     /// size classes, the first that `class` does not hide, if any does not.
     fn named(&self, name: &str, class: Option<usize>) -> Option<usize> {
-        let instances = &self.dom.instances;
-        let mut named =
-            (0..instances.len()).filter(|&i| self.doc.nodes[instances[i].def].name == name);
-        let first = named.next()?;
+        let named = self.dom.named.get(name).map_or(&[][..], Vec::as_slice);
+        #[cfg(test)]
+        assert!(
+            (0..self.dom.instances.len())
+                .filter(|&i| self.doc.nodes[self.dom.instances[i].def].name == name)
+                .eq(named.iter().copied()),
+            "the index of node names is wrong for {name:?}"
+        );
+        let first = *named.first()?;
         if self.doc.size_classes.is_empty() {
             return Some(first);
         }
-        std::iter::once(first)
-            .chain(named)
-            .find(|&i| !self.class_hides(i, class))
-            .or(Some(first))
+        let shown = named.iter().find(|&&i| !self.class_hides(i, class));
+        Some(shown.copied().unwrap_or(first))
     }
 }
 
@@ -5779,6 +5793,81 @@ mod paint_tests {
         assert_eq!(ui.instance(ui.placed[MAX_ROWS]).id, first);
         ui.layout([2560, 1440]);
         assert_eq!(ui.screen(menu).unwrap().dom.direct_matches, 2 * MAX_ROWS);
+    }
+
+    #[test]
+    fn a_name_finds_its_first_node_through_every_change_of_the_tree() {
+        fn load(ui: &mut Ui, children: &str) -> ScreenId {
+            let json = format!(
+                r#"{{"screen":"menu","layer":"menu",
+                "size_classes":[{{"name":"small","max_width":1000}}],
+                "root":{{"box":{{"id":"root","children":[{children}]}}}}}}"#
+            );
+            ui.load_screen(&DataPath::from_bytes("menu.json", json.as_bytes(), 0))
+                .unwrap()
+        }
+        // `Screen::named` compares the index with a walk through the tree on each lookup.
+        fn first(ui: &Ui, menu: ScreenId, name: &str) -> Option<usize> {
+            let node = ui.node(menu, name)?;
+            let instances = &ui.screen(menu).unwrap().dom.instances;
+            instances.iter().position(|i| i.id == node)
+        }
+        fn count(ui: &Ui, menu: ScreenId, name: &str) -> usize {
+            ui.screen(menu)
+                .unwrap()
+                .dom
+                .named
+                .get(name)
+                .map_or(0, Vec::len)
+        }
+        let list = r#"{"repeat":{"id":"list","list":"rows","item":{"box":{"id":"row",
+            "children":[{"box":{"id":"cell"}}]}}}}"#;
+        let copies = r#"{"box":{"id":"copy","size_classes":{"small":{"visible":false}}}},
+            {"box":{"id":"copy","visible":false,"size_classes":{"small":{"visible":true}}}}"#;
+        let mut ui = Ui::default();
+        let rows = ui.model().declare("rows", Kind::List);
+        ui.model().set_len(rows, 2);
+        let menu = load(&mut ui, &format!("{list},{copies}"));
+        ui.push(menu);
+        ui.layout([2560, 1440]);
+
+        // Rows are added, taken away, and come back in another order.
+        assert_eq!(count(&ui, menu, "cell"), 2);
+        let row = first(&ui, menu, "row");
+        for (len, key) in [(5, 0), (1, 0), (5, 7), (0, 0), (3, 2)] {
+            ui.model().set_len(rows, len);
+            for i in 0..len {
+                ui.model().item(rows, i).set_key((len - i) as u64 + key);
+            }
+            ui.layout([2560, 1440]);
+            assert_eq!(first(&ui, menu, "row"), row);
+            assert!(first(&ui, menu, "cell") > row);
+        }
+        assert!(count(&ui, menu, "cell") >= 5);
+
+        // The window picks between two nodes of one name.
+        let wide = first(&ui, menu, "copy").unwrap();
+        ui.layout([800, 600]);
+        assert_eq!(first(&ui, menu, "copy"), Some(wide + 1));
+        ui.layout([2560, 1440]);
+        assert_eq!(first(&ui, menu, "copy"), Some(wide));
+
+        // The screen loads again: one node is gone, one has another name, one is new.
+        let old = ui.node(menu, "list");
+        let again = load(
+            &mut ui,
+            &format!(
+                r#"{{"box":{{"id":"new"}}}},{},{{"box":{{"id":"renamed"}}}}"#,
+                list
+            ),
+        );
+        assert_eq!(again, menu);
+        ui.layout([2560, 1440]);
+        assert_eq!(first(&ui, menu, "copy"), None);
+        assert_eq!(first(&ui, menu, "new"), Some(1));
+        assert!(first(&ui, menu, "renamed").is_some());
+        assert!(ui.node(menu, "list").is_some() && ui.node(menu, "list") != old);
+        assert_eq!(ui.node(menu, "never there"), None);
     }
 
     #[test]

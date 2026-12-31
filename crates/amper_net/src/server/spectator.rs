@@ -1,6 +1,6 @@
 //! Seatless recipients and their independently selected replication sources.
 
-use super::connection::Connection;
+use super::connection::{Connection, Views};
 use crate::{
     header::SnapshotFlags,
     replicate::{Decoded, InputAcks, Recipient, Replicate, ReplicatedEvent, SessionConfig, Source},
@@ -143,6 +143,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Slot<R, P, NU,
         events: Option<&[R::Event]>,
         filler: &mut dyn Spectate<R, P>,
         source: &mut Source<R, P>,
+        views: &mut Views<R, P, NU, NX>,
         due: bool,
         terminal: bool,
         shadow: Option<&mut Decoded<R, P, NU, NX>>,
@@ -173,6 +174,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Slot<R, P, NU,
                 world,
                 Audience::Spectator(filler, recipient),
                 source,
+                views,
                 now,
                 shadow,
                 terminal,

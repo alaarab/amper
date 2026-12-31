@@ -197,6 +197,28 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.37
+
+To upgrade from `v0.3.36`, change all Amper tags to `v0.3.37`, including
+the `wgpu-hal` patch. No source or data changes are required.
+
+- `Ui::node` finds a node by name in an index of its screen instead of comparing the name with
+  every node. It finds the same node as before. Games and tests that ask for many nodes each
+  frame gain most.
+
+## 0.3.36
+
+To upgrade from `v0.3.35`, change all Amper tags to `v0.3.36`, including
+the `wgpu-hal` patch. No source or data changes are required.
+
+- On iOS a game that calls `InitCx::menu_first` shows its menu while the graphics pipelines
+  are built behind it. A game that does not call it starts as before.
+- Local practice needs far less stack. The client's session and the server match keep their
+  large buffers on the heap. A match holds three more views in memory, about 0.2 MB with
+  128 entity slots.
+
+See [the frame](the-frame.md).
+
 ## 0.3.35
 
 To upgrade from `v0.3.34`, change all Amper tags to `v0.3.35`, including

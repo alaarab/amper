@@ -485,7 +485,7 @@ impl MenuWarmup {
                 return Ok(true);
             }
         }
-        if gpu.compiler == super::gpu::Compiler::Fxc
+        if counts_progress(gpu)
             && let Some(timer) = deadline
         {
             timer.progress(super::startup::StartupStage::Warming)?;
@@ -1204,7 +1204,9 @@ impl<G: Game> Started<G> {
                 *compiling = Some(job);
                 return Ok(None);
             }
-        } else if !stage_a && Compiling::supported(surface) {
+        } else if !stage_a && !cfg!(target_os = "ios") && Compiling::supported(surface) {
+            // On iOS only the menu-first start builds beside the main thread. This build also draws, and
+            // the system ends an app that does so in the background.
             let job = Compiling::start(
                 surface,
                 crate::render::Warmup::Now,
@@ -1328,6 +1330,13 @@ fn menu_now() -> std::time::Instant {
     std::time::Instant::now()
 }
 
+/// Whether a build that keeps finishing pipelines may take longer than one that is stuck. FXC and a
+/// phone with an empty shader cache are slow and not stuck.
+#[cfg(not(target_arch = "wasm32"))]
+fn counts_progress(gpu: &super::gpu::GpuDevice) -> bool {
+    cfg!(target_os = "ios") || gpu.compiler == super::gpu::Compiler::Fxc
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct FirstSceneDeadline {
     start: std::time::Instant,
@@ -1390,8 +1399,11 @@ struct Compiling {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Compiling {
+    /// Whether the renderer can be built on a thread of its own beside the menu. On iOS a frozen
+    /// main thread would also let the system end the app. Android can take the window away
+    /// in between, and GL has one context for everything.
     fn supported(surface: &SurfaceGpu) -> bool {
-        !cfg!(any(target_os = "android", target_os = "ios"))
+        !cfg!(target_os = "android")
             && surface.gpu.adapter.get_info().backend != crate::render::wgpu::Backend::Gl
     }
 
@@ -1808,7 +1820,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         if !surface.playing() {
             self.config.intro = crate::Intro::None;
         }
-        // Only desktop menu-first leaves constructor edits pending. The
+        // Only native menu-first leaves constructor edits pending. The
         // initial renderer uses the adapter's negotiated startup profile.
         let confirmed = if staged && !cfg!(target_arch = "wasm32") {
             confirmed
@@ -2287,8 +2299,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(timer) = &mut live.menu {
             timer.check(live.startup.stage())?;
-            // Only the unconditional stage B job can report live FXC progress.
-            if live.surface.gpu.compiler == super::gpu::Compiler::Fxc
+            // Only the unconditional stage B job can report live progress.
+            if counts_progress(&live.surface.gpu)
                 && let Some(job) = &self.compiling
             {
                 let finished = job.collector.counts().total();

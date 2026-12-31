@@ -7,7 +7,7 @@ use super::{
 use crate::{
     baseline::{BASELINES, Baseline, Baselines},
     event_ring::{EVENT_OVERFLOW, EventReceiver, Timed, read_overflow},
-    frame::{read_keyframe_into, read_snapshot_into},
+    frame::{boxed, read_keyframe_into, read_snapshot_into},
     header::{
         Ack, InputHeader, KEYFRAME_REPLACE, SUBSTITUTION_TICKS, SnapshotFlags, SnapshotPrefix,
         SpectatorFeedback, newer,
@@ -17,7 +17,7 @@ use crate::{
     transport::{Channel, Close, MAX_DATAGRAM, Received, Transport},
 };
 use amper_core::{
-    Predicted, Seat, Tick,
+    Predicted, Seat, Tick, Vec2,
     predictor::{MAX_PENDING, Predictor, Reconciled},
     wire::{Bad, BitReader},
 };
@@ -138,6 +138,17 @@ type GameCommands<R, P> = Commands<<P as Replicate<R>>::Press, <P as Replicate<R
 pub type GameSample<R, P> =
     Sample<<P as Replicate<R>>::Input, <P as Replicate<R>>::Press, <P as Replicate<R>>::Request>;
 
+/// [`boxed`] for the predictor and the world it takes.
+#[inline(never)]
+fn boxed_predictor<R: Predicted>(
+    world: R,
+    seat: Seat,
+    seats: usize,
+    position: fn(&R::Checkpoint) -> Vec2,
+) -> Box<Predictor<R>> {
+    Box::new(Predictor::new(world, seat, seats, position))
+}
+
 /// One client's replication session: clock estimate, input lead, prediction and the
 /// interpolation buffer for remote entities. Drive it once per frame with
 /// [`ClientSession::frame`], which polls the transport and returns the ticks to simulate.
@@ -166,8 +177,8 @@ pub struct ClientSession<
     due: Vec<Due<P::Event>>,
     predicted: Vec<Due<R::Event>>,
     predict_events: Vec<R::Event>,
-    confirmations: Confirmations,
-    commands: GameCommands<R, P>,
+    confirmations: Box<Confirmations>,
+    commands: Box<GameCommands<R, P>>,
     recent: [Option<(Tick, P::Input)>; RECENT_INPUTS],
     spectator_focus: Option<QPos>,
     timing: Option<super::JoinTiming>,
@@ -209,16 +220,15 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
         clock.set_delay_floor(config.delay_floor);
         Self {
             config,
-            predictor: prediction.map(|(world, seat, seats)| {
-                Box::new(Predictor::new(world, seat, seats, P::position))
-            }),
+            predictor: prediction
+                .map(|(world, seat, seats)| boxed_predictor(world, seat, seats, P::position)),
             context: None,
             clock,
             baselines: Baselines::default(),
             latest_ack: None,
             last_keyframe: None,
-            remote: Box::default(),
-            decode: Box::default(),
+            remote: boxed(),
+            decode: boxed(),
             bounds,
             flags: SnapshotFlags::default(),
             close: None,
@@ -228,8 +238,8 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
             due: Vec::with_capacity(64),
             predicted: Vec::with_capacity(64),
             predict_events: Vec::with_capacity(256),
-            confirmations: Confirmations::default(),
-            commands: Commands::default(),
+            confirmations: boxed(),
+            commands: boxed(),
             recent: [None; RECENT_INPUTS],
             spectator_focus: None,
             timing: None,
@@ -296,7 +306,7 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
         self.predicted.clear();
         self.predict_events.clear();
         self.confirmations.clear();
-        self.commands = Commands::default();
+        *self.commands = Commands::default();
         self.recent.fill(None);
         self.timing = None;
         self.joined_at = None;
