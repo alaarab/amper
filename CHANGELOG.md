@@ -7,6 +7,12 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Changed
+
+- `Ui::node` finds a node by name in an index of its screen. It compared the name with every
+  node of the screen before, which cost most in games that ask for many nodes each frame. It
+  finds the same node as before.
+
 ## [0.3.36]
 
 ### Fixed
