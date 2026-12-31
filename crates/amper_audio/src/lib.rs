@@ -2593,7 +2593,7 @@ fn drain_pending_cues(voices: &mut Pool<Voice>, mut start: impl FnMut(&Voice, Sa
     // The voice pool bounds pending cues and supports cancellation. Its swap removals can reorder live entries.
     let mut pending: Vec<_> = voices
         .iter()
-        .filter(|voice| voice.pending.is_some())
+        .filter(|voice| !voice.unplaced && voice.pending.is_some())
         .map(|voice| (voice.order, voice.handle))
         .collect();
     pending.sort_unstable_by_key(|&(order, _)| order);

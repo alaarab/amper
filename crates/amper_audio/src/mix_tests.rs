@@ -251,6 +251,9 @@ fn a_rig_cue_starts_at_its_real_gain_and_pan() {
 
     let mut on_rig = rendered(2, bank);
     play(&mut on_rig, "hit", Emit::Rig(RigId(1)));
+    drain_pending_cues(&mut on_rig.voices, |_, _| {
+        panic!("started before placement")
+    });
     on_rig.update_spatial(FrameTime::default(), listener, &sockets, &[]);
     let rig = render(&mut on_rig);
 
