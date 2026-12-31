@@ -333,6 +333,13 @@ fn session() -> Session {
     ClientSession::new(CONFIG, Some((World::default(), 0, 1)), Bounds::default())
 }
 
+/// Joining passes a session by value from function to function. What is large belongs on the heap.
+#[test]
+fn a_client_session_is_small_enough_for_the_stack_of_a_phone() {
+    let size = size_of::<ClientSession<World, Fixture>>();
+    assert!(size < 8 * 1024, "ClientSession is {size} bytes");
+}
+
 #[test]
 fn deadline_misses_count_ticks_a_full_period_late() {
     let mut server = MemServer::for_attached_sessions();

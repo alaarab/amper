@@ -12,6 +12,9 @@ change a JSON key.
 - On iOS a game that calls `InitCx::menu_first` shows its menu while the graphics
   pipelines are built behind it, as on a computer. They were built on the main thread
   before the first picture, which took a minute and longer on a cold start.
+- `ClientSession` and `MatchLink` keep their large buffers on the heap. Joining a match or
+  starting local practice needed hundreds of kilobytes of stack, and the main thread of an
+  iPhone app has 1 MB.
 
 ### Added
 

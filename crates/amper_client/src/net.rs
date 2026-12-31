@@ -112,7 +112,7 @@ pub struct MatchLink<
 > {
     session: ClientSession<R, P, NU, NX>,
     transport: Box<dyn Transport>,
-    practice: Option<Practice<R, P, NU, NX>>,
+    practice: Option<Box<Practice<R, P, NU, NX>>>,
     state: LinkState,
     now: Duration,
     stats: LinkStats,
@@ -191,14 +191,14 @@ impl<R: Predicted, P: PredictReplication<R, NU, NX>, const NU: usize, const NX: 
         });
         let session = ClientSession::new(config, Some((world, seat, seats)), bounds);
         let mut link = Self::connect(Box::new(client), session);
-        link.practice = Some(Practice {
+        link.practice = Some(Box::new(Practice {
             authority: ServerLoop::with_capacity(1),
             server,
             conn,
             seat,
             seats,
             pending: Some(authority),
-        });
+        }));
         link
     }
 
