@@ -522,6 +522,23 @@ pub(crate) fn drain_on_threads(threads: usize, work: impl Fn() + Sync) {
     drain_with(std::thread::Builder::new, threads, &work);
 }
 
+/// Measurement only: the calling thread builds with the priority of work the player waits for.
+#[cfg(target_vendor = "apple")]
+#[allow(unsafe_code)]
+pub fn raise_priority() {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+    }
+    if std::env::var_os("AMPER_BUILD_PRIORITY").is_some() {
+        // QOS_CLASS_USER_INITIATED
+        let refused = unsafe { pthread_set_qos_class_self_np(0x19, 0) };
+        println!("amper:build-priority refused={refused}");
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+pub fn raise_priority() {}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn drain_with(
     builder: impl Fn() -> std::thread::Builder,
@@ -531,7 +548,11 @@ fn drain_with(
     std::thread::scope(|scope| {
         for _ in 1..threads {
             let thread = builder().name("pipelines".into());
-            if let Err(error) = thread.spawn_scoped(scope, work) {
+            let urgent = || {
+                raise_priority();
+                work();
+            };
+            if let Err(error) = thread.spawn_scoped(scope, urgent) {
                 log::warn!("could not start a pipeline thread: {error}");
                 break;
             }
