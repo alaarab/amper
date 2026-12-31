@@ -668,6 +668,7 @@ pub(crate) struct System {
 
 #[cfg(not(test))]
 impl System {
+    /// The system's devices, looked for only after `prepare` has run on the thread that opens them.
     pub fn after(prepare: Box<dyn FnOnce() + Send>) -> Self {
         Self {
             found: None,
