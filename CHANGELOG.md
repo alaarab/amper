@@ -7,6 +7,14 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- The intro's logo stays until the game's first frame is ready. It left after 2.4 seconds
+  before, and a game that took longer to start showed an empty dark window until then, with
+  only a small mark in the corner. The logo and its dark background now leave together, so no
+  frame in between shows neither. The intro is still 2.6 seconds long when the game is ready
+  within 2.15 seconds.
+
 ## [0.3.37]
 
 ### Changed

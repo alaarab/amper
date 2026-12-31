@@ -33,11 +33,7 @@ fn rivet(base:vec3f, q:vec2f, radius:f32, opacity:f32) -> vec3f {
 @fragment fn fragment(@builtin(position) pixel:vec4f) -> @location(0) vec4f {
     let p=(pixel.xy-u.center)/u.scale;
     let t=u.t;
-    if u.light<=0. {
-        let q=(pixel.xy-u.corner)/u.scale;
-        let pulse=.79+.21*cos(6.2831853*(t-3.18)/1.9);
-        return vec4f(linear(rivet(coal,q,9.135,u.cue*pulse)),u.opacity);
-    }
+    if u.light<=0. { return vec4f(linear(coal),u.opacity); }
     let g=p+vec2f(0,65);
     let r=length(g*vec2f(.87,1.));
     let glow=smoothstep(.1,.45,t)*(1.-.18*smoothstep(.9,1.9,t));
@@ -121,6 +117,9 @@ fn rivet(base:vec3f, q:vec2f, radius:f32, opacity:f32) -> vec3f {
             c+=gold*.54*(1.-smoothstep(1.20,1.55,t))*exp(-dot(v,v)*.59)*smoothstep(0.,.3,age)*(1.-smoothstep(.45,1.05,age));
         }
     }
+    // The logo stands still while a game takes long. The rivet in the corner breathes.
+    let q=(pixel.xy-u.corner)/u.scale;
+    c=rivet(c,q,9.135,u.cue*(.79+.21*cos(6.2831853*(t-3.18)/1.9)));
     // Sample fixed blue noise at physical resolution, after scaling.
     // Limit it to one display code and preserve the flat coal endpoints.
     let tile=vec2i(1440,0)+vec2i(pixel.xy)%vec2i(64);
