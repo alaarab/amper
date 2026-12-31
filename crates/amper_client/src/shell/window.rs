@@ -1163,6 +1163,26 @@ struct Started<G> {
     stage_a: bool,
 }
 
+fn suspend_start<G: Game>(
+    runtime: &mut Runtime<G>,
+    confirmed: &DisplaySettings,
+    key: &str,
+    active: &mut bool,
+) {
+    if std::mem::take(active) {
+        runtime.set_audio_suspended(true);
+        runtime.game_suspended();
+        save_if_asked(runtime, confirmed, key);
+    }
+}
+
+fn resume_start<G: Game>(runtime: &mut Runtime<G>, active: &mut bool) {
+    if !std::mem::replace(active, true) {
+        runtime.set_audio_suspended(false);
+        runtime.game_resumed();
+    }
+}
+
 /// Advance renderer setup, keeping the initialized game between batches.
 fn prepare_start<T, R>(
     started: &mut Option<T>,
@@ -2152,7 +2172,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             self.sync_page_focus();
         }
         // A backgrounded app draws nothing until `resumed` rebuilds its surface.
-        if !self.lifecycle.draws() {
+        if !self.lifecycle.draws() || (self.started.is_some() && !self.surface_requested) {
             return Ok(());
         }
         #[cfg(target_os = "windows")]
@@ -3149,7 +3169,6 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 }
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(started) = &mut self.started
             && let Some(window) = &self.window
         {
@@ -3157,19 +3176,18 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 return;
             }
             // Time in the background is not a stalled GPU.
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(warming) = &mut self.warming
                 && warming.batches.submitted.is_some()
             {
                 warming.batches.submitted = Some(std::time::Instant::now());
             }
-            self.surface_requested = true;
             if let Err(error) = started.surface.restore(window) {
                 self.fail(event_loop, error);
             } else {
                 // Without an intro there has been no frame to apply focus yet.
                 started.runtime.apply_audio_focus(self.focused);
-                started.runtime.set_audio_suspended(false);
-                started.runtime.game_resumed();
+                resume_start(&mut started.runtime, &mut self.surface_requested);
                 window.request_redraw();
             }
             return;
@@ -3319,21 +3337,19 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             // never lets the half-made surface be used, so drop the request and make it again
             // for the window that comes back. The browser's canvas survives, so its pending
             // surface is left alone.
+            if let Some(started) = &mut self.started {
+                started
+                    .surface
+                    .stop_presenting(!cfg!(any(target_os = "ios", target_arch = "wasm32")));
+                suspend_start(
+                    &mut started.runtime,
+                    &started.confirmed,
+                    self.config.settings_key,
+                    &mut self.surface_requested,
+                );
+            }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                if let Some(started) = &mut self.started {
-                    started.surface.stop_presenting(!cfg!(target_os = "ios"));
-                    // The game runs since its init, so it hears of this, but once.
-                    if self.surface_requested {
-                        started.runtime.set_audio_suspended(true);
-                        started.runtime.game_suspended();
-                        save_if_asked(
-                            &mut started.runtime,
-                            &started.confirmed,
-                            self.config.settings_key,
-                        );
-                    }
-                }
                 #[cfg(not(target_os = "ios"))]
                 {
                     *self.pending.borrow_mut() = None;
@@ -3665,6 +3681,14 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                     live.runtime.poll_platform(&mut live.clock);
                     // A hidden page draws no frame, and the browser may drop it.
                     live.save_if_asked(self.config.settings_key);
+                } else if let Some(started) = &mut self.started {
+                    // The frame clock is created when the renderer is ready.
+                    started.runtime.poll_platform(&mut Clock::real());
+                    save_if_asked(
+                        &mut started.runtime,
+                        &started.confirmed,
+                        self.config.settings_key,
+                    );
                 }
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -4446,6 +4470,7 @@ mod tests {
     #[derive(Default)]
     struct Saver {
         put_away: u64,
+        resumed: u64,
         save: bool,
         quit: bool,
     }
@@ -4454,6 +4479,9 @@ mod tests {
         fn simulate(&mut self, _: &mut crate::app::SimCx<'_>) {}
         fn present(&mut self, _: &mut crate::app::PresentCx<'_>) {}
         fn ui(&mut self, _: &mut crate::app::UiCx<'_>) {}
+        fn resumed(&mut self, _: &mut crate::app::ShellCx<'_>) {
+            self.resumed += 1;
+        }
         fn suspended(&mut self, cx: &mut crate::app::ShellCx<'_>) {
             self.put_away += 1;
             cx.settings
@@ -4494,6 +4522,22 @@ mod tests {
         if dir.exists() {
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn browser_suspend_during_start_saves_once() {
+        suspending("browser-start", |runtime, _| {
+            runtime.game.save = true;
+            let mut active = true;
+            for _ in 0..2 {
+                suspend_start(runtime, &DisplaySettings::default(), "player", &mut active);
+            }
+            assert_eq!(runtime.game.put_away, 1);
+            assert_eq!(Settings::load("player").unwrap().game["put_away"], 1);
+            resume_start(runtime, &mut active);
+            resume_start(runtime, &mut active);
+            assert_eq!(runtime.game.resumed, 1);
+        });
     }
 
     #[test]
