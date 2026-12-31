@@ -197,6 +197,22 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.39
+
+To upgrade from `v0.3.38`, change all Amper tags to `v0.3.39`, including
+the `wgpu-hal` patch. The API only grows, and no file format or network protocol changes.
+
+- The start of a game does not wait for the sound device. The device opens beside the first
+  picture, and music, loops and one-shots asked for before that are kept until it is open.
+- On iPhone and Mac the first scene behind a menu (`InitCx::menu_first`) is ready about as soon as
+  without the menu. On a busy machine it took two to three times as long.
+- Behind a menu, a game that does not ask for a pipeline warm-up also leaves two cores to the
+  menu and audio while its first pipelines build.
+- New: `Audio::enable_output_after`, `amper_platform::ios::default_audio_session`,
+  `amper_render::urgency` and the startup mark `amper:audio-plays`.
+
+A game that calls `set_audio_session` in its constructor on iOS still waits for that call.
+
 ## 0.3.38
 
 To upgrade from `v0.3.37`, change all Amper tags to `v0.3.38`, including
