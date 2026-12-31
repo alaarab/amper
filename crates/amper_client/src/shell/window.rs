@@ -3035,6 +3035,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                     .settings_mut()
                     .display = fitted.display;
             }
+            self.occluded = false;
             self.window = Some(window);
         }
         let Some(window) = self.window.clone() else {
@@ -3138,7 +3139,10 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             && let Some(display) = self.started.as_ref().map(|s| s.confirmed.clone())
         {
             match self.create_window(event_loop, &display) {
-                Ok(window) => self.window = Some(window),
+                Ok(window) => {
+                    self.occluded = false;
+                    self.window = Some(window);
+                }
                 Err(error) => {
                     self.fail(event_loop, error);
                     return;
@@ -3430,6 +3434,9 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         {
             live.runtime.leave_ios_input();
         }
+        if let WindowEvent::Occluded(occluded) = event {
+            self.occluded = occluded;
+        }
         // A backgrounded app has no surface to resize or draw into; the resume reads the window
         // size back. A close asked for while suspended still ends the app.
         if self.lifecycle.is_suspended() && !matches!(event, WindowEvent::CloseRequested) {
@@ -3463,9 +3470,6 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                 | WindowEvent::Occluded(_)
         ) {
             self.window_status.update(&window);
-            if let WindowEvent::Occluded(occluded) = event {
-                self.occluded = occluded;
-            }
             // Players end a window they do not see for reasons of their own.
             let shows = !self.occluded && !self.window_status.minimized;
             self.start_mark.borrow_mut().set_foreground(shows);
@@ -3566,7 +3570,6 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
             #[cfg(not(target_arch = "wasm32"))]
             WindowEvent::Focused(focused) => self.set_focused(focused),
             WindowEvent::Occluded(occluded) => {
-                self.occluded = occluded;
                 if occluded && let Some(live) = &mut self.live {
                     live.discard_image();
                 }

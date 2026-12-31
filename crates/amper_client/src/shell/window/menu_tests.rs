@@ -889,9 +889,13 @@ fn suspend_and_save<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         }
         STARTED.set(true);
         let kept = live.runtime.menu_display.as_ref().unwrap().kept.clone();
+        let id = live.window.id();
+        app.window_event(events, id, WindowEvent::Occluded(true));
         app.suspended(events);
         assert_eq!((SUSPENDS.get(), saved().0), (1, None));
+        app.window_event(events, id, WindowEvent::Occluded(false));
         app.resumed(events);
+        assert!(!app.occluded);
 
         SAVE.set(true);
         let live = app.live.as_mut().unwrap();
