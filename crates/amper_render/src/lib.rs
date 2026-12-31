@@ -103,6 +103,8 @@ mod ssao;
 mod stylised;
 #[cfg(feature = "dev")]
 pub mod thumbnail;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod urgency;
 #[cfg(test)]
 mod webgpu_tests;
 

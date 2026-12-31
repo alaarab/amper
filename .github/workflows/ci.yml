@@ -204,6 +204,7 @@ jobs:
         run: |
           cargo test --locked -p amper_audio
           cargo clippy --locked -p amper_audio --all-targets -- -D warnings
+          cargo test --locked -p amper_render --test urgency
       - name: Compile Metal pipelines
         if: success() || failure()
         run: bash ci/metal-check.sh

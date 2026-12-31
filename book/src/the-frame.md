@@ -29,7 +29,8 @@ headless runs and [browser startup](browser.md#pack-material-startup) keep their
 The first successful presentation draws the clear color, the diagnostic triangle
 if enabled, and both `WorldUi` and `Ui`. Workers then prepare scene pipelines side by side,
 up to four threads on Vulkan and Metal and eight on D3D12. They leave two cores to the menu
-and audio. Set `AMPER_PIPELINE_THREADS` to choose the number.
+and audio. Set `AMPER_PIPELINE_THREADS` to choose the number. On Apple systems they run with the
+priority of work the player waits for.
 The window thread submits warm-up draws in batches between menu frames. Input, simulation,
 audio and asset loading work immediately. Put the menu in `Game::ui` and gate
 gameplay in `simulate` if the world should stay paused. In `present`, check both
