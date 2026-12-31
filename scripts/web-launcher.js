@@ -106,7 +106,7 @@ export default async function init() {
         throw stop(`Enable ${names.join(" and ")} or update your browser.`, missing);
     }
     const retry = url.searchParams.get(retryKey);
-    const retried = failures.includes(retry);
+    const retried = failures.includes(retry) || ["adapter-timeout", "adapter-unavailable", "webgpu-unavailable", "simd-unavailable"].includes(retry);
     const times = url.searchParams.get(resumedKey);
     const resumed = times !== null;
     const recent = () => (times ?? "").split(".").filter(time => Date.now() - time < within);
@@ -160,7 +160,7 @@ export default async function init() {
         whenVisible(() => {
             const next = new URL(location.href);
             mark(next, resumedKey, [...recent(), Date.now()].join("."));
-            if (retried) mark(next, retryKey, retry);
+            if (reason && reason !== "forced-webgl2") mark(next, retryKey, reason);
             try {
                 history.replaceState(history.state, "", next);
             } catch {

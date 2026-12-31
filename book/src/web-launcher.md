@@ -24,7 +24,8 @@
    the device is lost before the first scene, the page starts over once on GL. Reload manually
    to try WebGPU again. A browser can also take the device from a game that ran, often on a
    phone while the tab is hidden. Then the page reloads on the same backend, as soon as it is
-   visible. If it loses the device again within a minute while the player looks, or for the
+   visible. This includes WebGL2 chosen after an adapter timeout. A manual reload checks again.
+   If it loses the device again within a minute while the player looks, or for the
    fourth time in five minutes, it starts over on GL, and a GL page stops with a message.
    Unsaved game state is lost each time.
    See [Save before the restart](#save-before-the-restart).
