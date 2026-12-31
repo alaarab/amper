@@ -158,7 +158,8 @@ def main(udid, bundle, prefix):
         results.append(good)
         print(f"{'pass' if good else 'FAIL'} {name}: {detail}", flush=True)
 
-    check("sound-runs", sounding(), "the stream asks for sound")
+    # It returns with the first block, so only a slow simulator uses the longer wait.
+    check("sound-runs", sounding(20), "the stream asks for sound")
     notice(BEGAN)
     check("sound-interrupted", not sounding(), "no sound for 3 s after the interruption began")
     # The end that asks the app to wait for the player.
@@ -170,7 +171,7 @@ def main(udid, bundle, prefix):
     sim("launch", bundle)
     run_for(4)
     halt()
-    check("sound-returns", sounding(), "the stream asks for sound once the player is back")
+    check("sound-returns", sounding(20), "the stream asks for sound once the player is back")
 
     # What the on-screen keyboard sends: insertText: and deleteBackward to the first responder.
     def to_field(action, text):
