@@ -57,7 +57,7 @@ Use `gh issue list` for planning. Replace `DATE` below with the active release d
   for pressure and ticket data. Unset wrappers run commands directly.
   `AMPER_GAME_NAMES` and `AMPER_PRIVATE_PATTERNS` point to local files of
   case-insensitive regular expressions, one per line. Keep them outside
-  the tracked tree. The former enables the game vocabulary precheck.
+  the tracked tree. The former adds the private names to the game vocabulary precheck.
   Run `scripts/audit-public [DIR]` to check an export or the tracked tree.
   Install gitleaks for secret detection.
 
