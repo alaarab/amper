@@ -1025,8 +1025,17 @@ impl Audio {
             && let Some(output) = &mut self.output
             && output.first_missed()
         {
+            let played = output.ports.played.load(Ordering::Acquire) > 0;
+            if played && output.first_rests() {
+                // It plays on when the app is back, and what waits for it starts then. Until then this stays early:
+                // the device can still go.
+                if !self.cut_at.is_finite() {
+                    self.cut_one_shots(true);
+                }
+                return;
+            }
             self.early = false;
-            if output.ports.played.load(Ordering::Acquire) > 0 {
+            if played {
                 output.saw_first();
                 self.ready = true;
             } else {

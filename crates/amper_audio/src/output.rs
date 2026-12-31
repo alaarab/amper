@@ -758,6 +758,10 @@ pub(crate) mod offline {
             }
         }
 
+        pub(crate) fn first_rests(&mut self) -> bool {
+            matches!(self.manager.backend_mut(), Render::Device(speaker) if speaker.first_rests())
+        }
+
         pub(crate) fn saw_first(&mut self) {
             if let Render::Device(speaker) = self.manager.backend_mut() {
                 speaker.saw_first();

@@ -549,6 +549,13 @@ impl Speaker {
         self.shared.opening.load(Ordering::SeqCst) && !self.interrupted()
     }
 
+    /// Whether the first stream is there and only silent because the app is in the background.
+    pub(crate) fn first_rests(&self) -> bool {
+        !self.interrupted()
+            && self.shared.resting.load(Ordering::SeqCst)
+            && self.shared.live.load(Ordering::SeqCst) == FIRST
+    }
+
     /// As if [`Speaker::running`] had seen the first stream.
     pub(crate) fn saw_first(&self) {
         self.seen.store(FIRST, Ordering::Relaxed);
@@ -1709,6 +1716,42 @@ mod tests {
         audio.set_suspended(false);
         for _ in 0..16 {
             assert_eq!(fake.hear().unwrap(), [0.0; 256]);
+        }
+    }
+
+    #[test]
+    fn what_waits_for_the_first_device_survives_the_background_before_the_game_looked() {
+        // The device stays, or another takes its place while the app is away.
+        for replaced in [false, true] {
+            let (fake, mut audio) = early("headset");
+            play(&mut audio, "line", Emit::Ui);
+            play(&mut audio, "hum", Emit::Ui);
+            play(&mut audio, "shot", Emit::Rig(crate::RigId(1)));
+            let time = crate::FrameTime {
+                now: 0.1,
+                ..Default::default()
+            };
+            audio.update(time, crate::Vec3::ZERO, &[]);
+            open_first(&mut audio);
+            assert!(fake.loud().unwrap()[255] > 0.1);
+            audio.set_suspended(true);
+            if replaced {
+                fake.unplug();
+                fake.plug("speakers", 48_000);
+            }
+            audio.set_suspended(false);
+            check(&mut audio);
+            // The line has half a second, and the clock stood still in the background.
+            for now in [5.0, 5.1, 5.2] {
+                frame(&mut audio, now);
+            }
+            assert!(audio.has_output());
+            for _ in 0..200 {
+                fake.hear();
+            }
+            frame(&mut audio, 5.7);
+            assert_eq!(audio.active_voices(Bus::Master), 1, "the loop alone");
+            assert!(fake.hear().unwrap()[255] > 0.1);
         }
     }
 
