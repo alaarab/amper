@@ -634,7 +634,10 @@ impl Input {
     /// Install a set of on-screen controls, or `None` to remove them. Removing or replacing
     /// them releases the actions they held; a finger already down is not captured.
     pub fn set_touch_controls(&mut self, controls: Option<TouchControls>) {
-        self.controls = controls;
+        self.controls = controls.map(|mut controls| {
+            controls.reset();
+            controls
+        });
         self.publish_touch_controls();
     }
 

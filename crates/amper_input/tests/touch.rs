@@ -741,3 +741,31 @@ fn a_menu_over_a_control_gets_the_tap_while_the_controls_context_is_off() {
         frame(&mut input, step + 0.1);
     }
 }
+
+#[test]
+fn reinstalling_a_clone_starts_without_captures() {
+    let mut input = actions();
+    let jump = input.action("jump");
+    let mut controls = TouchControls::new();
+    let point = at(100.0, 100.0);
+    let button = controls.button(jump, ControlArea::circle(point, 40.0));
+    input.set_touch_controls(Some(controls));
+    input.queue_touch(1, TouchPhase::Started, point);
+    frame(&mut input, 0.0);
+    assert!(input.state().held(jump));
+    let copy = input.touch_controls().unwrap().clone();
+    input.set_touch_controls(None);
+    input.queue_touch(1, TouchPhase::Ended, point);
+    frame(&mut input, 0.1);
+    input.set_touch_controls(Some(copy));
+    for time in [0.2, 0.3] {
+        frame(&mut input, time);
+        assert!(!input.state().held(jump));
+    }
+    input.queue_touch(2, TouchPhase::Started, point);
+    frame(&mut input, 0.4);
+    assert_eq!(
+        input.touch_controls().unwrap().state(button).unwrap().touch,
+        Some(2)
+    );
+}
