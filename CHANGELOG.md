@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.36]
+
 ### Fixed
 
 - On iOS a game that calls `InitCx::menu_first` shows its menu while the graphics
