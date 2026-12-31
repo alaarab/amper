@@ -1657,6 +1657,8 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             live.runtime.shell_failed(&error);
             #[cfg(target_os = "ios")]
             live.runtime.set_audio_suspended(true);
+        } else if let Some(started) = &mut self.started {
+            started.runtime.shell_failed(&error);
         }
         // The opening may already play before the game is live.
         #[cfg(target_os = "ios")]

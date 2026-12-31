@@ -36,6 +36,7 @@ enum Case {
     HiddenFxc,
     Minimize,
     SuspendSave,
+    FailStart,
     SuspendStart,
     SuspendFocus,
     Fallback,
@@ -69,7 +70,7 @@ pub(super) fn hidden_until_present() -> bool {
 
 /// Whether the case acts before the game is live.
 pub(super) fn starting() -> bool {
-    CASE.get() == Some(Case::SuspendStart)
+    matches!(CASE.get(), Some(Case::SuspendStart | Case::FailStart))
 }
 
 // Acquire after the callback so it can inject Outdated on exactly the first
@@ -172,6 +173,9 @@ impl Game for Probe {
         CLOSE.get() == 2
     }
     fn shell_failed(&mut self, error: &Error) {
+        if CASE.get() == Some(Case::FailStart) {
+            REQUESTS.set(REQUESTS.get() + 1);
+        }
         FAILED.set(Some(error.to_string()));
     }
 }
@@ -199,6 +203,15 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
     let Some(case) = CASE.get() else { return };
     let window = app.window.clone().unwrap();
     let event = |app: &mut App<G, F>, e| app.window_event(events, window.id(), e);
+    if case == Case::FailStart {
+        if app.started.is_some() {
+            app.fail(events, "startup failure".into());
+            app.fail(events, "duplicate failure".into());
+            assert_eq!(REQUESTS.get(), 1);
+            EXERCISED.set(true);
+        }
+        return;
+    }
     if case == Case::SuspendStart {
         let silent = |app: &mut App<G, F>| {
             let started = app.started.as_mut().expect("the renderer still builds");
@@ -776,6 +789,7 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
         | Case::PendingRecovery
         | Case::VfxDeadline
         | Case::SuspendSave
+        | Case::FailStart
         | Case::SuspendStart
         | Case::SuspendFocus
         | Case::Fallback
@@ -1133,6 +1147,7 @@ fn run_case(case: Case) {
         },
     );
     let expected = match case {
+        Case::FailStart => Some("startup failure"),
         Case::WorkerError => Some("injected build failure"),
         Case::FifoResize | Case::FifoMiss | Case::EncodeDeadline => {
             Some("renderer startup timed out (stage Warm)")
@@ -1313,4 +1328,9 @@ fn video_apply_can_revert_after_first_scene() {
 #[test]
 fn fifo_video_keep_preserves_direct_saves_until_confirmed() {
     run_case(Case::VideoFifoKeep);
+}
+
+#[test]
+fn failure_during_renderer_build_reaches_the_game_once() {
+    run_case(Case::FailStart);
 }
