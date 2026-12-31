@@ -705,6 +705,29 @@ fn frame_latency(setting: u32, mode: WgpuMode, backend: wgpu::Backend, windows: 
     }
 }
 
+fn presentation(
+    requested: (PresentMode, u32),
+    supported: &[WgpuMode],
+    backend: wgpu::Backend,
+) -> (WgpuMode, u32) {
+    let mode = requested.0.resolve(supported);
+    (
+        mode,
+        frame_latency(requested.1, mode, backend, cfg!(windows)),
+    )
+}
+
+#[test]
+fn replacement_surface_retries_mailbox() {
+    let requested = (PresentMode::Mailbox, 1);
+    let resolve = |modes: &[WgpuMode]| presentation(requested, modes, wgpu::Backend::Vulkan);
+    assert_eq!(resolve(&[WgpuMode::Fifo]).0, WgpuMode::Fifo);
+    assert_eq!(
+        resolve(&[WgpuMode::Fifo, WgpuMode::Mailbox]),
+        (WgpuMode::Mailbox, 1)
+    );
+}
+
 /// A combined mask lets wgpu choose Vulkan first, so Windows needs separate requests.
 fn auto_backends(windows: bool) -> Backends {
     if windows {
@@ -795,6 +818,7 @@ pub struct SurfaceGpu {
     surface: Option<Surface<'static>>,
     config: SurfaceConfiguration,
     supported: Vec<WgpuMode>,
+    requested: (PresentMode, u32),
     /// An acquired image was dropped without being presented. Vulkan never gets it back, so the
     /// surface needs a new swapchain before the next acquire.
     image_dropped: bool,
@@ -1090,13 +1114,9 @@ impl SurfaceGpu {
         let mut config = surface
             .get_default_config(&gpu.adapter, size[0].max(1), size[1].max(1))
             .ok_or("adapter has no compatible surface configuration")?;
-        config.present_mode = display.present_mode.resolve(&supported);
-        config.desired_maximum_frame_latency = frame_latency(
-            display.frame_latency,
-            config.present_mode,
-            gpu.adapter.get_info().backend,
-            cfg!(windows),
-        );
+        let requested = (display.present_mode, display.frame_latency);
+        (config.present_mode, config.desired_maximum_frame_latency) =
+            presentation(requested, &supported, gpu.adapter.get_info().backend);
         if !config.format.is_srgb() {
             config.view_formats.push(config.format.add_srgb_suffix());
         }
@@ -1142,6 +1162,7 @@ impl SurfaceGpu {
             dirty: false,
             config,
             supported,
+            requested,
             image_dropped: false,
             #[cfg(not(target_arch = "wasm32"))]
             drought: Drought::default(),
@@ -1300,8 +1321,14 @@ impl SurfaceGpu {
             .into());
         }
         self.supported = capabilities.present_modes;
-        self.config.present_mode =
-            present_setting(self.config.present_mode).resolve(&self.supported);
+        (
+            self.config.present_mode,
+            self.config.desired_maximum_frame_latency,
+        ) = presentation(
+            self.requested,
+            &self.supported,
+            self.gpu.adapter.get_info().backend,
+        );
         #[cfg(target_os = "android")]
         {
             self.first_present_marked = false;
@@ -1315,12 +1342,11 @@ impl SurfaceGpu {
 
     /// Resolve the presentation mode and the queued frame latency before reconfiguring.
     pub fn apply(&mut self, display: &DisplaySettings, window: &Window) {
-        let mode = display.present_mode.resolve(&self.supported);
-        let latency = frame_latency(
-            display.frame_latency,
-            mode,
+        self.requested = (display.present_mode, display.frame_latency);
+        let (mode, latency) = presentation(
+            self.requested,
+            &self.supported,
             self.gpu.adapter.get_info().backend,
-            cfg!(windows),
         );
         if self.config.present_mode != mode || self.config.desired_maximum_frame_latency != latency
         {
