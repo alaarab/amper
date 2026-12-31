@@ -9,11 +9,6 @@ change a JSON key.
 
 ### Fixed
 
-- The intro's logo stays until the game's first frame is ready. It left after 2.4 seconds
-  before, and a game that took longer to start showed an empty dark window until then, with
-  only a small mark in the corner. The logo and its dark background now leave together, so no
-  frame in between shows neither. The intro is still 2.6 seconds long when the game is ready
-  within 2.15 seconds.
 - The start of a game does not wait for the sound device, which can take seconds on a phone.
   The device opens beside the first picture. On iOS the audio session is set there too.
 - What a game plays while its first device opens is kept. A one-shot sounds as soon as the device
@@ -26,6 +21,16 @@ change a JSON key.
 - `amper_platform::ios::default_audio_session` sets the default session unless the game has
   chosen one with `set_audio_session`.
 - The startup mark `amper:audio-plays`.
+
+## [0.3.38]
+
+### Fixed
+
+- The intro's logo stays until the game's first frame is ready. It left after 2.4 seconds
+  before, and a game that took longer to start showed an empty dark window until then, with
+  only a small mark in the corner. The logo and its dark background now leave together, so no
+  frame in between shows neither. The intro is still 2.6 seconds long when the game is ready
+  within 2.15 seconds.
 
 ## [0.3.37]
 
