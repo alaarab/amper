@@ -15,6 +15,9 @@ change a JSON key.
 - `ClientSession` and `MatchLink` keep their large buffers on the heap. In a game with
   128 entity slots, starting local practice used about 360 KB of stack in these two alone,
   and the main thread of an iPhone app has 1 MB.
+- A server match keeps the views it makes snapshots from in three buffers on the heap, shared
+  by its connections. They were on the stack, 384 KB in one function with 128 entity slots,
+  and local practice runs the match on the main thread.
 
 ### Added
 

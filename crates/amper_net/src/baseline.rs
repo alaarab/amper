@@ -121,7 +121,9 @@ impl<F, U, X, const NU: usize, const NX: usize> Default for SentViews<F, U, X, N
     }
 }
 
-impl<F: Clone, U: Clone, X: Clone, const NU: usize, const NX: usize> SentViews<F, U, X, NU, NX> {
+impl<F: Clone + Default, U: Clone, X: Clone, const NU: usize, const NX: usize>
+    SentViews<F, U, X, NU, NX>
+{
     /// Forgets every view, as for a connection that starts over.
     pub fn clear(&mut self) {
         self.sent.clear();
@@ -138,23 +140,25 @@ impl<F: Clone, U: Clone, X: Clone, const NU: usize, const NX: usize> SentViews<F
         self.sent.newest().map(|sent| sent.tick)
     }
 
-    /// Keeps a view that was just sent. It takes the place of the oldest one.
-    pub fn insert(&mut self, entry: Baseline<Frame<F, U, X, NU, NX>>) {
-        let place = usize::from(entry.seq) % BASELINES;
-        let Frame {
-            fixed,
-            units,
-            effects,
-        } = entry.view;
+    /// Keeps a view that was just sent, and leaves `view` without its contents. It takes the
+    /// place of the oldest one.
+    pub fn insert(
+        &mut self,
+        seq: u16,
+        tick: Tick,
+        view: &mut Frame<F, U, X, NU, NX>,
+        last_event: Option<u16>,
+    ) {
+        let place = usize::from(seq) % BASELINES;
         if self.sent.insert(Baseline {
-            seq: entry.seq,
-            tick: entry.tick,
-            view: fixed,
-            last_event: entry.last_event,
-            acknowledged: entry.acknowledged,
+            seq,
+            tick,
+            view: std::mem::take(&mut view.fixed),
+            last_event,
+            acknowledged: false,
         }) {
-            self.units[place].store(units);
-            self.effects[place].store(effects);
+            self.units[place].store(&mut view.units);
+            self.effects[place].store(&mut view.effects);
         }
     }
 
@@ -170,29 +174,32 @@ impl<F: Clone, U: Clone, X: Clone, const NU: usize, const NX: usize> SentViews<F
         });
     }
 
-    /// The newest acknowledged view the snapshot `next` can build on.
-    pub fn for_snapshot(&self, next: u16) -> Option<Baseline<Frame<F, U, X, NU, NX>>> {
-        self.sent.for_snapshot(next).map(|sent| self.whole(sent))
+    /// Writes the newest acknowledged view the snapshot `next` can build on to `view`, and gives
+    /// its sequence and tick.
+    pub fn for_snapshot(
+        &self,
+        next: u16,
+        view: &mut Frame<F, U, X, NU, NX>,
+    ) -> Option<(u16, Tick)> {
+        let sent = self.sent.for_snapshot(next)?;
+        self.unpack(sent, view);
+        Some((sent.seq, sent.tick))
     }
 
-    /// The view that went out last under `seq`.
-    pub fn get(&self, seq: u16) -> Option<Baseline<Frame<F, U, X, NU, NX>>> {
-        self.sent.get(seq).map(|sent| self.whole(sent))
-    }
-
-    fn whole(&self, sent: &Baseline<F>) -> Baseline<Frame<F, U, X, NU, NX>> {
-        let place = usize::from(sent.seq) % BASELINES;
-        Baseline {
-            seq: sent.seq,
-            tick: sent.tick,
-            view: Frame {
-                fixed: sent.view.clone(),
-                units: self.units[place].table(),
-                effects: self.effects[place].table(),
-            },
-            last_event: sent.last_event,
-            acknowledged: sent.acknowledged,
+    /// Writes the view that went out last under `seq` to `view`. False if there is none.
+    pub fn get(&self, seq: u16, view: &mut Frame<F, U, X, NU, NX>) -> bool {
+        let sent = self.sent.get(seq);
+        if let Some(sent) = sent {
+            self.unpack(sent, view);
         }
+        sent.is_some()
+    }
+
+    fn unpack(&self, sent: &Baseline<F>, view: &mut Frame<F, U, X, NU, NX>) {
+        let place = usize::from(sent.seq) % BASELINES;
+        view.fixed.clone_from(&sent.view);
+        self.units[place].unpack(&mut view.units);
+        self.effects[place].unpack(&mut view.effects);
     }
 }
 
@@ -204,13 +211,7 @@ fn cleared_views_release_entity_payloads() {
     let mut view = Frame::<(), Arc<()>, Arc<()>, 1, 1>::default();
     view.units.entities[0] = Some(held.clone());
     view.effects.entities[0] = Some(held.clone());
-    views.insert(Baseline {
-        seq: 1,
-        tick: 1,
-        view,
-        last_event: None,
-        acknowledged: false,
-    });
+    views.insert(1, 1, &mut view, None);
     assert_eq!(Arc::strong_count(&held), 3);
     views.clear();
     assert_eq!(Arc::strong_count(&held), 1);

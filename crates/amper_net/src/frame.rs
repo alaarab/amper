@@ -89,6 +89,13 @@ fn same_table<E: Entity, const N: usize>(a: &Slots<E, N>, b: &Slots<E, N>) -> bo
             })
 }
 
+/// A default value on the heap. It is built in a stack frame of its own, which is gone when the next
+/// one is built: the main thread of an iPhone app has 1 MB of stack.
+#[inline(never)]
+pub(crate) fn boxed<T: Default>() -> Box<T> {
+    Box::default()
+}
+
 /// A droppable presentation event carried in a snapshot. Cues are budgeted by
 /// [`Cue::priority`] and are never resent, so a game uses them for cosmetics only.
 #[derive(Clone)]

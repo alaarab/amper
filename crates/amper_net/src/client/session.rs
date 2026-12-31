@@ -7,7 +7,7 @@ use super::{
 use crate::{
     baseline::{BASELINES, Baseline, Baselines},
     event_ring::{EVENT_OVERFLOW, EventReceiver, Timed, read_overflow},
-    frame::{read_keyframe_into, read_snapshot_into},
+    frame::{boxed, read_keyframe_into, read_snapshot_into},
     header::{
         Ack, InputHeader, KEYFRAME_REPLACE, SUBSTITUTION_TICKS, SnapshotFlags, SnapshotPrefix,
         SpectatorFeedback, newer,
@@ -138,14 +138,7 @@ type GameCommands<R, P> = Commands<<P as Replicate<R>>::Press, <P as Replicate<R
 pub type GameSample<R, P> =
     Sample<<P as Replicate<R>>::Input, <P as Replicate<R>>::Press, <P as Replicate<R>>::Request>;
 
-/// A default value on the heap. It is built in a stack frame of its own, which is gone when the next
-/// one is built: the main thread of an iPhone app has 1 MB of stack.
-#[inline(never)]
-fn boxed<T: Default>() -> Box<T> {
-    Box::default()
-}
-
-/// The same for the predictor and the world it takes.
+/// [`boxed`] for the predictor and the world it takes.
 #[inline(never)]
 fn boxed_predictor<R: Predicted>(
     world: R,

@@ -18,7 +18,7 @@ use crate::{
     transport::{ConnId, ServerEvent, ServerTransport, TransportStats},
 };
 use amper_core::{Rules, Seat, Tick};
-use connection::Connection;
+use connection::{Connection, Views};
 use spectator::{Audience, Feed, Slot};
 use std::{io::Write, time::Duration};
 
@@ -139,6 +139,7 @@ pub struct ServerMatch<R: Rules, P: Replicate<R>, const NU: usize = 128, const N
     commands: Vec<R::Input>,
     events: Vec<R::Event>,
     source: Box<Source<R, P>>,
+    views: Views<R, P, NU, NX>,
     start: Option<Duration>,
     first_step_keyframe: bool,
     scheduled_steps: u64,
@@ -185,6 +186,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerMatch<R,
             commands: vec![R::Input::default(); seats],
             events: Vec::with_capacity(EVENT_CAPACITY),
             source: Box::new(ViewSource::with_capacity(NU, NX)),
+            views: Views::default(),
             start: None,
             first_step_keyframe: false,
             scheduled_steps: 0,
@@ -787,6 +789,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerMatch<R,
                         &self.world,
                         Audience::Seat(&mut self.replicator, seat),
                         &mut self.source,
+                        &mut self.views,
                         now,
                         self.shadow.as_deref_mut(),
                         terminal,
@@ -875,6 +878,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> ServerMatch<R,
                     events,
                     &mut *feed.filler,
                     &mut self.source,
+                    &mut self.views,
                     due,
                     terminal,
                     self.shadow.as_deref_mut(),

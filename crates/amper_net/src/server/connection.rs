@@ -1,10 +1,10 @@
 use super::input::InputBuffer;
 use super::spectator::Audience;
 use crate::{
-    baseline::{Baseline, SentViews},
+    baseline::SentViews,
     client::input::InputPacket,
     event_ring::{EVENT_BUDGET, EventRing, Sequenced, write_overflow},
-    frame::{Cue, Entity, read_keyframe_into, read_snapshot_into, write_keyframe},
+    frame::{Cue, Entity, boxed, read_keyframe_into, read_snapshot_into, write_keyframe},
     header::{Echo, KEYFRAME_REPLACE, SnapshotFlags, SnapshotHeader, SpectatorFeedback, newer},
     priority::{MAX_PENDING_CUES, Priority, SnapshotFull, SnapshotWork},
     replicate::{Decoded, Replicate, ReplicatedEvent, SessionConfig, Source, View},
@@ -232,6 +232,27 @@ type BufferedInput<R, P> = InputBuffer<
     <P as Replicate<R>>::Press,
     <P as Replicate<R>>::Request,
 >;
+
+/// The views a snapshot is made from. One is tens of kilobytes, so the match keeps these for all its
+/// connections, and none is on the stack: practice runs the match on the main thread of a phone.
+pub(super) struct Views<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> {
+    /// The view the client has.
+    base: Box<View<R, P, NU, NX>>,
+    /// The whole view of this tick.
+    current: Box<View<R, P, NU, NX>>,
+    /// The view the client has after this snapshot.
+    partial: Box<View<R, P, NU, NX>>,
+}
+
+impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Default for Views<R, P, NU, NX> {
+    fn default() -> Self {
+        Self {
+            base: boxed(),
+            current: boxed(),
+            partial: boxed(),
+        }
+    }
+}
 
 pub(super) struct Connection<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> {
     pub peer: Option<Peer>,
@@ -468,6 +489,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         world: &R,
         mut audience: Audience<'_, R, P>,
         source: &mut Source<R, P>,
+        views: &mut Views<R, P, NU, NX>,
         now: Duration,
         mut shadow: Option<&mut Decoded<R, P, NU, NX>>,
         terminal: bool,
@@ -565,24 +587,28 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             + normalize(&mut source.effects, Entity::net_id))
             as u64;
         let (units, effects) = (&source.units, &source.effects);
-        let mut current = View::<R, P, NU, NX> {
-            fixed: source.fixed.clone(),
-            units: if terminal {
-                self.units.sync_last(seq, units, Entity::net_id)
-            } else {
-                self.units.sync(seq, units, Entity::net_id)
-            },
-            effects: if terminal {
-                self.effects.sync_last(seq, effects, Entity::net_id)
-            } else {
-                self.effects.sync(seq, effects, Entity::net_id)
-            },
-        };
+        let Views {
+            base,
+            current,
+            partial,
+        } = views;
+        current.fixed.clone_from(&source.fixed);
+        if terminal {
+            self.units
+                .sync_last(seq, units, Entity::net_id, &mut current.units);
+            self.effects
+                .sync_last(seq, effects, Entity::net_id, &mut current.effects);
+        } else {
+            self.units
+                .sync(seq, units, Entity::net_id, &mut current.units);
+            self.effects
+                .sync(seq, effects, Entity::net_id, &mut current.effects);
+        }
         let answers = peer
             .last_ack_progress
             .is_some_and(|last| now.saturating_sub(last) < ACK_TIMEOUT);
-        if answers && let Some(base) = self.baselines.for_snapshot(seq) {
-            for (slot, entity) in base.view.units.entities.iter().enumerate() {
+        if answers && let Some((base_seq, base_tick)) = self.baselines.for_snapshot(seq, base) {
+            for (slot, entity) in base.units.entities.iter().enumerate() {
                 if current.units.entities[slot].is_none()
                     && let Some(entity) = entity
                 {
@@ -590,7 +616,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
                         Some(audience.despawn(world, false, entity.net_id()));
                 }
             }
-            for (slot, entity) in base.view.effects.entities.iter().enumerate() {
+            for (slot, entity) in base.effects.entities.iter().enumerate() {
                 if current.effects.entities[slot].is_none()
                     && let Some(entity) = entity
                 {
@@ -605,7 +631,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             });
             let header = SnapshotHeader {
                 seq,
-                base: base.seq,
+                base: base_seq,
                 flags,
                 tick,
                 margin,
@@ -614,20 +640,19 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             };
             let mut bytes = [0; MAX_DATAGRAM];
             let limit = bytes.len().min(usize::from(stats.max_datagram));
-            let mut partial = View::<R, P, NU, NX>::default();
             let saved = self.priority.weights();
             match self.priority.encode(
                 &mut bytes[..limit],
                 peer.config.protocol,
                 header,
-                base.tick,
-                &base.view,
-                &current,
+                base_tick,
+                base,
+                current,
                 source.focus,
                 &self.events,
                 &self.cues,
                 &peer.config.wire,
-                &mut partial,
+                partial,
             ) {
                 Ok(work) if terminal && work.deferred != 0 => {}
                 Ok(work) => {
@@ -656,8 +681,8 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
                         let decoded_header = read_snapshot_into(
                             payload,
                             peer.config.protocol,
-                            base.tick,
-                            &base.view,
+                            base_tick,
+                            base,
                             &peer.config.wire,
                             decoded,
                         )
@@ -673,24 +698,18 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
                             // Keep the usual flags and cues when a complete delta
                             // fits. Its reliable copy uses the same sequence.
                             self.record_snapshot(work);
-                            self.send_keyframe(transport, now, tick, current, shadow);
+                            self.send_keyframe(transport, now, tick, views, shadow);
                             return;
                         }
                         peer.next = seq.wrapping_add(1);
-                        self.baselines.insert(Baseline {
-                            seq,
-                            tick,
-                            view: partial,
-                            last_event: work.last_event,
-                            acknowledged: false,
-                        });
+                        self.baselines.insert(seq, tick, partial, work.last_event);
                         self.record_snapshot(work);
                     } else {
                         self.priority.restore_weights(saved);
                         self.counters.send_dropped += 1;
                         self.drop_cues();
                         if terminal {
-                            self.send_keyframe(transport, now, tick, current, shadow);
+                            self.send_keyframe(transport, now, tick, views, shadow);
                         }
                     }
                     return;
@@ -701,7 +720,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         }
 
         self.drop_cues();
-        self.send_keyframe(transport, now, tick, current, shadow);
+        self.send_keyframe(transport, now, tick, views, shadow);
     }
 
     /// The final keyframe has no room for flags, and the datagram that has them can be lost or
@@ -751,11 +770,12 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
         transport: &mut impl ServerTransport,
         now: Duration,
         tick: Tick,
-        mut view: View<R, P, NU, NX>,
+        views: &mut Views<R, P, NU, NX>,
         shadow: Option<&mut Decoded<R, P, NU, NX>>,
     ) {
         let peer = self.peer.as_mut().expect("keyframe peer");
         let seq = peer.next;
+        let view = &mut *views.current;
         view.units.despawned.fill(None);
         view.effects.despawned.fill(None);
         let Ok(len) = write_keyframe(
@@ -763,7 +783,7 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             peer.config.protocol.version,
             seq,
             tick,
-            &view,
+            view,
             &peer.config.wire,
         ) else {
             // After the end the peer stays attached for the host's result.
@@ -794,19 +814,11 @@ impl<R: Rules, P: Replicate<R>, const NU: usize, const NX: usize> Connection<R, 
             self.drop_peer(transport, Dropped::KeyframeSendFailed);
             return;
         }
-        let completes = self
-            .baselines
-            .get(seq)
-            .is_some_and(|sent| !sent.view.same(&view));
+        let sent_view = &mut *views.base;
+        let completes = self.baselines.get(seq, sent_view) && !sent_view.same(view);
         // A final keyframe that failed to go out waits for the next resend.
         self.baselines.clear();
-        self.baselines.insert(Baseline {
-            seq,
-            tick,
-            view,
-            last_event: None,
-            acknowledged: false,
-        });
+        self.baselines.insert(seq, tick, view, None);
         self.priority.clear();
         peer.next = seq.wrapping_add(1);
         peer.final_view = peer.terminal;

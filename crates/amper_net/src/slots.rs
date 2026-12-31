@@ -79,27 +79,24 @@ impl<T: Clone, const N: usize> Packed<T, N> {
         self.entities.clear();
     }
 
-    /// Replaces what is packed with the taken slots of `table`.
-    pub fn store(&mut self, table: Slots<T, N>) {
+    /// Replaces what is packed with the taken slots of `table`, and leaves those empty.
+    pub fn store(&mut self, table: &mut Slots<T, N>) {
         self.entities.clear();
-        let taken = table.entities.into_iter().enumerate();
+        let taken = table.entities.iter_mut().enumerate();
         self.entities
-            .extend(taken.filter_map(|(slot, entity)| Some((slot as u16, entity?))));
+            .extend(taken.filter_map(|(slot, entity)| Some((slot as u16, entity.take()?))));
         self.stale = table.stale;
         self.despawned = table.despawned;
     }
 
-    /// Unpacks into a table equal to the one last stored.
-    pub fn table(&self) -> Slots<T, N> {
-        let mut table = Slots {
-            entities: std::array::from_fn(|_| None),
-            stale: self.stale,
-            despawned: self.despawned,
-        };
+    /// Makes `table` equal to the one last stored.
+    pub fn unpack(&self, table: &mut Slots<T, N>) {
+        table.entities.fill_with(|| None);
+        table.stale = self.stale;
+        table.despawned = self.despawned;
         for (slot, entity) in &self.entities {
             table.entities[usize::from(*slot)] = Some(entity.clone());
         }
-        table
     }
 }
 
@@ -153,12 +150,20 @@ impl<const N: usize> Default for Assignment<N> {
 }
 
 impl<const N: usize> Assignment<N> {
-    pub fn sync<T>(&mut self, seq: u16, entities: &[T], id: impl Fn(&T) -> NetId) -> Slots<T, N>
-    where
+    /// Writes the table of `entities` for the view `seq` over what `table` held.
+    pub fn sync<T>(
+        &mut self,
+        seq: u16,
+        entities: &[T],
+        id: impl Fn(&T) -> NetId,
+        table: &mut Slots<T, N>,
+    ) where
         T: Clone,
     {
         debug_assert!(entities.windows(2).all(|pair| id(&pair[0]) < id(&pair[1])));
-        let mut table = Slots::default();
+        table.entities.fill_with(|| None);
+        table.stale.fill(false);
+        table.despawned.fill(None);
         let mut retained = ArrayVec::<NetId, N>::new();
         for (slot, assigned) in self.slots.iter_mut().enumerate() {
             let entity_id = match *assigned {
@@ -189,7 +194,6 @@ impl<const N: usize> Assignment<N> {
             *assigned = Assigned::Taken(id(entity));
             table.entities[slot] = Some(entity.clone());
         }
-        table
     }
 
     /// Like [`Self::sync`] for the last view of all, which cannot wait for an acknowledgement: a
@@ -200,17 +204,17 @@ impl<const N: usize> Assignment<N> {
         seq: u16,
         entities: &[T],
         id: impl Fn(&T) -> NetId,
-    ) -> Slots<T, N>
-    where
+        table: &mut Slots<T, N>,
+    ) where
         T: Clone,
     {
-        self.sync(seq, entities, &id);
+        self.sync(seq, entities, &id, table);
         for assigned in &mut self.slots {
             if matches!(assigned, Assigned::Quarantined { .. }) {
                 *assigned = Assigned::Free;
             }
         }
-        self.sync(seq, entities, id)
+        self.sync(seq, entities, id, table);
     }
 
     /// Whether a slot is kept from new entities until an acknowledgement.
@@ -241,6 +245,8 @@ mod tests {
         let mut packed = Packed::<u32, 128>::default();
         let space = packed.entities.capacity();
         let start = packed.entities.as_ptr();
+        // Neither table is new each time: nothing of the last one may stay.
+        let mut back = Slots::default();
         for taken in [0..0, 0..128, 40..43] {
             let mut table = Slots::default();
             for slot in taken {
@@ -249,8 +255,10 @@ mod tests {
             }
             table.stale[127] = true;
             table.despawned[5] = Some(Despawn::Hidden);
-            packed.store(table.clone());
-            let back = packed.table();
+            let mut stored = table.clone();
+            packed.store(&mut stored);
+            assert_eq!(stored.entities, [None; 128]);
+            packed.unpack(&mut back);
             assert_eq!(back.entities, table.entities);
             assert_eq!(back.stale, table.stale);
             assert_eq!(back.despawned, table.despawned);
@@ -263,16 +271,25 @@ mod tests {
     #[test]
     fn reused_slot_waits_for_acknowledged_despawn() {
         let mut slots = Assignment::<1>::default();
-        assert_eq!(slots.sync(65534, &[1], |id| *id).entities, [Some(1)]);
-        let empty = slots.sync(65535, &[2], |id| *id);
+        // The match writes each view over the last one, so what that held must not stay.
+        let mut table = Slots::default();
+        let mut sync = |slots: &mut Assignment<1>, seq, entities: &[NetId]| {
+            table.stale[0] = true;
+            table.despawned[0] = Some(Despawn::Hidden);
+            slots.sync(seq, entities, |id| *id, &mut table);
+            assert_eq!((table.stale, table.despawned), ([false], [None]));
+            table.clone()
+        };
+        assert_eq!(sync(&mut slots, 65534, &[1]).entities, [Some(1)]);
+        let empty = sync(&mut slots, 65535, &[2]);
         assert_eq!(empty.entities, [None]);
         slots.acknowledge(65533, &empty);
-        assert_eq!(slots.sync(0, &[2], |id| *id).entities, [None]);
+        assert_eq!(sync(&mut slots, 0, &[2]).entities, [None]);
         let mut deferred = empty.clone();
         deferred.stale[0] = true;
         slots.acknowledge(0, &deferred);
-        assert_eq!(slots.sync(1, &[2], |id| *id).entities, [None]);
+        assert_eq!(sync(&mut slots, 1, &[2]).entities, [None]);
         slots.acknowledge(65535, &empty);
-        assert_eq!(slots.sync(2, &[2], |id| *id).entities, [Some(2)]);
+        assert_eq!(sync(&mut slots, 2, &[2]).entities, [Some(2)]);
     }
 }
