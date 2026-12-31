@@ -866,7 +866,7 @@ impl SurfaceGpu {
             return Ok(None);
         };
         #[cfg(not(target_arch = "wasm32"))]
-        super::timing::mark("surface", "");
+        super::timing::mark("intro-surface", "");
         // Until `intro_frame` has presented it: an error or a panic on the way drops the image.
         self.image_dropped = true;
         self.intro = Some(crate::intro::Player::new(&self.gpu, self.format(), area)?);

@@ -102,7 +102,7 @@ impl RenderStatus {
     /// loading screen asks [`prepare_models`](Self::prepare_models) and
     /// [`prepare_pipelines`](Self::prepare_pipelines) for its own.
     ///
-    /// On default native, `Headless` and default WebGL2 this starts true. With desktop
+    /// On default native, `Headless` and default WebGL2 this starts true. With native
     /// [`menu_first`](crate::app::InitCx::menu_first), browser pack warmup, textures a browser
     /// decodes from a source or WebGPU it is false during the two-stage startup and true when the
     /// shell opens the scene gate.

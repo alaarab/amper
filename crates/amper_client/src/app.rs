@@ -952,12 +952,14 @@ impl<G: Game> Runtime<G> {
             Some(opening) => audio.enable_opened_output(opening),
             None => audio.enable_output(),
         };
-        if interactive && let Err(error) = enable(&mut audio) {
-            log::warn!("could not enable audio output: {error}");
-        }
-        #[cfg(not(target_arch = "wasm32"))]
         if interactive {
-            crate::shell::timing::mark("audio", "");
+            match enable(&mut audio) {
+                #[cfg(not(target_arch = "wasm32"))]
+                Ok(()) => crate::shell::timing::mark("audio", ""),
+                #[cfg(target_arch = "wasm32")]
+                Ok(()) => {}
+                Err(error) => log::warn!("could not enable audio output: {error}"),
+            }
         }
         let mut ui = Ui::default();
         let mut input = Input::with_capacity(c.actions);

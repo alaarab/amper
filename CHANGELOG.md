@@ -15,7 +15,12 @@ change a JSON key.
 
 ### Added
 
-- The startup marks `amper:surface` and `amper:audio`.
+- The startup marks `amper:intro-surface` and `amper:audio`.
+
+### Changed
+
+- On iOS, after a menu-first start, a change of the graphics preset builds what is on
+  screen first and the rest behind it, as on a computer.
 
 ## [0.3.35]
 
