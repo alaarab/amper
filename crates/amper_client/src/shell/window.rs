@@ -381,7 +381,7 @@ impl<G: Game> LifecycleTarget for Live<G> {
     }
 
     fn pause_clock(&mut self, paused: bool) {
-        self.clock.set_paused(paused);
+        self.clock.pause_for_lifecycle(paused);
     }
 
     fn game_suspended(&mut self) {
