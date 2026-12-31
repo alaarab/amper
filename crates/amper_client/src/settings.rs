@@ -1208,8 +1208,27 @@ impl Settings {
         stored: &Profile,
         profile: &Profile,
     ) -> Result<bool, Error> {
-        use serde_json::Value;
         let data = read(key, false)?;
+        Self::save_quality_after_read(key, stored, profile, data)
+    }
+
+    fn save_quality_after_read(
+        key: &str,
+        stored: &Profile,
+        profile: &Profile,
+        data: Option<String>,
+    ) -> Result<bool, Error> {
+        use serde_json::Value;
+        if Self::quality_in(data.as_deref()) != *stored {
+            return Ok(false);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let path = settings_path(key)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let _guard = lock_settings(&path)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let data = read(key, false)?;
+        #[cfg(not(target_arch = "wasm32"))]
         if Self::quality_in(data.as_deref()) != *stored {
             return Ok(false);
         }
@@ -1229,7 +1248,11 @@ impl Settings {
             display["video"] = 1.into();
         }
         // The write brings back unknown fields inside `quality`.
-        write(key, &serde_json::to_string_pretty(&document)?)?;
+        let value = serde_json::to_string_pretty(&document)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        write_locked(&path, &value, None)?;
+        #[cfg(target_arch = "wasm32")]
+        write(key, &value)?;
         Ok(true)
     }
 
@@ -1472,11 +1495,35 @@ fn write_file(path: &std::path::Path, value: &str) -> Result<(), Error> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn write_file_if(path: &std::path::Path, value: &str, damaged: Option<&[u8]>) -> Result<(), Error> {
+    let _guard = lock_settings(path)?;
+    write_locked(path, value, damaged)
+}
+
+// Keep a stable lock across atomic replacements of the settings file.
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_settings(path: &std::path::Path) -> Result<std::fs::File, Error> {
+    std::fs::create_dir_all(path.parent().expect("settings path has a parent"))?;
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("json.lock"))?;
+    for _ in 0..200 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    Err("timed out waiting for the settings write lock".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_locked(path: &std::path::Path, value: &str, damaged: Option<&[u8]>) -> Result<(), Error> {
     use std::{fs, io::ErrorKind};
-    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = WRITE_LOCK
-        .lock()
-        .map_err(|_| "settings write lock is poisoned")?;
     let previous = match fs::read(path) {
         Ok(bytes) if bytes == value.as_bytes() => return Ok(()),
         Ok(bytes) => Some(bytes),
@@ -1487,7 +1534,6 @@ fn write_file_if(path: &std::path::Path, value: &str, damaged: Option<&[u8]>) ->
     if damaged.is_some() && previous.as_deref() != damaged {
         return Ok(());
     }
-    fs::create_dir_all(path.parent().expect("settings path has a parent"))?;
     if let Some(previous) = previous {
         let text = std::str::from_utf8(&previous).ok();
         let merged = text
@@ -2455,4 +2501,31 @@ mod tests {
         std::fs::remove_dir_all(profile)?;
         Ok(())
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn quality_recovery_preserves_concurrent_preferences() -> Result<(), Error> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.scratch")
+        .join(format!("quality-race-{}", std::process::id()));
+    let previous = TEST_CONFIG.replace(Some(dir.clone()));
+    let key = "player";
+    write(key, r#"{"language":"en"}"#)?;
+    let snapshot = read(key, false)?;
+    let stored = Settings::quality_in(snapshot.as_deref());
+    write(key, r#"{"language":"fr"}"#)?;
+    let mut display = DisplaySettings::default();
+    display.set_preset(QualityPreset::Low);
+    let wanted = Profile::of(&display);
+    assert!(Settings::save_quality_after_read(
+        key, &stored, &wanted, snapshot
+    )?);
+    let saved: serde_json::Value = serde_json::from_str(&read(key, false)?.unwrap())?;
+    let actual = Settings::stored_quality(key);
+    TEST_CONFIG.set(previous);
+    std::fs::remove_dir_all(dir)?;
+    assert_eq!(saved["language"], "fr");
+    assert!(actual == wanted);
+    Ok(())
 }
