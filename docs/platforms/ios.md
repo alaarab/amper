@@ -142,7 +142,10 @@ may make iOS ask the player to allow the paste; the edit menu's Paste does not.
 ## Audio session
 
 Before it opens audio output the client sets the Ambient audio session
-category: the game mixes with music from other apps and goes quiet with the
+category, on the thread that opens the device, because the system can take
+seconds for both. If the game has chosen a session by then, that one stays.
+A game that chooses one from its init hook still waits for the system there.
+With Ambient the game mixes with music from other apps and goes quiet with the
 silent switch. A game whose sound carries the play calls
 `amper_platform::ios::set_audio_session(AudioSession::Playback)` from its
 init hook. An interruption such as a phone call stops the output stream. The

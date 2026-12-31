@@ -38,7 +38,8 @@ use std::sync::Mutex;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl crate::Audio {
-    /// Whether [`Self::play_stream`] has an output to play on. False until output is enabled, and without a sound
+    /// Whether [`Self::play_stream`] has an output to play on. False until output is enabled and its device has
+    /// opened, which takes until after the game is made on many systems, and without a sound
     /// device: from the frame after the last one is unplugged until one plays again. Browsers do not have this method, because a page cannot tell
     /// whether there is a device: its audio context exists without one.
     pub fn has_output(&self) -> bool {
@@ -56,6 +57,7 @@ impl crate::Audio {
             if interrupted && self.cut_at.is_finite() {
                 self.cut_one_shots(false);
             }
+            self.drop_missed();
         }
     }
 
@@ -584,6 +586,10 @@ pub(crate) mod offline {
         #[cfg_attr(not(test), default)]
         #[cfg(not(test))]
         Device,
+        /// The device, after a call on the thread that opens it.
+        #[cfg(not(test))]
+        #[cfg(not(target_arch = "wasm32"))]
+        Prepared(Box<dyn FnOnce() + Send>),
         #[cfg_attr(test, default)]
         Offline,
         #[cfg(test)]
@@ -624,6 +630,13 @@ pub(crate) mod offline {
                 Settings::Device => {
                     let (speaker, rate) =
                         Speaker::setup(Box::new(crate::device::System::default()));
+                    Ok((Self::Device(speaker), rate))
+                }
+                #[cfg(not(test))]
+                #[cfg(not(target_arch = "wasm32"))]
+                Settings::Prepared(prepare) => {
+                    let (speaker, rate) =
+                        Speaker::setup(Box::new(crate::device::System::after(prepare)));
                     Ok((Self::Device(speaker), rate))
                 }
                 #[cfg(test)]
@@ -700,6 +713,23 @@ pub(crate) mod offline {
 
     #[cfg(not(target_arch = "wasm32"))]
     impl super::Output<Render> {
+        /// [`super::Output::new`], with a call on the thread that opens the device before it looks for one.
+        pub(crate) fn prepared(
+            capacity: usize,
+            volumes: &[f32; crate::MAX_BUSES],
+            buses: &crate::Buses,
+            prepare: impl FnOnce() + Send + 'static,
+        ) -> Result<Self, amper_client_core::Error> {
+            #[cfg(not(test))]
+            let settings = Settings::Prepared(Box::new(prepare));
+            #[cfg(test)]
+            let settings = {
+                prepare();
+                Settings::Offline
+            };
+            Self::with_backend(capacity, volumes, buses, settings)
+        }
+
         /// [`Render::running`] of this output's backend. Call it once a frame.
         pub(crate) fn running(&mut self) -> Option<bool> {
             self.manager.backend_mut().running()
@@ -715,6 +745,31 @@ pub(crate) mod offline {
             if let Render::Device(speaker) = self.manager.backend_mut() {
                 speaker.acknowledge(&self.ports);
             }
+        }
+
+        /// [`crate::device::Speaker::opening`] of this output's device.
+        pub(crate) fn opening(&mut self) -> bool {
+            matches!(self.manager.backend_mut(), Render::Device(speaker) if speaker.opening())
+        }
+
+        pub(crate) fn expect_first(&mut self) {
+            if let Render::Device(speaker) = self.manager.backend_mut() {
+                speaker.expect_first(&self.ports);
+            }
+        }
+
+        pub(crate) fn first_rests(&mut self) -> bool {
+            matches!(self.manager.backend_mut(), Render::Device(speaker) if speaker.first_rests())
+        }
+
+        pub(crate) fn saw_first(&mut self) {
+            if let Render::Device(speaker) = self.manager.backend_mut() {
+                speaker.saw_first();
+            }
+        }
+
+        pub(crate) fn first_missed(&mut self) -> bool {
+            matches!(self.manager.backend_mut(), Render::Device(speaker) if speaker.first_missed())
         }
 
         /// [`Render::rest`] of this output's backend.
@@ -745,6 +800,14 @@ pub(crate) mod offline {
     #[cfg(test)]
     #[cfg(not(target_arch = "wasm32"))]
     impl super::Output<Render> {
+        /// The end of the first attempt to open the device, now.
+        pub(crate) fn open_first(&mut self) {
+            let Render::Device(speaker) = self.manager.backend_mut() else {
+                unreachable!()
+            };
+            speaker.open_first();
+        }
+
         /// The look at the device that the keeper's thread takes, now.
         pub(crate) fn check_device(&mut self) -> std::time::Duration {
             let Render::Device(speaker) = self.manager.backend_mut() else {

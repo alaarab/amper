@@ -7,6 +7,21 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- The start of a game does not wait for the sound device, which can take seconds on a phone.
+  The device opens beside the first picture. On iOS the audio session is set there too.
+- What a game plays while its first device opens is kept. A one-shot sounds as soon as the device
+  is open, and music and loops start then. If the device does not open, the one-shot is dropped.
+
+### Added
+
+- `Audio::enable_output_after` makes a call on the thread that opens the device, before it looks
+  for one.
+- `amper_platform::ios::default_audio_session` sets the default session unless the game has
+  chosen one with `set_audio_session`.
+- The startup mark `amper:audio-plays`.
+
 ## [0.3.38]
 
 ### Fixed

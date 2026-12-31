@@ -139,7 +139,8 @@ measures the first scene. Menu-first adds `amper:first-scene` for the first
 presentation with scene drawing enabled, and `amper:pipelines-ready` once the
 last material behind that scene is built. These three carry `pipelines=`, the
 number built by then. `amper:window` is the moment the window shows, `amper:intro-surface`
-the first surface image for the intro and `amper:audio` the moment sound output is enabled. In the `practice` example,
+the first surface image for the intro and `amper:audio` the moment sound output is enabled, which does not wait
+for the device. `amper:audio-plays` is the first frame that finds the device playing. In the `practice` example,
 set `AMPER_FIRST_FRAME_PROBE=1` to show the test panel and
 `AMPER_PRACTICE_MENU_FIRST=1` to opt in. Unset the latter for the baseline.
 

@@ -815,6 +815,9 @@ pub(crate) struct Runtime<G> {
     #[cfg(target_arch = "wasm32")]
     audio: std::rc::Rc<std::cell::RefCell<Audio>>,
     audio_volumes: BusVolumes,
+    /// The device has played in a frame, which the start marks report once.
+    #[cfg(not(target_arch = "wasm32"))]
+    audio_played: bool,
     pub(crate) ui: Ui,
     /// Routes window keys and IME events to the field being edited, ahead of `input`.
     text: NativeIme,
@@ -938,18 +941,18 @@ impl<G: Game> Runtime<G> {
         let mut audio = Audio::with_capacity(c.voices);
         let mut audio_volumes = settings.audio.volumes();
         audio.set_bus_volumes(audio_volumes);
-        #[cfg(target_os = "ios")]
-        if interactive
-            && let Err(error) =
-                amper_platform::ios::set_audio_session(amper_platform::ios::AudioSession::Ambient)
-        {
-            log::warn!("could not set the audio session: {error}");
-        }
         #[cfg(target_arch = "wasm32")]
         let enable = Audio::enable_output;
         #[cfg(not(target_arch = "wasm32"))]
         let enable = |audio: &mut Audio| match opening {
             Some(opening) => audio.enable_opened_output(opening),
+            #[cfg(target_os = "ios")]
+            None => audio.enable_output_after(|| {
+                if let Err(error) = amper_platform::ios::default_audio_session() {
+                    log::warn!("could not set the audio session: {error}");
+                }
+            }),
+            #[cfg(not(target_os = "ios"))]
             None => audio.enable_output(),
         };
         if interactive {
@@ -1025,6 +1028,8 @@ impl<G: Game> Runtime<G> {
             vfx,
             audio,
             audio_volumes,
+            #[cfg(not(target_arch = "wasm32"))]
+            audio_played: false,
             ui,
             text: NativeIme::default(),
             #[cfg(target_os = "ios")]
@@ -1312,6 +1317,11 @@ impl<G: Game> Runtime<G> {
         phase(&mut span, 3);
         let present = amper_debug::scope("present");
         audio.begin_frame(time);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.audio_played && audio.has_output() {
+            self.audio_played = true;
+            crate::shell::timing::mark("audio-plays", "");
+        }
         self.scene.set_debug_view(self.settings.debug_view);
         self.scene.set_instance_budget(preset.instance_budget());
         if let Some(settings) = self.render.effect_light_settings(preset) {

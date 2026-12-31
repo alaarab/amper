@@ -1010,12 +1010,35 @@ pub enum AudioSession {
     Playback,
 }
 
-/// Sets the app's audio session category and activates it. The client calls this with
-/// [`AudioSession::Ambient`] before it opens audio output; a game that wants
-/// [`AudioSession::Playback`] calls it again from its init hook.
+/// Whether the game has chosen a session. Held while the system changes it.
+#[cfg(target_os = "ios")]
+static CHOSEN: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+/// Sets the app's audio session category and activates it. Until a game calls this, it has
+/// [`AudioSession::Ambient`]; one that wants [`AudioSession::Playback`] calls it from its init hook.
+/// Waits for the system, and for the default if that is being set.
+#[cfg(target_os = "ios")]
+pub fn set_audio_session(session: AudioSession) -> Result<(), String> {
+    let mut chosen = CHOSEN.lock().unwrap_or_else(|error| error.into_inner());
+    activate_audio_session(session)?;
+    *chosen = true;
+    Ok(())
+}
+
+/// Sets the default session, unless the game has chosen one. The client calls this on the thread that opens the
+/// sound device: the system can take seconds.
+#[cfg(target_os = "ios")]
+pub fn default_audio_session() -> Result<(), String> {
+    let chosen = CHOSEN.lock().unwrap_or_else(|error| error.into_inner());
+    if *chosen {
+        return Ok(());
+    }
+    activate_audio_session(AudioSession::default())
+}
+
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
-pub fn set_audio_session(session: AudioSession) -> Result<(), String> {
+fn activate_audio_session(session: AudioSession) -> Result<(), String> {
     use objc2_avf_audio::{
         AVAudioSession, AVAudioSessionCategoryAmbient, AVAudioSessionCategoryPlayback,
     };
