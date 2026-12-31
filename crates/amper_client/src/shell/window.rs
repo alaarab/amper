@@ -3545,6 +3545,18 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
                         &mut self.traces.borrow_mut(),
                         self.config.settings_key,
                     );
+                } else if let Some(started) = &mut self.started {
+                    started.runtime.shell_event(ShellEvent::CloseRequested);
+                    let allowed = started.runtime.game.allow_close();
+                    save_if_asked(
+                        &mut started.runtime,
+                        &started.confirmed,
+                        self.config.settings_key,
+                    );
+                    if !allowed {
+                        window.request_redraw();
+                        return;
+                    }
                 }
                 event_loop.exit();
             }

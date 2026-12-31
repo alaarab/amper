@@ -142,6 +142,11 @@ impl Game for Probe {
         }
     }
     fn shell_event(&mut self, event: &ShellEvent, cx: &mut crate::app::ShellCx<'_>) {
+        if matches!(event, ShellEvent::CloseRequested) && CASE.get() == Some(Case::SuspendStart) {
+            REQUESTS.set(REQUESTS.get() + 1);
+            cx.shell.save_settings = true;
+            cx.settings.game.insert("closing".into(), true.into());
+        }
         if let ShellEvent::Focused(focused) = event {
             TOLD.set(Some(*focused));
         }
@@ -222,6 +227,13 @@ pub(super) fn drive<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 's
             return;
         }
         assert!(!silent(app));
+        event(app, WindowEvent::CloseRequested);
+        assert_eq!(
+            (REQUESTS.get(), CLOSE.get(), events.exiting()),
+            (1, 1, false)
+        );
+        let saved = Settings::load("amper_menu_surface_test").unwrap();
+        assert_eq!(saved.game["closing"], true);
         SAVE.set(true);
         app.suspended(events);
         app.suspended(events);
