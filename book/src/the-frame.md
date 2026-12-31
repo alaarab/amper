@@ -109,7 +109,7 @@ the GPU finishes its warm-up draws. A submission that stalls for more than
 
 With menu-first startup, one deadline runs from stage A until the first scene presents. Only drawable
 time counts. Hiding, minimizing, occluding or suspending the window pauses both
-limits. The shell allows 120 seconds without progress. On FXC, completed
+limits. The shell allows 120 seconds without progress. On FXC and iOS, completed
 initial pipelines and submitted warm-up batches reset that interval.
 
 The hard limit is 240 drawable seconds from stage A. Cold FXC startup on the

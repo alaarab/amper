@@ -17,7 +17,7 @@ use crate::{
     transport::{Channel, Close, MAX_DATAGRAM, Received, Transport},
 };
 use amper_core::{
-    Predicted, Seat, Tick,
+    Predicted, Seat, Tick, Vec2,
     predictor::{MAX_PENDING, Predictor, Reconciled},
     wire::{Bad, BitReader},
 };

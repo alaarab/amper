@@ -337,7 +337,7 @@ fn session() -> Session {
 #[test]
 fn a_client_session_is_small_enough_for_the_stack_of_a_phone() {
     let size = size_of::<ClientSession<World, Fixture>>();
-    assert!(size < 8 * 1024, "ClientSession is {size} bytes");
+    assert!(size < 6 * 1024, "ClientSession is {size} bytes");
 }
 
 #[test]
