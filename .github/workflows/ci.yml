@@ -21,6 +21,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: scripts/audit-public
+      - name: Check the game vocabulary
+        run: |
+          python3 ci/game-names-test.py
+          bash ci/game-names.sh
       - uses: actions/cache@v4
         with:
           path: |

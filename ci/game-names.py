@@ -6,14 +6,15 @@ import subprocess
 from pathlib import Path
 
 source = os.getenv("AMPER_GAME_NAMES")
-if not source:
-    print("Skipping game vocabulary check (AMPER_GAME_NAMES unset)")
-    raise SystemExit(0)
-patterns = [s.strip() for s in Path(source).read_text().splitlines()
-            if s.strip() and not s.lstrip().startswith("#")]
-if not patterns:
-    raise SystemExit("AMPER_GAME_NAMES contains no patterns")
-names = re.compile("|".join(f"(?:{s})" for s in patterns), re.I)
+names = None
+if source:
+    patterns = [s.strip() for s in Path(source).read_text().splitlines()
+                if s.strip() and not s.lstrip().startswith("#")]
+    if not patterns:
+        raise SystemExit("AMPER_GAME_NAMES contains no patterns")
+    names = re.compile("|".join(f"(?:{s})" for s in patterns), re.I)
+else:
+    print("Private names were not checked (AMPER_GAME_NAMES unset).")
 terms = re.compile(
     r"(?<![a-z])(?:moba|heroes|heros?|creeps?|lanes?|towers?|minions?|mana|"
     r"golf|putt(?:s|ing|er)?|holes?|par|tees?|fairways?|decks?|hands?|mulligans?|"
@@ -55,7 +56,11 @@ for path in files:
     if file.is_symlink() or not file.is_file():
         continue
     # Include filenames, even for binary assets.
-    for match in [*names.finditer(path), *terms.finditer(boundary.sub(" ", path))]:
+    path_hits = []
+    if names is not None:
+        path_hits.extend(names.finditer(path))
+    path_hits.extend(terms.finditer(boundary.sub(" ", path)))
+    for match in path_hits:
         word = re.sub("[ _-]", "", match[0].lower())
         if (path, word) not in allowed:
             print(f"{path}:0: {word}: filename")
@@ -68,7 +73,9 @@ for path in files:
             line = raw.decode(errors="replace")
             if not line.strip():
                 continue
-            hits = [m[0] for m in names.finditer(line)]
+            hits = []
+            if names is not None:
+                hits.extend(m[0] for m in names.finditer(line))
             hits.extend(m[0] for m in terms.finditer(boundary.sub(" ", line)))
             for hit in set(hits):
                 word = re.sub("[ _-]", "", hit.lower())

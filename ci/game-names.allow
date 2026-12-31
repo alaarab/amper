@@ -1,12 +1,15 @@
 # Each exception applies only to these tokens in this file.
 # Hand means a joint, input device or ordinary prose. Lane means a stream,
-# test row, timeline track or CI job. Deck is the hardware platform.
-# Hole is a gap in geometry or data. Par is the Rayon prefix.
-# Tower is the HTTP dependency or the editor sample model.
-# Team colour is supplied by the caller. Other entries preserve old
+# test row, timeline track, CI job, audio track, wave lane or sample-game
+# course. Deck is the hardware platform. Hole is a gap in geometry or data.
+# Par is the Rayon prefix. Tower is the HTTP dependency or the editor sample
+# model. Tee is the Unix command. Hero is a CSS section or a variable and model
+# name in a sample. Hammer strikes a gate in the intro sound. Thrust is a
+# spacecraft control in the sample game. Turret is an entity path in a test
+# fixture. Team colour is supplied by the caller. Other entries preserve old
 # spellings in compatibility readers, their tests and migration tables.
 .gitboy.yml hand lane lanes
-CHANGELOG.md hand hands heroes ultimate zclientscreenshots
+CHANGELOG.md hand hands heroes ultimate zclientscreenshots holes lane
 book/src/abilities.md hole teamcolour
 book/src/animated-characters.md hand hands hole
 book/src/animation-events.md hand
@@ -18,7 +21,7 @@ book/src/migrating-57-to-58.md announcer combat creep hero heroes teampalette lo
 book/src/migrating-58-to-59.md deathmarker killsting lasthit locktoken ward muzzle thrust projectiletrail surge hammer
 book/src/prefab-preview.md tower towers
 book/src/status.md hand ultimate zclientscreenshots
-book/src/the-frame.md hand
+book/src/the-frame.md hand hero
 book/src/tree-selection.md tower
 book/src/ui.md hands
 book/src/video-options.md deck
@@ -40,7 +43,7 @@ crates/amper_assets/src/pack/version_tests.rs hand
 crates/amper_assets/src/retarget/profile.rs hand hands
 crates/amper_audio/README.md lanes
 crates/amper_audio/src/bank.rs hands
-crates/amper_audio/src/lib.rs lane lanes
+crates/amper_audio/src/lib.rs lane lanes hand hands
 crates/amper_audio/src/output.rs hand hands lane lanes
 crates/amper_audio/src/web_music.rs lane lanes
 crates/amper_client/examples/net_game/main.rs hand hands
@@ -84,7 +87,7 @@ crates/amper_render/src/lib.rs teamcolour
 crates/amper_render/src/pipeline_stats.rs hands
 crates/amper_render/src/primitives.rs hole holes
 crates/amper_render/tests/d3d12_fxc.rs lane
-crates/amper_render/tests/scene_pixels.rs holes teamcolour
+crates/amper_render/tests/scene_pixels.rs holes teamcolour hole
 crates/amper_render/tests/shader_permutations.rs hole
 crates/amper_tools/src/art/blender.rs hand
 crates/amper_tools/src/art/critique.rs holes
@@ -158,3 +161,55 @@ crates/amper_xr/examples/grab/demo.rs hand
 crates/amper_xr/src/lib.rs hand
 crates/amper_xr/src/native.rs hand hands
 crates/amper_xr/webxr.mjs hand
+
+.github/workflows/ci.yml tee
+book/src/browser.md hands
+book/src/environment.md hand
+book/src/export-android.md hero
+book/src/export-desktop.md hand
+book/src/getting-started.md hand
+book/src/local-games.md lanes lane thrust
+book/src/room-faults.md hand
+book/src/stylised-characters.md hero
+ci/browser/launcher_tests.mjs hand
+ci/game-perf.sh tee
+ci/ios-autofill.sh tee
+ci/ios-sim.sh lane tee
+crates/amper_accounts/src/server.rs hands
+crates/amper_anim/tests/depth.rs hands hand
+crates/amper_anim/tests/figure/mod.rs hand
+crates/amper_assets/src/font.rs hands
+crates/amper_assets/src/io.rs hero
+crates/amper_audio/src/device.rs lane
+crates/amper_audio/src/opus.rs hand
+crates/amper_audio/src/stream.rs hand
+crates/amper_client/examples/tidal_dash.rs lane
+crates/amper_client/src/intro/sting.py hammer
+crates/amper_client/src/render_status.rs hero
+crates/amper_client/src/shell/memory.rs hand
+crates/amper_koob/tests/moments.rs turret
+crates/amper_net/src/transport/native/fetch.rs hands
+crates/amper_platform/src/ios.rs hands
+crates/amper_render/src/compile.rs hands
+crates/amper_render/src/environment.rs hand
+crates/amper_render/src/gi.rs holes
+crates/amper_render/src/gi/voxels.rs holes
+crates/amper_render/src/renderer.rs hand
+crates/amper_render/src/renderer/later.rs hands
+crates/amper_render/src/renderer/scatter.rs hands
+crates/amper_render/src/renderer/world_chunks.rs hands
+crates/amper_render/tests/screen_effects.rs hand
+crates/amper_render/tests/shared_modules.rs hole
+crates/amper_render/tests/world_cull_cpu.rs hand
+crates/amper_ui/src/host_ime.rs hand
+crates/amper_ui/src/tree.rs hands
+crates/amper_update/src/client.rs hand
+crates/amper_update/src/swap.rs hand
+crates/amper_update/src/tests.rs hand hands
+docs/platforms/ios.md hand lane
+scripts/load-peak.sh tee
+scripts/web-launcher.js hand
+site/index.html hero
+site/style.css hero
+vendor/wgpu-hal/src/dx12/adapter.rs lane
+vendor/wgpu-hal/src/lib.rs hand
