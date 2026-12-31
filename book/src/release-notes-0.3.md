@@ -197,6 +197,14 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.38
+
+To upgrade from `v0.3.37`, change all Amper tags to `v0.3.38`, including
+the `wgpu-hal` patch. No API, file format or network protocol changes.
+
+- The intro's logo and its dark background stay until the game's first frame is ready, then
+  leave together. A game that is ready within 2.15 seconds starts as before.
+
 ## 0.3.37
 
 To upgrade from `v0.3.36`, change all Amper tags to `v0.3.37`, including

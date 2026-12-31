@@ -7,6 +7,8 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.38]
+
 ### Fixed
 
 - The intro's logo stays until the game's first frame is ready. It left after 2.4 seconds
