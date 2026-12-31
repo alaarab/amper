@@ -34,7 +34,7 @@ const EAGER_CHECKS: u32 = 120;
 const STALLED_CHECKS: u32 = 8;
 /// Give a new device at least fifteen seconds to start, even if the keeper wakes early.
 const STARTUP: Duration = Duration::from_secs(15);
-/// How long the start waits for a new device to ask for samples, so that the first sounds of a game are not skipped.
+/// How long after the first opening one-shots still wait for the device to ask for samples, instead of being skipped.
 const FIRST_CALLBACK: Duration = Duration::from_millis(250);
 /// The number of the stream that the first attempt opens. If that fails, no stream has it.
 const FIRST: u32 = 1;
@@ -546,7 +546,12 @@ impl Speaker {
 
     /// Whether the first attempt to open the device still goes on, so that sounds can wait for it.
     pub(crate) fn opening(&self) -> bool {
-        self.shared.opening.load(Ordering::SeqCst)
+        self.shared.opening.load(Ordering::SeqCst) && !self.interrupted()
+    }
+
+    /// As if [`Speaker::running`] had seen the first stream.
+    pub(crate) fn saw_first(&self) {
+        self.seen.store(FIRST, Ordering::Relaxed);
     }
 
     /// Lets the first stream play as soon as it opens, without an acknowledgement: the game may be busy loading.
@@ -561,7 +566,8 @@ impl Speaker {
     pub(crate) fn first_missed(&self) -> bool {
         self.interrupted()
             || self.shared.resting.load(Ordering::SeqCst)
-            || (!self.opening() && self.shared.live.load(Ordering::SeqCst) != FIRST)
+            || (!self.shared.opening.load(Ordering::SeqCst)
+                && self.shared.live.load(Ordering::SeqCst) != FIRST)
     }
 
     /// Whether a device plays, and the app is not in the background. Call it once a frame: without frames nobody looks for a missing device. False once for
@@ -636,6 +642,8 @@ impl Speaker {
 
 impl Drop for Speaker {
     fn drop(&mut self) {
+        // The device may still be opening, and would then play what waits for it.
+        self.shared.known.store(0, Ordering::SeqCst);
         self.shared.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = &self.thread {
             thread.unpark();
@@ -883,7 +891,7 @@ mod tests {
     const BANK: &[u8] = br#"{
         "hum":{"files":["hum.wav"],"bus":"ui","loop":true},
         "shot":{"files":["shot.wav"],"bus":"ui","limit":8},
-        "line":{"files":["line.wav"],"bus":"ui"},
+        "line":{"files":["line.wav"],"bus":"ui","limit":2},
         "theme":{"files":["ramp.wav"],"bus":"music","stream":false}
     }"#;
 
@@ -1585,7 +1593,7 @@ mod tests {
         let start = std::time::Instant::now();
         while fake.opens() == 0 || audio.output.as_mut().unwrap().opening() {
             assert!(start.elapsed() < Duration::from_secs(10), "never opened");
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         }
         assert!((0..8).any(|_| fake.hear().unwrap().iter().any(|&s| s > 0.05)));
     }
@@ -1666,6 +1674,64 @@ mod tests {
         frame(&mut audio, 1.0);
         assert_eq!(audio.active_voices(Bus::Master), 0);
         assert_eq!(fake.loud().unwrap(), [0.0; 256]);
+    }
+
+    #[test]
+    fn a_rig_cue_for_a_first_device_that_does_not_open_is_dropped_too() {
+        for opens in [false, true] {
+            let (fake, mut audio) = early("headset");
+            fake.refuse(u32::from(!opens));
+            play(&mut audio, "line", Emit::Rig(crate::RigId(1)));
+            // The update that places it on its rig.
+            let time = crate::FrameTime {
+                now: 0.1,
+                ..Default::default()
+            };
+            audio.update(time, crate::Vec3::ZERO, &[]);
+            assert_eq!(audio.active_voices(Bus::Master), 1);
+            open_first(&mut audio);
+            frame(&mut audio, 0.2);
+            check(&mut audio);
+            frame(&mut audio, 0.3);
+            frame(&mut audio, 0.4);
+            assert!(audio.has_output());
+            assert_eq!(audio.active_voices(Bus::Master), usize::from(opens));
+        }
+    }
+
+    #[test]
+    fn an_early_cue_is_dropped_by_the_background_without_a_frame_there() {
+        let (fake, mut audio) = early("headset");
+        play(&mut audio, "line", Emit::Ui);
+        audio.set_suspended(true);
+        open_first(&mut audio);
+        fake.hear();
+        audio.set_suspended(false);
+        for _ in 0..16 {
+            assert_eq!(fake.hear().unwrap(), [0.0; 256]);
+        }
+    }
+
+    #[test]
+    fn a_first_device_replaced_before_the_game_looked_passes_its_cue_on() {
+        for played in [true, false] {
+            let (fake, mut audio) = early("headset");
+            play(&mut audio, "line", Emit::Ui);
+            open_first(&mut audio);
+            if played {
+                assert!(fake.loud().unwrap()[255] > 0.1);
+            }
+            fake.unplug();
+            fake.plug("speakers", 48_000);
+            check(&mut audio);
+            assert_eq!(fake.opens(), 2);
+            for now in [0.1, 0.2] {
+                frame(&mut audio, now);
+            }
+            assert!(audio.has_output());
+            assert_eq!(audio.active_voices(Bus::Master), usize::from(played));
+            assert_eq!(fake.loud().unwrap()[255] > 0.1, played);
+        }
     }
 
     #[test]

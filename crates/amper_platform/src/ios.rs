@@ -1016,11 +1016,13 @@ static CHOSEN: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
 
 /// Sets the app's audio session category and activates it. Until a game calls this, it has
 /// [`AudioSession::Ambient`]; one that wants [`AudioSession::Playback`] calls it from its init hook.
+/// Waits for the system, and for the default if that is being set.
 #[cfg(target_os = "ios")]
 pub fn set_audio_session(session: AudioSession) -> Result<(), String> {
     let mut chosen = CHOSEN.lock().unwrap_or_else(|error| error.into_inner());
+    activate_audio_session(session)?;
     *chosen = true;
-    activate_audio_session(session)
+    Ok(())
 }
 
 /// Sets the default session, unless the game has chosen one. The client calls this on the thread that opens the

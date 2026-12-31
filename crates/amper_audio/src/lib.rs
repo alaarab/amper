@@ -1017,7 +1017,8 @@ impl Audio {
     }
 
     /// Takes back the one-shots that were to sound on the first device, once that will not happen: they would all
-    /// sound late and at once on the next one.
+    /// sound late and at once on the next one. If the device has played and is gone again before the game looked, this
+    /// is as if it had looked: what sounded has the usual time to go on elsewhere.
     #[cfg(not(target_arch = "wasm32"))]
     fn drop_missed(&mut self) {
         if self.early
@@ -1025,7 +1026,12 @@ impl Audio {
             && output.first_missed()
         {
             self.early = false;
-            self.cut_one_shots(false);
+            if output.ports.played.load(Ordering::Acquire) > 0 {
+                output.saw_first();
+                self.ready = true;
+            } else {
+                self.cut_one_shots(false);
+            }
         }
     }
 
@@ -1595,6 +1601,8 @@ impl Audio {
         looped: Option<bool>,
         window: CueWindow,
     ) -> Option<VoiceHandle> {
+        // Before the device is looked at: it may open in between, and then the cue goes the usual way.
+        let opening = self.opening();
         // A cue played in the gesture that unlocks audio must see the context running. Once it runs, its state
         // is read once a frame, in `begin_frame`.
         #[cfg(target_arch = "wasm32")]
@@ -1608,13 +1616,12 @@ impl Audio {
             self.decode_now(sound);
         }
         self.retire_voices();
-        let opening = self.opening();
         let cue = self.sounds.get_index(sound.0 as usize).map(|(_, cue)| cue);
         if cue.is_none() && self.wants_output {
             return None;
         }
         let looped = looped.unwrap_or_else(|| cue.is_some_and(|cue| cue.looped));
-        let early = !looped && opening;
+        let early = !looped && opening && !self.ready;
         if self.wants_output && (!self.ready || self.suspended) && !looped && !early {
             if self.unlocked {
                 self.stats.dropped_while_suspended += 1;
@@ -1789,10 +1796,6 @@ impl Audio {
             // The frame's update starts a rig cue with the rig's gain and pan. Started here it would begin
             // silent and centred and ramp in, which removes the attack of an impact or a footstep.
         } else if let Some(output) = self.output.as_mut().filter(|_| self.ready || early) {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.early |= early;
-            }
             output.start_at(
                 bus,
                 handle,
@@ -1806,6 +1809,11 @@ impl Audio {
                 cue.last_variant = Some(variant);
                 cue.sequence = cue.sequence.wrapping_add(1);
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // A rig cue too, which waits here for the first frame with the device.
+            self.early |= early;
         }
         if !self.wants_output || self.ready || (early && !unplaced) {
             self.trigger(class.event());
@@ -2134,6 +2142,9 @@ impl Audio {
             if let Some(output) = &mut self.output {
                 output.rest(suspended);
             }
+            // No frame may come before the app is back, and then it is too late for them.
+            #[cfg(not(target_arch = "wasm32"))]
+            self.drop_missed();
         }
     }
 

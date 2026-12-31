@@ -38,7 +38,8 @@ use std::sync::Mutex;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl crate::Audio {
-    /// Whether [`Self::play_stream`] has an output to play on. False until output is enabled, and without a sound
+    /// Whether [`Self::play_stream`] has an output to play on. False until output is enabled and its device has
+    /// opened, which takes until after the game is made on many systems, and without a sound
     /// device: from the frame after the last one is unplugged until one plays again. Browsers do not have this method, because a page cannot tell
     /// whether there is a device: its audio context exists without one.
     pub fn has_output(&self) -> bool {
@@ -56,6 +57,7 @@ impl crate::Audio {
             if interrupted && self.cut_at.is_finite() {
                 self.cut_one_shots(false);
             }
+            self.drop_missed();
         }
     }
 
@@ -753,6 +755,12 @@ pub(crate) mod offline {
         pub(crate) fn expect_first(&mut self) {
             if let Render::Device(speaker) = self.manager.backend_mut() {
                 speaker.expect_first(&self.ports);
+            }
+        }
+
+        pub(crate) fn saw_first(&mut self) {
+            if let Render::Device(speaker) = self.manager.backend_mut() {
+                speaker.saw_first();
             }
         }
 
