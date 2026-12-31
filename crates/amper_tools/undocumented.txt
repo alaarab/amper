@@ -611,7 +611,6 @@ amper_net::server::spectator::SpectatorSource::Live
 amper_net::server::spectator::SpectatorSource::Replica
 amper_net::server::spectator::SpectatorSource::Replica::replica
 amper_net::slots::Assignment::acknowledge
-amper_net::slots::Assignment::sync
 amper_net::slots::Despawn
 amper_net::slots::Despawn::Hidden
 amper_net::slots::Despawn::OutOfRange
