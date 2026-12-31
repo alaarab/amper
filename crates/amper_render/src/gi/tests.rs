@@ -798,7 +798,9 @@ fn gameplay() -> Result<(), amper_client_core::Error> {
         eprintln!("{preset:?} 720p off/on {costs:?} ms");
         if times.is_some() && preset != Preset::Mobile {
             let allowed = match (adapter.get_info().device_type, preset) {
-                (DeviceType::Cpu, _) => 100.,
+                // A shared processor may be half as fast as the day before. The share stays: the
+                // lighting makes the frame 1.8 to 2.9 times as long.
+                (DeviceType::Cpu, _) => costs[0] * 2.5,
                 (_, Preset::Medium) => 4.,
                 _ => 6.,
             };
