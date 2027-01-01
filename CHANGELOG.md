@@ -7,6 +7,10 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- Tests for pictures loaded in strips now check the two-millisecond limit in each simulated frame, even on a busy machine.
+
 ## [0.3.39]
 
 ### Fixed
