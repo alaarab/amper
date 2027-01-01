@@ -196,11 +196,9 @@ impl Swap {
         }
         files.sort_by_key(|file| file.program);
         let removed: BTreeSet<_> = plan.removed.iter().collect();
-        // A case-only rename has no separate removal on a case-insensitive volume.
-        // When the new path is absent but the old one exists, they are distinct.
-        let new_paths: BTreeMap<_, _> = files
+        let new_paths: BTreeMap<_, _> = release
+            .files
             .iter()
-            .filter(|file| !file.replaces)
             .map(|file| (file.path.to_ascii_lowercase(), &file.path))
             .collect();
         let removed_hashes = applied(dir)
@@ -211,8 +209,7 @@ impl Swap {
                     || (new_paths
                         .get(&entry.path.to_ascii_lowercase())
                         .is_some_and(|new| **new != entry.path)
-                        && !is_program(&entry.path)
-                        && dir.join(&entry.path).is_file())
+                        && !is_program(&entry.path))
             })
             .map(|entry| (entry.path, entry.sha256))
             .collect();
@@ -438,8 +435,12 @@ impl Swap {
         sync_dir(dir);
         // Only now: a full disk can stop the lines above at every start, and the game runs
         // meanwhile. A file the player made under a dropped name would be deleted by the next try.
+        let removed: BTreeSet<_> = self.journal.removed.iter().collect();
         for (path, hash) in &self.journal.removed_hashes {
             step()?;
+            if !removed.contains(path) && !separate_names(dir, path, &self.journal.release) {
+                continue;
+            }
             delete_dropped(dir, path, hash);
         }
         step()?;
@@ -1147,6 +1148,26 @@ fn remove(path: &Path) -> io::Result<()> {
         }
         result => result,
     }
+}
+
+// Only after placement can both spellings of a case-only rename be listed.
+fn separate_names(dir: &Path, old: &str, release: &Manifest) -> bool {
+    let renamed = |f: &&FileEntry| f.path.eq_ignore_ascii_case(old);
+    let Some(new) = release.files.iter().find(renamed) else {
+        return false;
+    };
+    let mut parent = dir.to_owned();
+    for (a, b) in old.split('/').zip(new.path.split('/')) {
+        if a != b {
+            let Ok(entries) = fs::read_dir(parent) else {
+                return false;
+            };
+            let names: BTreeSet<_> = entries.flatten().map(|e| e.file_name()).collect();
+            return names.contains(OsStr::new(a)) && names.contains(OsStr::new(b));
+        }
+        parent.push(a);
+    }
+    false
 }
 
 /// A stop before closing the journal can repeat this step. Leave unreadable and changed files alone.

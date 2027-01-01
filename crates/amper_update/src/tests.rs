@@ -2026,3 +2026,26 @@ fn case_change_retires_the_old_copy() {
     let remote = Release::new(&dir.0).manifest().unwrap();
     assert!(crate::plan(&install.0, &remote).unwrap().is_empty());
 }
+
+#[test]
+fn case_change_with_an_existing_destination() {
+    for (original, destination) in [("old", "other"), ("old", "new"), ("edited", "new")] {
+        let (dir, _) = release(&[("Data.json", "old")], "v1");
+        let install = Dir::new();
+        update(&install.0, &dir.0).unwrap();
+        if install.0.join("data.json").exists() {
+            return;
+        }
+        install.write("Data.json", original);
+        install.write("data.json", destination);
+        fs::remove_file(dir.0.join("files/Data.json")).unwrap();
+        republish(&dir, &[("data.json", "new")], "v2");
+        update(&install.0, &dir.0).unwrap();
+        assert_eq!(install.read("data.json"), "new");
+        if original == "edited" {
+            assert_eq!(install.read("Data.json"), original);
+        } else {
+            assert!(!install.0.join("Data.json").exists());
+        }
+    }
+}
