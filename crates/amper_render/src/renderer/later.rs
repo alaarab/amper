@@ -610,6 +610,88 @@ mod gpu_tests {
         Ok(())
     }
 
+    /// Acts as a browser whose driver is still compiling until the value is dropped.
+    struct SlowBrowser;
+
+    impl SlowBrowser {
+        fn new() -> Self {
+            crate::pipeline_stats::PRETEND_BROWSER.set(true);
+            Self::compiling(usize::MAX);
+            Self
+        }
+
+        /// Lets this many of the next polls find their pipeline unfinished.
+        fn compiling(polls: usize) {
+            crate::pipeline_stats::PRETEND_COMPILING.set(polls);
+        }
+    }
+
+    impl Drop for SlowBrowser {
+        fn drop(&mut self) {
+            crate::pipeline_stats::PRETEND_BROWSER.set(false);
+            Self::compiling(0);
+        }
+    }
+
+    /// A renderer that creates everything at startup, for one material with two pipelines.
+    fn eager(gpu: &GpuCx<'_>, second_fragment: &'static str) -> Result<Renderer, Error> {
+        let mut setup = RenderSetup {
+            preset: Preset::Medium,
+            ..Default::default()
+        };
+        setup.pipelines_on_demand(false);
+        setup.register_model(MODELS[0], crate::primitives::plane());
+        let mut material = crate::primitives::unlit_material([0.5, 0., 0.]);
+        let mut second = material.passes[0].clone();
+        second.cull = Some(Face::Back);
+        second.fragment = Some(second_fragment);
+        material.passes.push(second);
+        setup.set_material_module(MODELS[0], material);
+        Renderer::new(gpu, TextureFormat::Rgba8Unorm, Preset::Medium, &setup)
+    }
+
+    #[test]
+    fn eager_browser_materials_show_stock_until_every_pipeline_is_ready() -> Result<(), Error> {
+        let (device, queue) = shared_texture_tests::device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let _browser = SlowBrowser::new();
+        let mut renderer = eager(&gpu, "primitive_unlit")?;
+        assert_eq!(renderer.startup_materials.len(), 2, "both are started");
+        for _ in 0..3 {
+            renderer.resolve_materials(&gpu);
+            assert!(!has_own_material(&renderer, MODELS[0]), "stock is shown");
+        }
+        // The first is still compiling when the second is ready.
+        SlowBrowser::compiling(1);
+        renderer.resolve_materials(&gpu);
+        assert!(!has_own_material(&renderer, MODELS[0]), "one is missing");
+        let waiting = &renderer.pending_programs[0].program.pipelines;
+        assert!(waiting[1].gpu.is_ready(), "no pipeline waits for another");
+
+        renderer.resolve_materials(&gpu);
+        assert!(has_own_material(&renderer, MODELS[0]));
+        assert!(renderer.pending_programs.is_empty());
+        let program = renderer.custom[&MODELS[0].0].program.unwrap();
+        let pipelines = &renderer.programs[program].pipelines;
+        assert!(pipelines.iter().all(|pipeline| pipeline.gpu.is_ready()));
+        assert!(draw(&mut renderer, &gpu, MODELS[0])? > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn eager_browser_materials_keep_stock_when_one_pipeline_is_rejected() -> Result<(), Error> {
+        let (device, queue) = shared_texture_tests::device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let _browser = SlowBrowser::new();
+        let mut renderer = eager(&gpu, "missing_fragment")?;
+        SlowBrowser::compiling(0);
+        renderer.resolve_materials(&gpu);
+        assert!(renderer.pending_programs.is_empty());
+        assert!(!has_own_material(&renderer, MODELS[0]));
+        assert!(draw(&mut renderer, &gpu, MODELS[0])? > 0);
+        Ok(())
+    }
+
     #[test]
     fn naming_the_first_models_is_enough_for_a_warm_up() -> Result<(), Error> {
         let (device, queue) = shared_texture_tests::device()?;

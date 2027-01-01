@@ -482,6 +482,8 @@ pub struct Renderer {
     startup_materials: VecDeque<LazyPipeline>,
     /// Material pipelines wait for a draw or for background preparation.
     on_demand: bool,
+    /// Every material pipeline starts with the renderer, and a browser compiles each by itself.
+    eager_jobs: bool,
     /// Draws name their first instance and share one instance buffer binding. OpenGL has no
     /// first instance: there each draw binds the buffer at its own offset.
     first_instance: bool,
@@ -1447,7 +1449,9 @@ impl Renderer {
         let mut cache = ProgramCache::default();
         cache.batched = warmup == Warmup::Batched && warmup_started.is_some();
         cache.defer = on_demand || cache.batched;
-        cache.check_on_use = check_materials_on_use(on_demand, device.adapter_info().backend);
+        // A browser answers for each pipeline later, so it gets each as a job of its own.
+        let eager_jobs = !on_demand && crate::compile::browser_webgpu(device);
+        cache.check_on_use = on_demand || eager_jobs;
         // Handing a browser every material's source at once takes it seconds.
         cache.shaders_on_use = cfg!(target_arch = "wasm32") && on_demand;
         if let Some(ahead) = setup
@@ -1803,6 +1807,14 @@ impl Renderer {
         }
         drop(static_uploads);
         let pending_programs = std::mem::take(&mut cache.pending);
+        // Start them all now. The loading screen waits for them, and stock is shown until then.
+        let eager_materials: VecDeque<_> = pending_programs
+            .iter()
+            .filter(|_| eager_jobs)
+            .flat_map(|pending| &pending.program.pipelines)
+            .map(|pipeline| pipeline.gpu.clone())
+            .filter(|pipeline| !pipeline.poll())
+            .collect();
         let fallback_programs = std::mem::take(&mut cache.fallbacks);
         let material_errors = std::mem::take(&mut cache.errors);
         drop(cache);
@@ -1918,7 +1930,7 @@ impl Renderer {
                 .map(|pipeline| pipeline.gpu.clone())
                 .collect()
             } else {
-                Default::default()
+                eager_materials
             },
             #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
             live_textures,
@@ -1926,7 +1938,8 @@ impl Renderer {
             live_shaders,
             on_demand,
             first_instance: device.adapter_info().backend != Backend::Gl,
-            compiles_aside: on_demand && Compile::supported(device),
+            eager_jobs,
+            compiles_aside: Compile::supported(device),
             deferred_materials: VecDeque::new(),
             compiling_material: None,
             deferred_generation: None,
@@ -3074,13 +3087,19 @@ impl Renderer {
             };
             let mut changed = BTreeSet::new();
             // The browser compiles variants after this check, so keep stock for one it rejects.
-            let keep_stock = gpu.device.adapter_info().backend == Backend::BrowserWebGpu;
+            let keep_stock = crate::compile::browser_webgpu(gpu.device);
             for mut pending in std::mem::take(&mut self.pending_programs) {
                 if !chosen.contains(&pending.index) {
                     self.pending_programs.push(pending);
                     continue;
                 }
-                pending.prepare(gpu, &self.format);
+                if self.eager_jobs && !pending.compiled() {
+                    self.pending_programs.push(pending);
+                    continue;
+                }
+                if !(self.eager_jobs && pending.failed()) {
+                    pending.prepare(gpu, &self.format);
+                }
                 match pending
                     .check
                     .get_mut()
@@ -3099,7 +3118,7 @@ impl Renderer {
                     Poll::Ready(None) if pending.failed() => self.material_errors.report(
                         &pending.label,
                         format_args!(
-                            "material {} ({:?}): shares a rejected shader, keeping stock material",
+                            "material {} ({:?}): a shared shader or a pipeline was rejected, keeping stock material",
                             pending.label, self.format.preset
                         ),
                     ),
@@ -11597,14 +11616,4 @@ fn pack_programs_cover_stock_emissive_and_custom_without_duplicates() {
         (0..13).collect()
     );
     assert_eq!(select(&[ModelId(5)]), (0..6).collect());
-}
-
-fn check_materials_on_use(on_demand: bool, backend: Backend) -> bool {
-    on_demand || backend == Backend::BrowserWebGpu
-}
-
-#[test]
-fn eager_webgpu_materials_keep_their_own_validation_jobs() {
-    assert!(check_materials_on_use(false, Backend::BrowserWebGpu));
-    assert!(!check_materials_on_use(false, Backend::Vulkan));
 }

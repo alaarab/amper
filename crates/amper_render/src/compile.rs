@@ -135,6 +135,15 @@ pub fn rejected() -> Option<String> {
         .pop()
 }
 
+/// Whether `device` is a browser's WebGPU. It answers every check later, never at once.
+pub(crate) fn browser_webgpu(device: &Device) -> bool {
+    #[cfg(test)]
+    if crate::pipeline_stats::PRETEND_BROWSER.get() {
+        return true;
+    }
+    device.adapter_info().backend == wgpu::Backend::BrowserWebGpu
+}
+
 /// One pipeline that compiles while frames go on.
 #[derive(Default)]
 pub(crate) struct Compile {
