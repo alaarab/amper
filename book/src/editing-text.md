@@ -34,6 +34,9 @@
    such as a PIN. On iOS a username field and a password field on the same
    screen form one sign-in form, so AutoFill fills both at once. A field that
    appears while the other one is edited joins the form.
+   In a browser, ending editing or closing the form clears the hidden input.
+   A temporary change of browser focus still allows a password manager to fill the field.
+   Clear the model separately with `reset_text` when the form no longer needs the value.
    Returning to a masked field keeps its text. The first key inserts at the
    caret or replaces just the selection.
    On iPhone and iPad, a `"new_password"` field stops being edited when the game goes to

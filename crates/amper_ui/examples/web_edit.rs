@@ -23,6 +23,78 @@ mod browser {
             0,
         ))
         .unwrap();
+        if case == "password" {
+            let slot = ui.model().declare("entry", Kind::Text);
+            let form = br#"{"screen":"form","layer":"menu","root":{"text_input":{
+                "id":"field","bind":"entry","password":true,"style":{"size":[300,50]}
+            }}}"#;
+            let screen = ui
+                .load_screen(&DataPath::from_bytes("form.json", &form[..], 0))
+                .unwrap();
+            ui.push(screen);
+            ui.layout([800, 600]);
+            let node = ui.node(screen, "field").unwrap();
+            ui.focus(node);
+            ime.sync(&mut ui, &mut input)?;
+            let field = ime.element().clone();
+            let control: web_sys::HtmlElement = document.create_element("button")?.dyn_into()?;
+            control.set_attribute("data-amper-control", "true")?;
+            document.body().unwrap().append_child(&control)?;
+            // A temporary loss of DOM focus must allow a fill to reach the live field.
+            control.focus()?;
+            field.set_value("sample");
+            field.dispatch_event(&Event::new("input")?)?;
+            ime.sync(&mut ui, &mut input)?;
+            if field.type_() != "password"
+                || field.value() != "sample"
+                || ui.model().text(slot) != Some("sample")
+            {
+                return Err("a fill was lost while the field was active".into());
+            }
+            ui.pop(amper_ui::LayerName::Menu);
+            ime.sync(&mut ui, &mut input)?;
+            if !field.value().is_empty()
+                || document.active_element().as_ref() != Some(control.as_ref())
+            {
+                return Err("closing the form retained its value or stole focus".into());
+            }
+            control.remove();
+            ui.push(screen);
+            ui.layout([800, 600]);
+            ui.focus(node);
+            ime.sync(&mut ui, &mut input)?;
+            if field.value() != "sample" {
+                return Err("clearing the browser input changed the model".into());
+            }
+            ime.discard_edits();
+            if !field.value().is_empty() {
+                return Err("the covered field retained the value".into());
+            }
+            ime.sync(&mut ui, &mut input)?;
+            if field.value() != "sample" {
+                return Err("uncovering the field lost its value".into());
+            }
+            ui.end_editing();
+            ime.sync(&mut ui, &mut input)?;
+            if !field.value().is_empty() {
+                return Err("ending editing retained the value".into());
+            }
+            ui.focus(node);
+            ime.sync(&mut ui, &mut input)?;
+            field.dispatch_event(&Event::new("compositionstart")?)?;
+            ui.model().reset_text(slot, "");
+            ui.layout([800, 600]);
+            ime.sync(&mut ui, &mut input)?;
+            if !field.value().is_empty() {
+                return Err("a form reset retained the value during composition".into());
+            }
+            field.set_value("sample");
+            drop(ime);
+            if !field.value().is_empty() {
+                return Err("the detached input retained the value".into());
+            }
+            return Ok(());
+        }
         if matches!(case, "click" | "composition" | "change") {
             use amper_ui::MenuActions;
             use glam::Vec2;

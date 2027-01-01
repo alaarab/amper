@@ -10,6 +10,7 @@ change a JSON key.
 ### Fixed
 
 - Tests for pictures loaded in strips now check the two-millisecond limit in each simulated frame, even on a busy machine.
+- Closing a text field clears its hidden browser input even when another control has focus.
 
 ## [0.3.39]
 

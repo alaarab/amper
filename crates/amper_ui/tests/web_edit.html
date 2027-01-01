@@ -6,7 +6,7 @@
   import init, { check_edit } from "./web_edit.js";
   await init();
   const results = document.querySelector("#results");
-  for (const name of ["insert", "replace", "queued", "space", "separator", "breaks", "click", "composition", "change"]) {
+  for (const name of ["insert", "replace", "queued", "space", "separator", "breaks", "click", "composition", "change", "password"]) {
     try {
       check_edit(name);
       results.textContent += name + " PASS\n";
