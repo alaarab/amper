@@ -197,6 +197,28 @@ and adding one `[patch.crates-io]` line for `wgpu-hal` to the root `Cargo.toml` 
   `AccessibilitySettings::screen_shake` is now a `ScreenShake` instead of an `f32`: use
   `f32::from(level)` for the old strength. Saved numbers load as the nearest level.
 
+## 0.3.40
+
+To upgrade from `v0.3.39`, change all Amper tags to `v0.3.40`, including
+the `wgpu-hal` patch. No file format or network protocol changes.
+
+This version repairs faults in starting, suspending and settings:
+
+- A browser game that fell back to WebGL2 stays there when the page recovers by itself.
+- A game hears when the renderer cannot start, and when the player closes the window before it
+  has started.
+- Suspending a browser game before its first frame, the first frame after a resume and the
+  presentation mode of a new surface are right.
+- On a desktop or phone whose file system has locks, an automatic quality change keeps what
+  another copy of the game saves at the same time. A save waits up to two seconds for a copy
+  that is writing.
+- Touch controls that are installed again do not hold an old finger, and a sound on a rig that
+  waited for the sound device starts at the right volume and side if the rig is there.
+- The renderer forgets static worlds that are dropped.
+
+A game that vetoes a close while the renderer starts keeps its window, but cannot draw a
+question until the start is over.
+
 ## 0.3.39
 
 To upgrade from `v0.3.38`, change all Amper tags to `v0.3.39`, including
