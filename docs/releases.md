@@ -9,20 +9,56 @@ Use `gh issue list` for planning. Replace `DATE` below with the active release d
    `gh pr create --base release/DATE --fill`. Review the quick GitHub Actions
    checks on your pull request.
 3. After integration the lead runs `gh pr create --base engine --head release/DATE --fill`.
-   Require both Actions and the **gitboy/heavy** commit status on the latest
-   release head before merging. Check with `gh pr checks`. A successful trigger
-   alone does not establish a passing status. Recheck after every change.
-4. After merging, fetch `engine`, verify the resulting commit and its checks,
-   and run the pre-tag checks below. Then the owner runs
-   `gh workflow run release.yml --ref engine -f version=X.Y.Z`. The Release
-   workflow checks that `[workspace.package] version` is X.Y.Z, that CHANGELOG.md
-   has a `## [X.Y.Z]` section and that the tag is new, and it requires a passing
-   CI run and a **gitboy/heavy** success on the `engine` head. It then makes the
-   annotated tag `vX.Y.Z` on that commit and runs the equivalent of
-   `gh release create vX.Y.Z --verify-tag` with the changelog section as notes.
+   Require all five Actions checks on the latest release head before merging.
+   Check with `gh pr checks`. Recheck after every change.
+4. After merging, fetch `engine` and wait for the CI run on the resulting commit.
+   Then run the [full gate](#full-pre-tag-gate) and the performance checks below on
+   exactly that commit, and [tag it by hand](#tag-by-hand). Merge nothing into
+   `engine` in between.
    Games pin the tag: `git = "https://github.com/alaarab/amper", tag = "vX.Y.Z"`.
 
+## Tag by hand
+
+The heavy pipeline has had no home since 25 December 2026, when its gitboy mirror
+was retired. Until it has one again:
+
+* No commit gets a **gitboy/heavy** status. The `Heavy CI` workflow still ends
+  green, but its log says `gitboy heavy CI not configured`: it tested nothing.
+* The Release workflow (`release.yml`) requires that status, so it refuses every
+  commit. Never set the status by hand to get past it.
+
+The owner or the release lead checks what the workflow would check, then makes the
+same tag and release:
+
+1. `[workspace.package] version` is X.Y.Z, CHANGELOG.md has a `## [X.Y.Z]` section
+   and the tag is new.
+2. The CI run on the commit is green, and so is every step of the full gate that
+   the host can run.
+3. With the commit in `SHA` and the changelog section in `notes.md`:
+
+   ```sh
+   tag=$(gh api repos/alaarab/amper/git/tags -f tag=vX.Y.Z -f message="Amper X.Y.Z" \
+     -f object="$SHA" -f type=commit --jq .sha)
+   gh api repos/alaarab/amper/git/refs -f ref=refs/tags/vX.Y.Z -f sha="$tag" --silent
+   gh release create vX.Y.Z --repo alaarab/amper --verify-tag --title "Amper X.Y.Z" \
+     --notes-file notes.md
+   ```
+
+Keep a record of each step that did not run, and why. A skipped step is not a pass.
+
+On a Linux host without Windows, the gate's `gpu`, `dxc` and `fxc` steps exit 77,
+which means skipped, and the gate itself exits 1. They cover Direct3D 12 on a real
+graphics card and Microsoft's shader compiler. Someone must then start a game built
+on the tag on Windows with a real card before that game ships.
+
+| Version | Not checked before the tag |
+| --- | --- |
+| 0.3.40 | Direct3D 12 on a real card, FXC and DXC shader compiles, performance against 0.3.39. `deny` reported RUSTSEC-2026-0752 (zbus), which 0.3.39 has too. |
+
 ## Heavy CI setup
+
+This is how the heavy pipeline is set up when it has a home. It is not connected now,
+see [Tag by hand](#tag-by-hand).
 
 * Create a gitboy pull mirror named `alaarab/amper` from the GitHub repository.
   Enable push-triggered mirror sync. Restrict runner access and pipeline creation

@@ -43,11 +43,10 @@ Read the [code of conduct](CODE_OF_CONDUCT.md). Use the
 
 GitHub Actions runs quick checks on pushes and PRs. The lead opens the
 release PR with `gh pr create --base engine --head BRANCH`. The default
-branch is `engine`. Require the **gitboy/heavy** status and passing Actions
-on the release head before merging. The owner then runs the Release
-workflow (`gh workflow run release.yml --ref engine -f version=X.Y.Z`), which
-tags `vX.Y.Z` on the verified `engine` commit and publishes its changelog section.
-See the [release guide](docs/releases.md) for commands and runner setup.
+branch is `engine`. Require passing Actions on the release head before merging,
+then run the full gate on the merged commit. The Release workflow (`release.yml`)
+needs a **gitboy/heavy** status that no commit gets at present, so `vX.Y.Z` is
+[tagged by hand](docs/releases.md#tag-by-hand) with its changelog section.
 
 For browser changes, install the target with
 `rustup target add wasm32-unknown-unknown`. Build both backends with

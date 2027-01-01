@@ -9,7 +9,8 @@ Start a feature branch from the active `release/<date>` branch. Run
 crates and callers, and Clippy. Update the book and add regression tests.
 Use `gh pr create --base release/<date>` with the actual branch name.
 The lead opens the release PR into `engine`, the default branch. Check
-GitHub Actions and the required `gitboy/heavy` status before release.
+GitHub Actions and run the full gate before release. No commit gets a
+`gitboy/heavy` status at present, see `docs/releases.md`.
 
 Describe Amper on its own terms. Never name another engine. Keep private
 project names, host details, local paths, credentials and review evidence
