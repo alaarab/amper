@@ -4,7 +4,8 @@ GitHub Actions checks every PR and every push to `engine` on Ubuntu with the rep
 toolchain. Mesa supplies software Vulkan. Two more jobs lint the phone code,
 see [Phones](#phones). The heavy pipeline covers pinned
 rendering checks, the full gate, Windows hardware, a macOS client build, browser backends, FXC
-and a downstream build. See [Heavy CI setup](releases.md#heavy-ci-setup).
+and a downstream build. It is not connected at present, so the lead runs its full gate by hand
+before a tag. See [Tag by hand](releases.md#tag-by-hand) and [Heavy CI setup](releases.md#heavy-ci-setup).
 The following sections also document standalone diagnostics.
 
 Actions also runs the `amper_core` tests as a release `wasm32-wasip1` module in Node with `.cargo/simd.toml`, the
