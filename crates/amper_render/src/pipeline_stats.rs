@@ -422,8 +422,6 @@ pub(crate) fn keeping_shaders<T>(shaders: &mut Shaders, create: impl FnOnce() ->
 thread_local! {
     /// How many of the next [`without_waiting`] calls report a driver that is still compiling.
     pub(crate) static PRETEND_COMPILING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Makes [`browser_webgpu`](crate::compile::browser_webgpu) true for any device.
-    pub(crate) static PRETEND_BROWSER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {

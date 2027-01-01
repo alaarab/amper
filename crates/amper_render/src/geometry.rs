@@ -2477,17 +2477,6 @@ impl PendingProgram {
         }
     }
 
-    /// Starts every main-view pipeline of the program, or takes those the driver has finished.
-    /// True once each is ready or rejected.
-    pub fn compiled(&self) -> bool {
-        let mut done = true;
-        // Poll each: stopping at the first unfinished one would leave the others unstarted.
-        for pipeline in &self.program.pipelines {
-            done &= pipeline.gpu.poll();
-        }
-        done
-    }
-
     /// Whether the device rejected a pipeline of the program, or its shader for a program that
     /// was prepared before.
     pub fn failed(&self) -> bool {
@@ -2823,7 +2812,9 @@ impl Program {
             let on_use = cache.check_on_use;
             // The browser would compile every variant before the first frame. Each has its own
             // check there, from its first use.
-            let debug = !cache.batched && !on_use && !crate::compile::browser_webgpu(device);
+            let debug = !cache.batched
+                && !on_use
+                && device.adapter_info().backend != Backend::BrowserWebGpu;
             let result = Self::build(gpu, layouts, format, module, extra, cache, debug, on_use);
             if debug && let Ok(program) = &result {
                 program.validate_variants(gpu, format);
@@ -2831,7 +2822,7 @@ impl Program {
             result
         });
         // Keep stock bound until the batch has checked both the module and its pipelines.
-        let status = if cache.batched || crate::compile::browser_webgpu(device) {
+        let status = if cache.batched {
             Poll::Pending
         } else {
             check.as_mut().poll(&mut Context::from_waker(Waker::noop()))
