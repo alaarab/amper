@@ -3177,6 +3177,17 @@ impl Ui {
         self.actions.append(&mut self.host_actions);
     }
 
+    /// Measure the distinct glyph tiles requested by the frames composed in `draw`.
+    /// Includes failed placements and cached runs, excluding speculative ASCII warming.
+    /// The closure operates on this UI, so layout and scale changes persist.
+    #[doc(hidden)]
+    #[cfg(feature = "dev")]
+    pub fn measure_glyph_pages(&mut self, draw: impl FnOnce(&mut Self)) -> crate::GlyphReport {
+        self.text.start_report();
+        draw(self);
+        self.text.finish_report()
+    }
+
     /// Measurement plumbing for headless tests, returning glyph then image usage after upload.
     #[doc(hidden)]
     #[cfg(feature = "dev")]
@@ -3862,6 +3873,7 @@ impl Ui {
         }
         #[cfg(feature = "dev")]
         self.paint_dev();
+        self.text.finish_faces(&mut self.paint);
         self.ui_range = self.world_range.end..self.paint.instances.len() as u32;
         self.world_range.end = self
             .world
@@ -8187,6 +8199,40 @@ mod skin_tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "dev")]
+    #[test]
+    fn glyph_report_uses_shaping_effects_cached_runs_and_actual_scale_changes() {
+        let (mut ui, _) = fixture(
+            r#"{"box":{"children":[
+            {"text":{"text":"1","style":{"font":"display","font_size":40}}},
+            {"text":{"text":"1","style":{"font":"display","font_size":40,"features":{"tnum":1},
+              "text_glow":{"colour":[1,0,0],"radius":5},"text_outline":{"colour":[1,0,0]}}}},
+            {"text":{"text":"ب","style":{"font":"body","font_size":40}}}
+        ]}}"#,
+        );
+        frame(&mut ui, 0.);
+        let report = ui.measure_glyph_pages(|ui| {
+            frame(ui, 1.);
+            frame(ui, 2.);
+            ui.set_scale(1.5);
+            frame(ui, 3.);
+        });
+        assert_eq!(report.pages, 1, "{report}");
+        assert_eq!(report.oversized, 0);
+        assert_eq!(report.fonts.len(), 4, "{report}");
+        for size in [40, 60] {
+            let mut tiles: Vec<_> = report
+                .fonts
+                .iter()
+                .filter(|row| row.size == size)
+                .map(|row| row.tiles)
+                .collect();
+            tiles.sort_unstable();
+            assert_eq!(tiles, [1, 3], "{report}");
+        }
+        assert_eq!(ui.measure_glyph_pages(|_| {}).pages, 0);
     }
 
     #[test]

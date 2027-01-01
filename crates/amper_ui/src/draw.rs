@@ -251,6 +251,11 @@ impl Instance {
         .intersect(rect(self.clip))
     }
 
+    pub(crate) fn place_glyph(&mut self, layer: u32, region: Blit) {
+        self.parameters[1] = layer as f32;
+        self.uv = region.uv(GLYPH_SIDE);
+    }
+
     pub(crate) fn glyph_planes(&mut self, channels: u8, stride: f32, range: f32) {
         self.parameters = [
             if channels == 3 { 8. } else { 9. },

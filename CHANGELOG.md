@@ -11,6 +11,11 @@ change a JSON key.
 
 - Tests for pictures loaded in strips now check the two-millisecond limit in each simulated frame, even on a busy machine.
 - Closing a text field clears its hidden browser input even when another control has focus.
+- Letters stay visible when the font cache fills. They may look softer until space opens up.
+
+### Added
+
+- Game authors can measure how much space fonts and text effects need across several screens.
 
 ## [0.3.39]
 

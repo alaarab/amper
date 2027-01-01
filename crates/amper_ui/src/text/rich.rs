@@ -368,13 +368,14 @@ impl Text {
                         [1.; 4],
                         paint,
                     );
-                } else if let Some(tile) = self.tile(g.key) {
+                } else {
+                    let tile = self.tile(g.key);
                     let colour = ink.colour.unwrap_or(if ink.url.is_some() {
                         [0.4, 0.8, 1., 1.]
                     } else {
                         [1.; 4]
                     });
-                    draw_tile(paint, tile, shift + g.at, 1., colour, false);
+                    self.draw_face(paint, g.key, tile, shift + g.at, 1., colour);
                 }
             }
             paint.clip = original;

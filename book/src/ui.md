@@ -55,10 +55,17 @@ Glow radius and shadow softness each take 0 to 16 reference pixels. A radius of 
 Omit `softness` or set it to zero for a hard shadow.
 An outline adds eight quads per visible glyph. All eight share the same glyph tile.
 An unchanged run keeps its tiles across frames. Drawing it keeps their atlas pages in use.
-When a letter finds no room, the next three frames each empty one page before drawing, stopping as soon as all
-letters fit. If letters are still missing, the space needed by distinct visible glyphs determines when to try
+When the cache fills, visible letters that do not fit share one extra page of masks. They keep their size and
+position. Colour letters on this page use the text colour, and letters may look softer if the masks need to
+shrink. This page gets pixels only when needed. The next three frames each empty one cache page before drawing,
+stopping as soon as all letters fit. If the cache is still full, the space needed by distinct visible glyphs determines when to try
 again. When they look likely to fit, rounds start 16 frames apart. The gap doubles after each unsuccessful retry
 up to 256 frames. Larger sets wait the full 256 frames. Once all letters fit, the gap resets to 16 frames.
+
+With the `dev` feature, wrap a sequence of frames in `ui.measure_glyph_pages(|ui| { ... })`. Print the returned
+report to see how many shared pages the distinct tiles would need together, including effects and gaps around
+tiles. It lists each font, weight and pixel size separately. The rows share space, so their page counts need
+not add up to the total. The number page and tiles too large for any page are listed separately.
 
 ## Loading a screen
 
