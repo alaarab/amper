@@ -614,8 +614,8 @@ cx.ui.register_image_on_demand("menu/sky", image)?;
 ```
 
 - The source supplies the picture in strips of rows, here 64, from the top. The engine reads one strip or more in a
-  frame and stops after 2 ms or 1 MiB, so a large picture does not hold up a frame. Keep the work for one strip under a
-  millisecond, for example by storing each strip as a file of its own. `OnDemandImage::new` takes a source that returns
+  frame and stops after 2 ms of elapsed time or 1 MiB, whichever comes first. Keep the work for one strip under
+  a millisecond, for example by storing each strip as a file of its own. `OnDemandImage::new` takes a source that returns
   the whole picture at once.
 - A source may return `None` while a download is under way. The engine asks again in a later frame.
 - The preview is a small copy that stays in memory. It is drawn, stretched, until the picture is there. Without one, the
