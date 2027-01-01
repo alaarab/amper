@@ -1394,6 +1394,15 @@ impl Renderer {
         fallback.sh[0] = Vec3::from_array(setup.lighting.ambient);
         let lighting = setup.frame_inputs.lighting.unwrap_or(fallback);
         let workers = crate::pipeline_stats::pipeline_threads(device);
+        // Behind a menu two cores stay free from the start, not only for the later programs.
+        #[cfg(not(target_arch = "wasm32"))]
+        let builders = if warmup == Warmup::Batched {
+            crate::pipeline_stats::warmup_threads(device)
+        } else {
+            workers
+        };
+        #[cfg(target_arch = "wasm32")]
+        let builders = workers;
         let layouts = Layouts::new(device, texture_palette);
         let game_size = setup.game_uniform_size;
         if game_size == 0
@@ -1566,7 +1575,7 @@ impl Renderer {
                 )
             })
         };
-        let ssao = (workers < 2).then(build_ssao).flatten();
+        let ssao = (builders < 2).then(build_ssao).flatten();
         // Pipeline preparation and final assembly must see the same revision.
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
         let published: BTreeMap<_, _> = setup
@@ -1631,18 +1640,26 @@ impl Renderer {
             Ok((depth_copy, bloom, post, multiply, scene_multiply))
         };
         #[cfg(not(target_arch = "wasm32"))]
+        let urgent = crate::urgency::is_waited_for();
+        #[cfg(not(target_arch = "wasm32"))]
         let ahead = std::thread::scope(|scope| {
-            let effects = (workers > 1).then(|| {
+            // Behind a menu this thread counts among the builders, and two are left beside it.
+            let least = if warmup == Warmup::Batched { 3 } else { 2 };
+            let effects = (builders >= least).then(|| {
                 // A system that refuses the thread leaves its part to this one, below.
                 std::thread::Builder::new()
                     .name("effect pipelines".into())
                     .spawn_scoped(scope, || {
                         amper_client_core::heap_scope!(Render);
+                        if urgent {
+                            crate::urgency::player_waits();
+                        }
                         (build_ssao(), build_effects())
                     })
                     .inspect_err(|error| log::warn!("could not start a pipeline thread: {error}"))
                     .ok()
             });
+            let effects = effects.flatten();
             // Stock passes can be planned individually. Game materials
             // need validation scopes around a whole program below.
             cache.precompile(
@@ -1653,9 +1670,13 @@ impl Renderer {
                     .iter()
                     .chain(&styled_modules)
                     .map(|module| (module, 0)),
-                workers,
+                if effects.is_some() && warmup == Warmup::Batched {
+                    builders - 1
+                } else {
+                    builders
+                },
             );
-            effects.flatten().map(|effects| {
+            effects.map(|effects| {
                 effects
                     .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
@@ -1751,7 +1772,7 @@ impl Renderer {
                 });
             }
         }
-        cache.build_materials(gpu, &layouts, &format, &mut programs, &jobs, workers)?;
+        cache.build_materials(gpu, &layouts, &format, &mut programs, &jobs, builders)?;
         drop(jobs);
         let mut models = BTreeMap::new();
         for (id, model) in &setup.models {
@@ -1801,7 +1822,7 @@ impl Renderer {
         });
         #[cfg(not(target_arch = "wasm32"))]
         let (ssao, effects) = ahead.unwrap_or_else(|| {
-            let ssao = if workers < 2 { ssao } else { build_ssao() };
+            let ssao = if builders < 2 { ssao } else { build_ssao() };
             (ssao, build_effects())
         });
         #[cfg(target_arch = "wasm32")]

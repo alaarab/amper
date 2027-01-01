@@ -7,12 +7,20 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.39]
+
 ### Fixed
 
 - The start of a game does not wait for the sound device, which can take seconds on a phone.
   The device opens beside the first picture. On iOS the audio session is set there too.
 - What a game plays while its first device opens is kept. A one-shot sounds as soon as the device
   is open, and music and loops start then. If the device does not open, the one-shot is dropped.
+- On iPhone and Mac the first scene behind a menu (`InitCx::menu_first`) is ready about as soon as
+  without the menu. The threads that build it had a lower priority than the main thread, and on a
+  busy machine took two to three times as long. On a Mac a start without the menu builds with
+  that priority too.
+- Behind a menu, a game that does not ask for a pipeline warm-up also leaves two cores to the
+  menu and audio while its first pipelines build.
 
 ### Added
 
@@ -21,6 +29,8 @@ change a JSON key.
 - `amper_platform::ios::default_audio_session` sets the default session unless the game has
   chosen one with `set_audio_session`.
 - The startup mark `amper:audio-plays`.
+- `amper_render::urgency::player_waits` marks a thread as doing work the player waits for, and
+  `is_waited_for` tells whether it is.
 
 ## [0.3.38]
 
