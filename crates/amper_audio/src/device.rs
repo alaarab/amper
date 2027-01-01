@@ -1695,7 +1695,12 @@ mod tests {
                 now: 0.1,
                 ..Default::default()
             };
-            audio.update(time, crate::Vec3::ZERO, &[]);
+            audio.update_spatial(
+                time,
+                crate::Vec3::ZERO.into(),
+                &crate::mix_tests::RigAt(crate::Vec3::ZERO),
+                &[],
+            );
             assert_eq!(audio.active_voices(Bus::Master), 1);
             open_first(&mut audio);
             frame(&mut audio, 0.2);
@@ -1732,7 +1737,12 @@ mod tests {
                 now: 0.1,
                 ..Default::default()
             };
-            audio.update(time, crate::Vec3::ZERO, &[]);
+            audio.update_spatial(
+                time,
+                crate::Vec3::ZERO.into(),
+                &crate::mix_tests::RigAt(crate::Vec3::ZERO),
+                &[],
+            );
             open_first(&mut audio);
             assert!(fake.loud().unwrap()[255] > 0.1);
             audio.set_suspended(true);

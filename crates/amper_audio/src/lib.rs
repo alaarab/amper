@@ -2437,7 +2437,8 @@ impl Audio {
                     output.mix(voice.bus, voice.handle, mix);
                 }
             }
-            if std::mem::take(&mut voice.unplaced)
+            if voice.resolved.is_some_and(|position| position.is_finite())
+                && std::mem::take(&mut voice.unplaced)
                 && ready
                 && let Some(output) = output.as_mut()
                 && let Some(sample) = voice.pending.take()

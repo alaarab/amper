@@ -220,7 +220,7 @@ fn fades_and_displaced_voices_do_not_allocate() {
     assert_eq!(audio.active_voices(Bus::Master), 4);
 }
 
-struct RigAt(Vec3);
+pub(super) struct RigAt(pub(super) Vec3);
 
 impl Sockets for RigAt {
     fn socket(
@@ -231,8 +231,8 @@ impl Sockets for RigAt {
         None
     }
 
-    fn root(&self, _: RigId) -> Option<amper_client_core::glam::Affine3A> {
-        Some(amper_client_core::glam::Affine3A::from_translation(self.0))
+    fn root(&self, rig: RigId) -> Option<amper_client_core::glam::Affine3A> {
+        (rig == RigId(1)).then(|| amper_client_core::glam::Affine3A::from_translation(self.0))
     }
 }
 
@@ -276,6 +276,32 @@ fn a_rig_cue_ducks_music_once_when_output_is_ready() {
 }
 
 #[test]
+fn a_missing_root_expires_hits_but_keeps_loops() {
+    let mut audio = rendered(
+        2,
+        br#"{
+        "hit":{"files":["half.wav"],"bus":"sfx"},
+        "hum":{"files":["half.wav"],"bus":"voice","loop":true}
+    }"#,
+    );
+    let rig = Emit::Rig(RigId(2));
+    play(&mut audio, "hit", rig);
+    play(&mut audio, "hum", rig);
+    for now in [0.1, 0.2] {
+        frame(&mut audio, now);
+        audio.update_spatial(
+            FrameTime::default(),
+            Vec3::ZERO.into(),
+            &RigAt(Vec3::ZERO),
+            &[],
+        );
+    }
+    assert_eq!(audio.active_voices(Bus::Sfx), 0);
+    assert_eq!(audio.active_voices(Bus::Voice), 1);
+    assert_eq!(audio.stats(), AudioStats::default());
+}
+
+#[test]
 fn a_rig_cue_starts_at_its_real_gain_and_pan() {
     // A 5 ms one-shot: all of it is attack.
     let bank = br#"{"hit":{"files":["half.wav"],"bus":"sfx",
@@ -293,6 +319,8 @@ fn a_rig_cue_starts_at_its_real_gain_and_pan() {
     drain_pending_cues(&mut on_rig.voices, |_, _| {
         panic!("started before placement")
     });
+    on_rig.update(FrameTime::default(), Vec3::ZERO, &[]);
+    assert!(render(&mut on_rig).iter().all(|&sample| sample == 0.0));
     on_rig.update_spatial(FrameTime::default(), listener, &sockets, &[]);
     let rig = render(&mut on_rig);
 
