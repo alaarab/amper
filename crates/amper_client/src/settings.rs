@@ -1499,9 +1499,31 @@ fn write_file_if(path: &std::path::Path, value: &str, damaged: Option<&[u8]>) ->
     write_locked(path, value, damaged)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Keeps other threads, and other processes where the file system has locks, from writing.
+#[cfg(not(target_arch = "wasm32"))]
+struct SettingsLock {
+    // Released before the threads' lock.
+    _file: std::fs::File,
+    _threads: std::sync::MutexGuard<'static, ()>,
+}
+
 // Keep a stable lock across atomic replacements of the settings file.
 #[cfg(not(target_arch = "wasm32"))]
-fn lock_settings(path: &std::path::Path) -> Result<std::fs::File, Error> {
+fn lock_settings(path: &std::path::Path) -> Result<SettingsLock, Error> {
+    lock_settings_with(path, std::fs::File::try_lock)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_settings_with(
+    path: &std::path::Path,
+    try_lock: impl Fn(&std::fs::File) -> Result<(), std::fs::TryLockError>,
+) -> Result<SettingsLock, Error> {
+    let threads = WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     std::fs::create_dir_all(path.parent().expect("settings path has a parent"))?;
     let file = std::fs::File::options()
         .create(true)
@@ -1510,13 +1532,23 @@ fn lock_settings(path: &std::path::Path) -> Result<std::fs::File, Error> {
         .write(true)
         .open(path.with_extension("json.lock"))?;
     for _ in 0..200 {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
+        match try_lock(&file) {
+            Ok(()) => {}
+            // This file system has no locks; saving there works as long as one copy runs.
+            // Linux says ENOLCK for some network drives.
+            Err(std::fs::TryLockError::Error(error))
+                if error.kind() == std::io::ErrorKind::Unsupported
+                    || cfg!(target_os = "linux") && error.raw_os_error() == Some(37) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
-                std::thread::sleep(std::time::Duration::from_millis(10))
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
             }
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
+        return Ok(SettingsLock {
+            _file: file,
+            _threads: threads,
+        });
     }
     Err("timed out waiting for the settings write lock".into())
 }
@@ -2527,5 +2559,36 @@ fn quality_recovery_preserves_concurrent_preferences() -> Result<(), Error> {
     std::fs::remove_dir_all(dir)?;
     assert_eq!(saved["language"], "fr");
     assert!(actual == wanted);
+    Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn settings_save_on_a_file_system_without_locks() -> Result<(), Error> {
+    use std::{fs::TryLockError, io};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.scratch")
+        .join(format!("settings-no-locks-{}", std::process::id()));
+    let path = dir.join("settings.json");
+    let mut answers: Vec<fn() -> io::Error> = vec![|| io::ErrorKind::Unsupported.into()];
+    if cfg!(target_os = "linux") {
+        answers.push(|| io::Error::from_raw_os_error(37));
+    }
+    for (volume, answer) in answers.into_iter().enumerate() {
+        let guard = lock_settings_with(&path, |_| Err(TryLockError::Error(answer())))?;
+        // The threads of this process still take turns.
+        assert!(matches!(
+            WRITE_LOCK.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        let value = format!(r#"{{"volume":{volume}}}"#);
+        write_locked(&path, &value, None)?;
+        drop(guard);
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        assert_eq!(saved["volume"], volume);
+    }
+    let refused = || Err(TryLockError::Error(io::ErrorKind::PermissionDenied.into()));
+    assert!(lock_settings_with(&path, |_| refused()).is_err());
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }
