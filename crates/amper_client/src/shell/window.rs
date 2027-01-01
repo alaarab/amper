@@ -2399,12 +2399,13 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             }
             live.report_warmup();
             if live.startup.stage() == StartupStage::Warming
+                && let Some(gate) = &live.warm_gate
                 && crate::render::compiled()
                 && live.renderer.prepare_pack_pipelines(
                     BACKGROUND_PIPELINES_PER_FRAME,
                     BACKGROUND_PIPELINE_BUDGET,
                 )
-                && let Some(elapsed) = live.warm_gate.as_ref().and_then(WarmGate::elapsed)
+                && let Some(elapsed) = gate.elapsed()
             {
                 live.renderer
                     .pipeline_collector()
