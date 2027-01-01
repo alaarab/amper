@@ -36,6 +36,8 @@ display in a saved clone, and returns errors directly. The shell's
 `save_settings` request uses the last kept display. On close, the game
 receives `CloseRequested` before `allow_close`. A veto leaves saves in
 that order. Closing before the first scene leaves direct saves on disk.
+A veto before the renderer is live keeps the window open, but the game
+cannot draw a confirmation until the renderer is ready.
 
 1. Load a font in your startup function. Use the desktop UI's default
    `UiScale::Reference` policy. Load the page once and store it on your game.
