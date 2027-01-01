@@ -213,8 +213,8 @@ elsewhere), configures it, restores audio and the clock, then calls `Game::resum
 and the game value itself are never rebuilt, so a game sees the state it saved in `suspended`. Redundant background
 or foreground events do nothing: each hook runs once per transition.
 
-The frame clock is paused for the time in the background, so the first frame after a resume has a delta of zero
-instead of the minutes the app spent away. Audio is silenced through `Audio::set_suspended`, which leaves the
+The first real-time frame after a resume has zero delta. Time spent in the background and in
+`Game::resumed` is excluded. Fixed and scripted clocks keep their own schedules. Audio is silenced through `Audio::set_suspended`, which leaves the
 game's own mute setting and the bus sliders as they were.
 
 ## The order of a frame

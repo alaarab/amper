@@ -43,7 +43,7 @@ test("a listener hears about the WebGL2 restart before the page goes away", asyn
 
 // Opens a page of a game at `href` and keeps what it does to its address. `lose` takes its device.
 let opened = 0;
-async function open(href, hidden = false) {
+async function open(href, hidden = false, requestAdapter = async () => ({})) {
   const page = { href, log: [], alerts: [], window: new EventTarget() };
   const canvas = Object.assign(new EventTarget(), { getAttribute: () => null });
   page.document = Object.assign(new EventTarget(), {
@@ -66,7 +66,7 @@ async function open(href, hidden = false) {
   });
   Object.defineProperty(globalThis, "navigator", {
     configurable: true,
-    value: { gpu: { requestAdapter: async () => ({}) } },
+    value: { gpu: { requestAdapter } },
   });
   page.window.addEventListener("amper-restart", ({ detail }) => page.log.push(`store for ${detail.backend}`));
   // The number makes every page load a new module.
@@ -350,4 +350,14 @@ test("the offline worker answers from its own version and drops older ones", asy
   assert.equal(part.headers.get("Content-Range"), "bytes 2-4/10");
   assert.equal(await part.text(), "234");
   assert.equal((await get(`${scope}a.ogg`, { range: "bytes=10-" })).status, 416);
+});
+
+test("automatic recovery keeps WebGL2 after an adapter timeout", async () => {
+  const first = await open("http://localhost/game", false, () => new Promise(() => {}));
+  first.draw();
+  first.lose();
+  assert.deepEqual(first.log, ["store for webgl2", "reload"]);
+  const next = await open(first.href);
+  next.draw();
+  assert.equal(next.window.amper.capabilities.backend, "webgl2");
 });

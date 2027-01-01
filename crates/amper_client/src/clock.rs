@@ -8,6 +8,7 @@ enum Source {
     Real {
         last: Instant,
         paused: bool,
+        resumed: bool,
     },
     Fixed {
         step: f64,
@@ -55,6 +56,7 @@ impl Clock {
             source: Source::Real {
                 last: Instant::now(),
                 paused: false,
+                resumed: false,
             },
             #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
             speed: None,
@@ -115,10 +117,18 @@ impl Clock {
         self.set_paused_with(paused, Instant::now);
     }
 
+    pub(crate) fn pause_for_lifecycle(&mut self, paused: bool) {
+        self.set_paused(paused);
+        if !paused && let Source::Real { resumed, .. } = &mut self.source {
+            *resumed = true;
+        }
+    }
+
     fn set_paused_with(&mut self, paused: bool, now: impl FnOnce() -> Instant) {
         if let Source::Real {
             last,
             paused: previous,
+            ..
         } = &mut self.source
             && *previous != paused
         {
@@ -149,12 +159,16 @@ impl Clock {
         self.index += 1;
         let previous = self.now;
         let (now, fixed) = match &mut self.source {
-            Source::Real { last, paused } => {
+            Source::Real {
+                last,
+                paused,
+                resumed,
+            } => {
                 let actual = now();
                 let elapsed = actual.duration_since(*last).as_secs_f64();
                 *last = actual;
                 // Long stalls should not advance presentation by an unbounded step.
-                let dt = if *paused || index == 0 {
+                let dt = if *paused || std::mem::take(resumed) || index == 0 {
                     0.0
                 } else {
                     elapsed.min(0.25)
@@ -266,6 +280,23 @@ mod tests {
         assert_fixed_step(&mut clock, 5, step);
         clock.set_paused(false);
         assert_fixed_step(&mut clock, 6, step);
+    }
+
+    #[test]
+    fn lifecycle_resume_discards_restoration_time() {
+        use std::time::Duration;
+        let mut clock = Clock::real();
+        clock.begin();
+        clock.pause_for_lifecycle(true);
+        clock.pause_for_lifecycle(false);
+        // wall-clock: epoch only. Simulate time spent in the resume callback.
+        let next = Instant::now() + Duration::from_millis(200);
+        let resumed = clock.begin_with(|| next);
+        assert_eq!((resumed.dt, resumed.real_dt), (0.0, 0.0));
+        assert_eq!(
+            clock.begin_with(|| next + Duration::from_millis(10)).dt,
+            0.01
+        );
     }
 
     #[test]

@@ -334,9 +334,10 @@ pub struct Renderer {
     lighting: LightingFrame,
     inputs: FrameInputs,
     clear: Color,
-    worlds: Vec<Option<StaticWorldDesc>>,
-    /// Bumped when a world is built, replaced or dropped, so the kept jobs resolve again.
-    world_revisions: Vec<u64>,
+    worlds: BTreeMap<usize, StaticWorldDesc>,
+    next_world: usize,
+    /// Bumped when a world is built or replaced, so the kept jobs resolve again.
+    world_revisions: BTreeMap<usize, u64>,
     /// Worlds whose id a scene set but which are dropped or were never built, logged once.
     warned_worlds: BTreeSet<u32>,
     warned_short_palette: bool,
@@ -481,6 +482,8 @@ pub struct Renderer {
     startup_materials: VecDeque<LazyPipeline>,
     /// Material pipelines wait for a draw or for background preparation.
     on_demand: bool,
+    /// Every material pipeline starts with the renderer, and a browser compiles each by itself.
+    eager_jobs: bool,
     /// Draws name their first instance and share one instance buffer binding. OpenGL has no
     /// first instance: there each draw binds the buffer at its own offset.
     first_instance: bool,
@@ -1446,7 +1449,9 @@ impl Renderer {
         let mut cache = ProgramCache::default();
         cache.batched = warmup == Warmup::Batched && warmup_started.is_some();
         cache.defer = on_demand || cache.batched;
-        cache.check_on_use = on_demand;
+        // A browser answers for each pipeline later, so it gets each as a job of its own.
+        let eager_jobs = !on_demand && crate::compile::browser_webgpu(device);
+        cache.check_on_use = on_demand || eager_jobs;
         // Handing a browser every material's source at once takes it seconds.
         cache.shaders_on_use = cfg!(target_arch = "wasm32") && on_demand;
         if let Some(ahead) = setup
@@ -1802,6 +1807,14 @@ impl Renderer {
         }
         drop(static_uploads);
         let pending_programs = std::mem::take(&mut cache.pending);
+        // Start them all now. The loading screen waits for them, and stock is shown until then.
+        let eager_materials: VecDeque<_> = pending_programs
+            .iter()
+            .filter(|_| eager_jobs)
+            .flat_map(|pending| &pending.program.pipelines)
+            .map(|pipeline| pipeline.gpu.clone())
+            .filter(|pipeline| !pipeline.poll())
+            .collect();
         let fallback_programs = std::mem::take(&mut cache.fallbacks);
         let material_errors = std::mem::take(&mut cache.errors);
         drop(cache);
@@ -1882,7 +1895,8 @@ impl Renderer {
             inputs: setup.frame_inputs.clone(),
             clear: Color { r, g, b, a },
             worlds: setup.worlds.descs.clone(),
-            world_revisions: vec![0; setup.worlds.descs.len()],
+            next_world: setup.worlds.next as usize,
+            world_revisions: setup.worlds.descs.keys().map(|&id| (id, 0)).collect(),
             warned_worlds: BTreeSet::new(),
             warned_short_palette: false,
             layouts,
@@ -1916,7 +1930,7 @@ impl Renderer {
                 .map(|pipeline| pipeline.gpu.clone())
                 .collect()
             } else {
-                Default::default()
+                eager_materials
             },
             #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
             live_textures,
@@ -1924,7 +1938,8 @@ impl Renderer {
             live_shaders,
             on_demand,
             first_instance: device.adapter_info().backend != Backend::Gl,
-            compiles_aside: on_demand && Compile::supported(device),
+            eager_jobs,
+            compiles_aside: Compile::supported(device),
             deferred_materials: VecDeque::new(),
             compiling_material: None,
             deferred_generation: None,
@@ -2523,7 +2538,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Applies the worlds a frame built, replaced or dropped. The runtime calls this before
+    /// Applies the worlds a frame built or replaced. The runtime calls this before
     /// encoding, so a world a frame sets in its present hook draws that same frame. A caller
     /// driving a [`Renderer`] directly does the same before [`encode`](Self::encode).
     pub fn apply_worlds(&mut self, worlds: &mut StaticWorlds) {
@@ -2534,20 +2549,18 @@ impl Renderer {
         let commands = core::mem::take(&mut worlds.commands);
         for command in commands {
             let index = command.id().0 as usize;
-            if self.worlds.len() <= index {
-                self.worlds.resize_with(index + 1, || None);
-                self.world_revisions.resize(index + 1, 0);
-            }
+            self.next_world = self.next_world.max(index + 1);
             match command {
                 crate::WorldCommand::Build(_) | crate::WorldCommand::Replace(_) => {
-                    if let Some(desc) = worlds.descs.get(index).and_then(Option::as_ref) {
-                        self.worlds[index] = Some(desc.clone());
-                        self.world_revisions[index] = self.world_revisions[index].wrapping_add(1);
+                    if let Some(desc) = worlds.descs.get(&index) {
+                        self.worlds.insert(index, desc.clone());
+                        let revision = self.world_revisions.entry(index).or_default();
+                        *revision = revision.wrapping_add(1);
                     }
                 }
                 crate::WorldCommand::Drop(_) => {
-                    self.worlds[index] = None;
-                    self.world_revisions[index] = self.world_revisions[index].wrapping_add(1);
+                    self.worlds.remove(&index);
+                    self.world_revisions.remove(&index);
                 }
             }
         }
@@ -3074,13 +3087,19 @@ impl Renderer {
             };
             let mut changed = BTreeSet::new();
             // The browser compiles variants after this check, so keep stock for one it rejects.
-            let keep_stock = gpu.device.adapter_info().backend == Backend::BrowserWebGpu;
+            let keep_stock = crate::compile::browser_webgpu(gpu.device);
             for mut pending in std::mem::take(&mut self.pending_programs) {
                 if !chosen.contains(&pending.index) {
                     self.pending_programs.push(pending);
                     continue;
                 }
-                pending.prepare(gpu, &self.format);
+                if self.eager_jobs && !pending.compiled() {
+                    self.pending_programs.push(pending);
+                    continue;
+                }
+                if !(self.eager_jobs && pending.failed()) {
+                    pending.prepare(gpu, &self.format);
+                }
                 match pending
                     .check
                     .get_mut()
@@ -3099,7 +3118,7 @@ impl Renderer {
                     Poll::Ready(None) if pending.failed() => self.material_errors.report(
                         &pending.label,
                         format_args!(
-                            "material {} ({:?}): shares a rejected shader, keeping stock material",
+                            "material {} ({:?}): a shared shader or a pipeline was rejected, keeping stock material",
                             pending.label, self.format.preset
                         ),
                     ),
@@ -3175,15 +3194,19 @@ impl Renderer {
         }
     }
 
-    /// Applies queued streamed events until the frame's upload or decode budget is spent.
-    /// The next mip can cross the budget, which lets large authored mips make progress.
-    fn pump_stream(&mut self, gpu: &GpuCx<'_>, assets: &Assets) {
+    fn resolve_materials(&mut self, gpu: &GpuCx<'_>) {
         // Behind a warm-up `prepare_later` and `finish_drawn` do this.
         let waits = cfg!(not(target_arch = "wasm32")) && self.pending_warmup.is_some();
         if !waits && !self.pending_programs.is_empty() {
             self.resolve_programs(gpu, &(0..self.programs.len()).collect());
         }
         self.replace_failed_programs(gpu);
+    }
+
+    /// Applies queued streamed events until the frame's upload or decode budget is spent.
+    /// The next mip can cross the budget, which lets large authored mips make progress.
+    fn pump_stream(&mut self, gpu: &GpuCx<'_>, assets: &Assets) {
+        self.resolve_materials(gpu);
         #[cfg(all(debug_assertions, feature = "dev", not(target_arch = "wasm32")))]
         self.poll_shaders(gpu);
         while let Some(event) = self.stream_deferred.front() {
@@ -3531,6 +3554,7 @@ impl Renderer {
         self.model_uploads = 0;
         self.model_upload_bytes = 0;
         self.discard_unloaded(assets);
+        self.resolve_materials(gpu);
         let mut stats = FrameStats::default();
         let result =
             self.encode_target_view(gpu, encoder, target, (frame, assets), false, &mut stats);
@@ -5477,11 +5501,11 @@ impl Renderer {
     pub fn presentation_copy_bytes(&self) -> usize {
         use amper_client_core::vec_bytes;
 
-        vec_bytes(&self.worlds)
+        self.worlds.len() * size_of::<(usize, StaticWorldDesc)>()
+            + self.world_revisions.len() * size_of::<(usize, u64)>()
             + self
                 .worlds
-                .iter()
-                .flatten()
+                .values()
                 .map(|world| vec_bytes(&world.meshes))
                 .sum::<usize>()
             + self
@@ -5836,10 +5860,10 @@ impl Renderer {
         self.jobs.clear();
         let world = frame.scene.world.map(|id| id.0 as usize);
         let world = match world {
-            Some(world) if self.worlds.get(world).is_some_and(Option::is_some) => Some(world),
+            Some(world) if self.worlds.contains_key(&world) => Some(world),
             Some(world) => {
                 if self.warned_worlds.insert(world as u32) {
-                    if world < self.worlds.len() {
+                    if world < self.next_world {
                         log::warn!(
                             "the scene uses static world {world}, which was dropped; nothing is drawn"
                         );
@@ -5855,7 +5879,7 @@ impl Renderer {
         };
         // Release this view's buffers before a smaller world can inherit them.
         if let Some(last) = self.world_jobs.world
-            && self.worlds.get(last).is_none_or(Option::is_none)
+            && !self.worlds.contains_key(&last)
         {
             self.world_jobs = WorldJobs::default();
             self.world_instances = buffer(
@@ -6320,10 +6344,10 @@ impl Renderer {
         may_wait: bool,
         stats: &mut FrameStats,
     ) -> Result<(), Error> {
-        let Some(revision) = self.world_revisions.get(world).copied() else {
+        let Some(revision) = self.world_revisions.get(&world).copied() else {
             return Ok(());
         };
-        if self.worlds.get(world).is_none_or(Option::is_none) {
+        if !self.worlds.contains_key(&world) {
             return Ok(());
         }
         let kept = &mut self.world_jobs;
@@ -6334,7 +6358,7 @@ impl Renderer {
             kept.revision = revision;
             kept.models.clear();
             kept.slots.clear();
-            if let Some(desc) = self.worlds[world].as_ref() {
+            if let Some(desc) = self.worlds.get(&world) {
                 for (model, ..) in &desc.meshes {
                     let slot = kept
                         .models
@@ -6362,7 +6386,7 @@ impl Renderer {
         let kept = &self.world_jobs;
         stale |= kept.arrived && !(may_wait && kept.waits(kept.now()));
         if stale {
-            let Some(desc) = self.worlds[world].as_ref() else {
+            let Some(desc) = self.worlds.get(&world) else {
                 return Ok(());
             };
             let kept = &mut self.world_jobs;
@@ -10904,6 +10928,29 @@ pub(crate) mod shared_texture_tests {
         scene.baked_gi = None;
         assert!(second.sync_bake(&gpu, &scene, &mut shared));
         assert_eq!(old.strong_count(), 0, "the last view frees the atlas");
+        Ok(())
+    }
+
+    #[test]
+    fn retired_world_storage_in_the_renderer_is_bounded() -> Result<(), Error> {
+        let (device, queue) = device()?;
+        let gpu = GpuCx::new(&device, &queue);
+        let mut renderer = Renderer::new(
+            &gpu,
+            wgpu::TextureFormat::Rgba8Unorm,
+            Preset::High,
+            &RenderSetup::default(),
+        )?;
+        let mut worlds = crate::StaticWorlds::default();
+        for _ in 0..100_000 {
+            let id = worlds.build(&StaticWorldDesc::default());
+            renderer.apply_worlds(&mut worlds);
+            assert!(worlds.drop(id));
+            renderer.apply_worlds(&mut worlds);
+            assert!(!worlds.is_live(id));
+        }
+        assert!(renderer.worlds.len() <= 1);
+        assert!(renderer.world_revisions.len() <= 1);
         Ok(())
     }
 

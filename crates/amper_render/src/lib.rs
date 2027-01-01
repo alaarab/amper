@@ -1462,7 +1462,7 @@ pub struct StaticWorldDesc {
 /// world. Setting a dropped id on a [`Scene`] draws nothing and logs once.
 #[derive(Clone, Default)]
 pub struct StaticWorlds {
-    pub(crate) descs: Vec<Option<StaticWorldDesc>>,
+    pub(crate) descs: std::collections::BTreeMap<usize, StaticWorldDesc>,
     next: u32,
     pub(crate) commands: Vec<WorldCommand>,
 }
@@ -1503,13 +1503,10 @@ impl StaticWorlds {
     /// dropped id, which is left as it was.
     pub fn replace(&mut self, id: StaticWorldId, desc: &StaticWorldDesc) -> bool {
         amper_client_core::heap_scope!(Render);
-        let Some(slot) = self.descs.get_mut(id.0 as usize) else {
+        let Some(slot) = self.descs.get_mut(&(id.0 as usize)) else {
             return false;
         };
-        if slot.is_none() {
-            return false;
-        }
-        *slot = Some(desc.clone());
+        *slot = desc.clone();
         self.queue(WorldCommand::Replace(id));
         true
     }
@@ -1517,10 +1514,7 @@ impl StaticWorlds {
     /// Drops a world. Its id is never reused, and a scene that still sets it draws nothing.
     /// Returns false for an id that was never built or is already dropped.
     pub fn drop(&mut self, id: StaticWorldId) -> bool {
-        let Some(slot) = self.descs.get_mut(id.0 as usize) else {
-            return false;
-        };
-        if slot.take().is_none() {
+        if self.descs.remove(&(id.0 as usize)).is_none() {
             return false;
         }
         self.queue(WorldCommand::Drop(id));
@@ -1529,7 +1523,7 @@ impl StaticWorlds {
 
     /// Whether `id` names a world that is still built.
     pub fn is_live(&self, id: StaticWorldId) -> bool {
-        self.descs.get(id.0 as usize).is_some_and(Option::is_some)
+        self.descs.contains_key(&(id.0 as usize))
     }
 
     /// Allocates an id and keeps the descriptor, without queueing a change. Used by
@@ -1544,7 +1538,7 @@ impl StaticWorlds {
             .next
             .checked_add(1)
             .expect("static world id space exhausted");
-        self.descs.push(Some(desc.clone()));
+        self.descs.insert(id.0 as usize, desc.clone());
         id
     }
 }
@@ -1978,12 +1972,11 @@ impl RenderSetup {
                 .sum::<usize>()
             + vec_bytes(&self.static_models)
             + static_models
-            + vec_bytes(&self.worlds.descs)
+            + self.worlds.descs.len() * std::mem::size_of::<(usize, StaticWorldDesc)>()
             + self
                 .worlds
                 .descs
-                .iter()
-                .flatten()
+                .values()
                 .map(|world| vec_bytes(&world.meshes))
                 .sum::<usize>()
             + vec_bytes(&self.multiply_masks)
@@ -3216,4 +3209,19 @@ fn a_static_world_waits_with_its_latest_change_only() {
         worlds.commands[..],
         [WorldCommand::Replace(a), WorldCommand::Drop(b)] if a == kept && b == dropped
     ));
+}
+
+#[test]
+fn retired_world_storage_is_bounded() {
+    let mut worlds = StaticWorlds::default();
+    let desc = StaticWorldDesc::default();
+    for index in 0..100_000 {
+        let id = worlds.build(&desc);
+        assert_eq!(id.0, index);
+        worlds.commands.clear();
+        assert!(worlds.drop(id));
+        worlds.commands.clear();
+        assert!(!worlds.replace(id, &desc));
+    }
+    assert!(worlds.descs.len() <= 1);
 }
