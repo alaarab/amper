@@ -394,6 +394,8 @@ pub struct Voice {
     resolved: Option<Vec3>,
     /// A rig cue no update has placed yet. Its position comes from the sockets, which only an update has.
     unplaced: bool,
+    /// Trigger the class event at sample start if play deferred it.
+    duck_on_start: bool,
     /// An unplaced cue that was there when a frame began.
     waited: bool,
     model: DistanceModel,
@@ -407,6 +409,17 @@ pub struct Voice {
     mix: Mix,
     ends_at: Option<f64>,
     pending: Option<Sample>,
+}
+
+impl Voice {
+    fn start_pending(&self, output: &mut Output, sample: Sample, rules: &mut [DuckRule], now: f64) {
+        output.start(self.bus, self.handle, sample);
+        if self.duck_on_start {
+            for rule in rules {
+                rule.trigger(self.class.event(), now);
+            }
+        }
+    }
 }
 
 /// A playing voice. It goes stale when the sound ends or is stolen; [`Audio::voice_mix`]
@@ -1774,6 +1787,7 @@ impl Audio {
         }
 
         self.order += 1;
+        let trigger_now = !self.wants_output || self.ready || (early && !unplaced);
         let handle = self.voices.insert(Voice {
             handle: VoiceHandle::INVALID,
             sound,
@@ -1784,6 +1798,7 @@ impl Audio {
             at,
             resolved,
             unplaced,
+            duck_on_start: !trigger_now,
             waited: false,
             model: self.space.model,
             doppler: self.space.doppler,
@@ -1824,7 +1839,7 @@ impl Audio {
             // A rig cue too, which waits here for the first frame with the device.
             self.early |= early;
         }
-        if !self.wants_output || self.ready || (early && !unplaced) {
+        if trigger_now {
             self.trigger(class.event());
         }
         Some(handle)
@@ -2383,6 +2398,7 @@ impl Audio {
         self.listener = listener;
 
         let (output, ready) = (&mut self.output, self.ready);
+        let mut ducked = false;
         self.voices.retain(|voice| {
             let mut mix = level(
                 voice.at,
@@ -2426,11 +2442,15 @@ impl Audio {
                 && let Some(output) = output.as_mut()
                 && let Some(sample) = voice.pending.take()
             {
-                output.start(voice.bus, voice.handle, sample);
+                voice.start_pending(output, sample, &mut self.ducking, self.now);
+                ducked |= voice.duck_on_start;
             }
             true
         });
 
+        if ducked {
+            self.apply_volumes();
+        }
         if let Some(sockets) = sockets {
             self.footsteps(sockets, events);
         }
@@ -2532,10 +2552,7 @@ impl Audio {
                 self.early = false;
             }
             drain_pending_cues(&mut self.voices, |voice, sample| {
-                output.start(voice.bus, voice.handle, sample);
-                for rule in &mut self.ducking {
-                    rule.trigger(voice.class.event(), self.now);
-                }
+                voice.start_pending(output, sample, &mut self.ducking, self.now);
             });
             self.resume_score();
             // Waits for clips that are still decoding instead of rejecting the request on unlock.

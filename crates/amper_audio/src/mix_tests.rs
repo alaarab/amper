@@ -237,6 +237,45 @@ impl Sockets for RigAt {
 }
 
 #[test]
+fn a_rig_cue_ducks_music_once_when_output_is_ready() {
+    let bank = br#"{
+        "sounds":{"hum":{"files":["half.wav"],"bus":"sfx","loop":true}},
+        "ducking":[{"when":"class:normal","duck":"music","db":-6,"hold":1}]
+    }"#;
+    for (ready, place_first) in [(true, false), (false, false), (false, true), (true, true)] {
+        let mut audio = rendered(2, bank);
+        audio.output_running(ready);
+        play(&mut audio, "hum", Emit::Rig(RigId(1)));
+        let ducked = 0.5011872;
+        near(
+            audio.bus_volume(Bus::Music),
+            if ready { ducked } else { 1.0 },
+        );
+
+        // Either placement or output recovery can be the last step before the cue starts.
+        frame(&mut audio, 0.5);
+        audio.output_running(!place_first);
+        audio.update_spatial(
+            FrameTime::default(),
+            Vec3::ZERO.into(),
+            &RigAt(Vec3::ZERO),
+            &[],
+        );
+        audio.output_running(true);
+        near(audio.bus_volume(Bus::Music), ducked);
+
+        // Placement must not extend a duck that already started at play time.
+        frame(&mut audio, 1.25);
+        near(
+            audio.bus_volume(Bus::Music),
+            if ready { 1.0 } else { ducked },
+        );
+        frame(&mut audio, 1.5);
+        near(audio.bus_volume(Bus::Music), 1.0);
+    }
+}
+
+#[test]
 fn a_rig_cue_starts_at_its_real_gain_and_pan() {
     // A 5 ms one-shot: all of it is attack.
     let bank = br#"{"hit":{"files":["half.wav"],"bus":"sfx",
