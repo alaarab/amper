@@ -7,6 +7,10 @@ change a JSON key.
 
 ## [Unreleased]
 
+### Fixed
+
+- Update zbus to 5.19.3, which fixes a deadlock in D-Bus services on Linux (RUSTSEC-2026-0752).
+
 ## [0.3.40]
 
 ### Fixed

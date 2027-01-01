@@ -909,10 +909,10 @@ source ports are in [third-party.md](third-party.md); the licence policy is `den
 | yazi | 0.2.2 | Apache-2.0 OR MIT | crates.io |
 | yoke | 0.8.4 | Unicode-3.0 | crates.io |
 | yoke-derive | 0.8.4 | Unicode-3.0 | crates.io |
-| zbus | 5.19.2 | MIT | crates.io |
+| zbus | 5.19.3 | MIT | crates.io |
 | zbus-lockstep | 0.5.2 | MIT | crates.io |
 | zbus-lockstep-macros | 0.5.2 | MIT | crates.io |
-| zbus_macros | 5.19.2 | MIT | crates.io |
+| zbus_macros | 5.19.3 | MIT | crates.io |
 | zbus_names | 4.3.5 | MIT | crates.io |
 | zbus_xml | 5.2.1 | MIT | crates.io |
 | zcheapstr | 1.4.0 | MIT | crates.io |
