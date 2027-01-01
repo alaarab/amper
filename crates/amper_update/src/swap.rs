@@ -196,26 +196,16 @@ impl Swap {
         }
         files.sort_by_key(|file| file.program);
         let removed: BTreeSet<_> = plan.removed.iter().collect();
-        // A case-only rename has no separate removal on a case-insensitive volume.
-        // When the new path is absent but the old one exists, they are distinct.
-        let new_paths: BTreeMap<_, _> = files
-            .iter()
-            .filter(|file| !file.replaces)
-            .map(|file| (file.path.to_ascii_lowercase(), &file.path))
-            .collect();
-        let removed_hashes = applied(dir)
-            .into_iter()
-            .flat_map(|manifest| manifest.files)
-            .filter(|entry| {
-                removed.contains(&entry.path)
-                    || (new_paths
-                        .get(&entry.path.to_ascii_lowercase())
-                        .is_some_and(|new| **new != entry.path)
-                        && !is_program(&entry.path)
-                        && dir.join(&entry.path).is_file())
-            })
-            .map(|entry| (entry.path, entry.sha256))
-            .collect();
+        let removed_hashes = if removed.is_empty() {
+            BTreeMap::new()
+        } else {
+            applied(dir)
+                .into_iter()
+                .flat_map(|manifest| manifest.files)
+                .filter(|entry| removed.contains(&entry.path))
+                .map(|entry| (entry.path, entry.sha256))
+                .collect()
+        };
         let journal = Journal {
             release: release.clone(),
             before: manifest_hash(dir)?,

@@ -7,6 +7,36 @@ change a JSON key.
 
 ## [Unreleased]
 
+## [0.3.40]
+
+### Fixed
+
+- A browser game that starts on WebGL2 because WebGPU did not answer stays on WebGL2 when the
+  page recovers by itself. A reload by the player checks WebGPU again.
+- If the renderer cannot start, `Game::shell_failed` is called once, also for a game that is
+  already initialized.
+- Closing the window while the renderer starts reaches the game: `CloseRequested`, `allow_close`
+  and a requested save work as they do later. A veto keeps the window open, but the game cannot
+  draw a question yet.
+- A preview drawn on its own uses the stock material from its next draw when the browser rejects
+  its own. The model stayed missing before.
+- A browser game that is suspended before its first frame hears `Game::suspended` and
+  `Game::resumed` once, its sound stops, and a save it asked for is written.
+- A window that is covered or uncovered while the app is suspended has the right state when the
+  app returns, also when Android replaces the window before the game exists.
+- The first frame after a resume has zero delta, also when `Game::resumed` takes long.
+- A new surface tries the presentation mode the player chose again. One fallback to FIFO stayed
+  for the whole session before.
+- An automatic quality change at the start does not overwrite a setting that another copy of the
+  game saved at the same time. This needs a file system with locks and does not hold in a
+  browser. A save waits up to two seconds for another copy that is writing, and then fails.
+- Touch controls that are installed again do not hold an action from a finger that was already
+  down.
+- A sound on a rig that waits for the sound device starts after the next spatial update, at the
+  rig's volume and side if that update finds the rig.
+- The renderer forgets a static world that is dropped. Its descriptors stayed before, and many
+  worlds built and dropped used more and more memory.
+
 ## [0.3.39]
 
 ### Fixed

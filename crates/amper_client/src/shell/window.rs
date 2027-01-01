@@ -2400,10 +2400,6 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             live.report_warmup();
             if live.startup.stage() == StartupStage::Warming
                 && crate::render::compiled()
-                && live.renderer.prepare_pack_pipelines(
-                    BACKGROUND_PIPELINES_PER_FRAME,
-                    BACKGROUND_PIPELINE_BUDGET,
-                )
                 && let Some(elapsed) = live.warm_gate.as_ref().and_then(WarmGate::elapsed)
             {
                 live.renderer
@@ -2921,6 +2917,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         requested: &DisplaySettings,
     ) -> Result<Arc<Window>, Error> {
         let window = Arc::new(event_loop.create_window(attributes(&self.config, requested)?)?);
+        self.occluded = false;
         #[cfg(target_os = "ios")]
         amper_platform::ios::attach_startup_window(
             &window,
@@ -3060,7 +3057,6 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                     .settings_mut()
                     .display = fitted.display;
             }
-            self.occluded = false;
             self.window = Some(window);
         }
         let Some(window) = self.window.clone() else {
@@ -3165,7 +3161,6 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         {
             match self.create_window(event_loop, &display) {
                 Ok(window) => {
-                    self.occluded = false;
                     self.window = Some(window);
                 }
                 Err(error) => {
