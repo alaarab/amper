@@ -5862,7 +5862,7 @@ impl Renderer {
         let world = match world {
             Some(world) if self.worlds.contains_key(&world) => Some(world),
             Some(world) => {
-                if self.warned_worlds.insert(world as u32) {
+                if self.warned_worlds.len() < 64 && self.warned_worlds.insert(world as u32) {
                     if world < self.next_world {
                         log::warn!(
                             "the scene uses static world {world}, which was dropped; nothing is drawn"
@@ -10949,6 +10949,16 @@ pub(crate) mod shared_texture_tests {
             renderer.apply_worlds(&mut worlds);
             assert!(!worlds.is_live(id));
         }
+        let mut scene = crate::Scene::default();
+        for _ in 0..65 {
+            let id = worlds.build(&StaticWorldDesc::default());
+            renderer.apply_worlds(&mut worlds);
+            scene.set_world(id);
+            assert!(worlds.drop(id));
+            renderer.apply_worlds(&mut worlds);
+            draw_test_view(&gpu, &mut renderer, &scene)?;
+        }
+        assert!(renderer.warned_worlds.len() <= 64);
         assert!(renderer.worlds.len() <= 1);
         assert!(renderer.world_revisions.len() <= 1);
         Ok(())
