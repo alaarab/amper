@@ -274,6 +274,11 @@ const BACKGROUND_PIPELINE_BUDGET: std::time::Duration = std::time::Duration::fro
 #[cfg(target_arch = "wasm32")]
 const TEXTURES_AHEAD: std::time::Duration = std::time::Duration::from_millis(24);
 
+#[cfg(any(test, target_arch = "wasm32"))]
+fn warmup_expired(elapsed: std::time::Duration) -> bool {
+    elapsed >= std::time::Duration::from_secs(20)
+}
+
 /// Waits for the eager WebGPU scene warm-up to complete.
 #[cfg(target_arch = "wasm32")]
 struct WarmGate(Arc<std::sync::OnceLock<std::time::Duration>>);
@@ -307,6 +312,12 @@ struct Live<G> {
     startup: super::startup::StartupState,
     #[cfg(target_arch = "wasm32")]
     warm_gate: Option<WarmGate>,
+    #[cfg(target_arch = "wasm32")]
+    warm_started: Instant,
+    #[cfg(target_arch = "wasm32")]
+    warm_rebuilt: bool,
+    #[cfg(target_arch = "wasm32")]
+    warm_warned: bool,
     #[cfg(target_arch = "wasm32")]
     reported_tier: Option<&'static str>,
     #[cfg(target_arch = "wasm32")]
@@ -604,6 +615,10 @@ impl<G: Game> Live<G> {
         super::marks::mark("amper:renderer");
         *self.renderer = renderer;
         self.startup.stage_b_submitted();
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.warm_started = Instant::now();
+        }
         Ok(())
     }
 
@@ -2071,6 +2086,12 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
             #[cfg(target_arch = "wasm32")]
             warm_gate: None,
             #[cfg(target_arch = "wasm32")]
+            warm_started: Instant::now(),
+            #[cfg(target_arch = "wasm32")]
+            warm_rebuilt: false,
+            #[cfg(target_arch = "wasm32")]
+            warm_warned: false,
+            #[cfg(target_arch = "wasm32")]
             reported_tier: None,
             #[cfg(target_arch = "wasm32")]
             reported_pipelines: None,
@@ -2398,18 +2419,27 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                 live.warm_gate = Some(WarmGate::new(&live.surface.gpu));
             }
             live.report_warmup();
-            if live.startup.stage() == StartupStage::Warming
-                && let Some(gate) = &live.warm_gate
+            let warming = live.startup.stage() == StartupStage::Warming;
+            let ready = warming
+                && live.warm_gate.is_some()
                 && crate::render::compiled()
                 && live.renderer.prepare_pack_pipelines(
                     BACKGROUND_PIPELINES_PER_FRAME,
                     BACKGROUND_PIPELINE_BUDGET,
-                )
-                && let Some(elapsed) = gate.elapsed()
-            {
-                live.renderer
-                    .pipeline_collector()
-                    .record_warmup_wait(elapsed);
+                );
+            let elapsed = live
+                .warm_gate
+                .as_ref()
+                .and_then(WarmGate::elapsed)
+                .filter(|_| ready);
+            if warming && (elapsed.is_some() || warmup_expired(live.warm_started.elapsed())) {
+                if let Some(elapsed) = elapsed {
+                    live.renderer
+                        .pipeline_collector()
+                        .record_warmup_wait(elapsed);
+                } else if !std::mem::replace(&mut live.warm_warned, true) {
+                    warn("Pipeline warmup exceeded 20 seconds. Continuing with stock materials.");
+                }
                 live.warm_gate = None;
                 if let Some(display) = live.startup.take_display() {
                     self.start_mark.borrow_mut().replaced(Profile::of(&display));
@@ -2420,7 +2450,11 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                         &mut self.traces.borrow_mut(),
                         display,
                         self.config.settings_key,
-                    ) {
+                    ) && !live.warm_rebuilt
+                    {
+                        // Give the replacement one fresh wait. Further edits cannot extend startup.
+                        live.warm_rebuilt = true;
+                        live.warm_started = Instant::now();
                         if !live.runtime.render_setup().has_pack_pipelines() {
                             live.warm_gate = Some(WarmGate::new(&live.surface.gpu));
                         }
@@ -4330,6 +4364,13 @@ fn report(error: &Error) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_warmup_has_a_deadline() {
+        use std::time::Duration;
+        assert!(!warmup_expired(Duration::from_millis(19_999)));
+        assert!(warmup_expired(Duration::from_secs(20)));
+    }
 
     #[test]
     fn tracing_needs_the_argument_or_a_nonempty_variable() {
