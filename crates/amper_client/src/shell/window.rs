@@ -2921,6 +2921,7 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
         requested: &DisplaySettings,
     ) -> Result<Arc<Window>, Error> {
         let window = Arc::new(event_loop.create_window(attributes(&self.config, requested)?)?);
+        self.occluded = false;
         #[cfg(target_os = "ios")]
         amper_platform::ios::attach_startup_window(
             &window,
@@ -3060,7 +3061,6 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> App<G, F
                     .settings_mut()
                     .display = fitted.display;
             }
-            self.occluded = false;
             self.window = Some(window);
         }
         let Some(window) = self.window.clone() else {
@@ -3165,7 +3165,6 @@ impl<G: Game, F: FnOnce(&mut InitCx<'_>) -> Result<G, Error> + 'static> Applicat
         {
             match self.create_window(event_loop, &display) {
                 Ok(window) => {
-                    self.occluded = false;
                     self.window = Some(window);
                 }
                 Err(error) => {
