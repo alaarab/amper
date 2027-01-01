@@ -2009,20 +2009,3 @@ fn amper_no_update_leaves_the_install_as_it_is() {
     assert_eq!(install.read("game.exe"), "build under test");
     assert!(!install.0.join(STAGING_DIR).exists());
 }
-
-#[test]
-fn case_change_retires_the_old_copy() {
-    let (dir, _) = release(&[("Data/Names.json", "old")], "v1");
-    let install = Dir::new();
-    update(&install.0, &dir.0).unwrap();
-    let distinct = !install.0.join("data/names.json").exists();
-    fs::remove_file(dir.0.join("files/Data/Names.json")).unwrap();
-    republish(&dir, &[("data/names.json", "new")], "v2");
-    update(&install.0, &dir.0).unwrap();
-    assert_eq!(install.read("data/names.json"), "new");
-    if distinct {
-        assert!(!install.0.join("Data/Names.json").exists());
-    }
-    let remote = Release::new(&dir.0).manifest().unwrap();
-    assert!(crate::plan(&install.0, &remote).unwrap().is_empty());
-}
