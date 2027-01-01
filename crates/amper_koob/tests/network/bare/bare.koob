@@ -1,0 +1,2 @@
+// No types here, so that only those of Koob itself are in what it builds.
+function start(): int { return 1 }

@@ -1,0 +1,17 @@
+interface write_bits { x: int, n: number }
+interface write_change { x: int, n: number }
+interface write_masks { x: int, n: number }
+interface write_new { x: int, n: number }
+interface write_spawn { x: int, n: number }
+interface writeln { x: int, n: number }
+interface writer { x: int, n: number }
+interface writes { x: int, n: number }
+interface written { x: int, n: number }
+interface wrong { x: int, n: number }
+interface x { x: int, n: number }
+interface zero { x: int, n: number }
+interface zip { x: int, n: number }
+enum Zmode { Go(Zin), Stop }
+enum Zflat { Up, Down }
+interface Zin { a: number, s: string }
+interface Zmix { a: int, b: number, c: boolean, d: string, e: int[], m: Zmode, f: Zflat, l: Zin[] }

@@ -5,6 +5,7 @@ use std::{fs, path::Path};
 
 pub(super) struct Table {
     pub single: bool,
+    folder: String,
     pub files: Vec<(String, String)>,
     pub records: Vec<Record>,
     lists: Vec<usize>,
@@ -26,6 +27,10 @@ pub(super) enum Type<'a> {
     List(usize),
     Named(&'a Record),
 }
+
+/// The structs of Koob's own library, which are the first in every table. It has no enums.
+/// If it gets more, `koob_has_no_other_types_of_its_own` in amper_koob's network tests fails.
+pub(super) const LIBRARY: [&str; 2] = ["Input", "Finger"];
 
 const FORMAT_ERROR: &str = "unknown Koob build format (expected version 3)";
 
@@ -69,6 +74,7 @@ impl Table {
         }
         let mut records = Vec::new();
         reader.records(false, &mut records)?;
+        starts_with_library(&records)?;
         let structs = records.len();
         reader.records(true, &mut records)?;
         let lists = (0..reader.int()?)
@@ -76,6 +82,7 @@ impl Table {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             single,
+            folder: folder.into(),
             files,
             records,
             lists,
@@ -98,27 +105,57 @@ impl Table {
         })
     }
 
-    // Source is only for diagnostics and the rules fingerprint. Never infer a type from it.
-    pub fn location(&self, name: &str) -> String {
-        for (file, text) in &self.files {
-            let mut declaration = false;
-            for (index, line) in text.lines().enumerate() {
-                let code = line.split("//").next().unwrap_or_default();
-                for word in code
-                    .split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .filter(|s| !s.is_empty())
-                {
-                    if declaration && word == name {
-                        return format!("{file}:{}", index + 1);
-                    }
-                    declaration = matches!(word, "interface" | "enum" | "type");
-                }
-            }
-        }
-        self.files
-            .first()
-            .map_or_else(|| "rules:1".into(), |(file, _)| format!("{file}:1"))
+    /// A type that the rules declare. Koob's own could stand for one that is missing otherwise.
+    pub fn declared(&self, name: &str) -> Result<&Record, String> {
+        let own = &self.records[LIBRARY.len()..];
+        own.iter().find(|r| r.name == name).ok_or_else(|| {
+            let library = if LIBRARY.contains(&name) {
+                format!(
+                    ". Koob's own {name} can't be sent by itself: declare a type under another name"
+                )
+            } else {
+                ", check the names for `network` in the build script. One with type parameters \
+                 can't be sent"
+                    .into()
+            };
+            format!("the rules declare no type {name}{library}")
+        })
     }
+
+    /// Why a name doesn't say which type is meant, if there are more of them.
+    pub fn ambiguous(&self, name: &str) -> Option<String> {
+        let all = self.records.iter().filter(|r| r.name == name).count();
+        (all > 1).then(|| {
+            if LIBRARY.contains(&name) {
+                format!("Koob has a type {name} of its own, so give yours another name")
+            } else {
+                format!("{all} files declare a type {name}, so give each its own name")
+            }
+        })
+    }
+
+    /// Where an error is: the file if there is only one, and otherwise the folder. Koob doesn't
+    /// say which file or line a type is from, and a search in the text finds comments too.
+    pub fn place(&self) -> &str {
+        match &self.files[..] {
+            [(file, _)] => file,
+            _ => &self.folder,
+        }
+    }
+}
+
+pub(super) fn starts_with_library(records: &[Record]) -> Result<(), String> {
+    let first = records.iter().map(|r| r.name.as_str()).take(LIBRARY.len());
+    let first: Vec<_> = first.collect();
+    if first == LIBRARY {
+        return Ok(());
+    }
+    Err(format!(
+        "Koob's own types start with {}, and amper_koob_build expects {}: change LIBRARY in \
+         its network/table.rs",
+        first.join(", "),
+        LIBRARY.join(", ")
+    ))
 }
 
 /// The name in `#[link(name = "...")]`.
@@ -178,53 +215,35 @@ impl Reader<'_> {
     }
 }
 
+/// The name, whether it is an enum, and the fields or cases with their types.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Network;
+type Shape<'a> = (&'a str, bool, &'a [(&'a str, &'a [usize])]);
 
-    fn table(code: usize) -> Table {
-        Table {
+#[cfg(test)]
+impl Table {
+    /// What a file `rules/order.koob` with these types gives.
+    pub fn of(text: &str, records: &[Shape]) -> Self {
+        const FIELDS: &[(&str, &[usize])] = &[("x", &[1])];
+        let library = LIBRARY.map(|name| (name, false, FIELDS));
+        let mut all: Vec<_> = library
+            .iter()
+            .chain(records)
+            .map(|&(name, cases, fields)| Record {
+                name: name.into(),
+                cases,
+                fields: fields.iter().map(|f| (f.0.into(), f.1.into())).collect(),
+            })
+            .collect();
+        // Koob writes all enums after all structs.
+        all.sort_by_key(|record| record.cases);
+        Self {
             single: false,
-            files: vec![(
-                "rules/input.koob".into(),
-                "// Input\n\ninterface Input { items: int }".into(),
-            )],
-            records: vec![Record {
-                name: "Input".into(),
-                cases: false,
-                fields: vec![("items".into(), vec![code])],
-            }],
-            lists: vec![9],
-            structs: 1,
+            folder: "rules".into(),
+            files: vec![("rules/order.koob".into(), text.into())],
+            structs: all.iter().filter(|record| !record.cases).count(),
+            records: all,
+            // One list, of the first struct here.
+            lists: vec![LIBRARY.len() * 16 + 9],
         }
-    }
-
-    #[test]
-    fn maps_and_recursion_report_the_declaration() {
-        let rules = Network::new("rules", &["Input"]);
-        for (code, cause) in [
-            (8, "maps have no network encoding"),
-            (7, "recursive network type Input"),
-        ] {
-            let error = rules.generate(&table(code)).unwrap_err();
-            assert_eq!(error, format!("rules/input.koob:3: Input.items: {cause}"));
-        }
-    }
-
-    #[test]
-    fn a_change_to_step_alone_changes_the_join() {
-        let rules = Network::new("rules", &["Input"]);
-        let mut table = table(0);
-        table.files[0]
-            .1
-            .push_str("\nfunction step(): int { return 1 }");
-        let first = rules.generate(&table).unwrap();
-        table.files[0].1 = table.files[0].1.replace("return 1", "return 2");
-        let second = rules.generate(&table).unwrap();
-        assert_ne!(
-            first.split_once("const COMPATIBILITY").unwrap().1,
-            second.split_once("const COMPATIBILITY").unwrap().1
-        );
     }
 }

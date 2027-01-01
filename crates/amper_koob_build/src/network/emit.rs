@@ -1,4 +1,4 @@
-use super::{Binding, Field, Record, identifier};
+use super::{Binding, Field, Nested, Record, identifier};
 use std::fmt::Write;
 
 impl Record {
@@ -9,6 +9,7 @@ impl Record {
         let derive = match (self.cases, shape.flat) {
             (false, _) => "Default, amper_derive::Wire, amper_derive::Delta",
             (true, true) => "Default, amper_derive::DeltaEnum",
+            (true, false) if self.fields[0].1.is_empty() => "Default, amper_derive::Wire",
             (true, false) => "amper_derive::Wire",
         };
         if shape.flat {
@@ -23,7 +24,7 @@ impl Record {
         .unwrap();
         for (i, ((field, _), group)) in self.fields.iter().zip(types).enumerate() {
             if self.cases {
-                if shape.flat && i == 0 {
+                if i == 0 && group.is_empty() {
                     definition.push_str("    #[default]\n");
                 }
                 writeln!(definition, "    {field}{},", args(group)).unwrap();
@@ -120,13 +121,16 @@ impl Record {
     fn payload_delta(&self, out: &mut String) {
         let name = &self.name;
         let (first, fields) = &self.fields[0];
-        let defaults = vec!["Default::default()".to_string(); fields.len()];
-        writeln!(
-            out,
-            "impl Default for {name} {{\n    fn default() -> Self {{ Self::{first}{} }}\n}}",
-            args(&defaults)
-        )
-        .unwrap();
+        // Clippy wants a case without fields to be derived.
+        if !fields.is_empty() {
+            let defaults = vec!["Default::default()".to_string(); fields.len()];
+            writeln!(
+                out,
+                "impl Default for {name} {{\n    fn default() -> Self {{ Self::{first}{} }}\n}}",
+                args(&defaults)
+            )
+            .unwrap();
+        }
         writeln!(out, "impl amper_core::wire::Delta for {name} {{").unwrap();
         out.push_str("    const SCHEMA: u64 = <Self as amper_core::wire::Wire>::SCHEMA;\n\n    fn same(&self, base: &Self) -> bool {\n        match (self, base) {\n");
         for (case, fields) in &self.fields {
@@ -177,19 +181,32 @@ fn args(values: &[String]) -> String {
 }
 
 impl Binding<'_> {
-    pub fn emit(&self, record: &Record, out: &mut String) -> Result<(), String> {
+    pub fn emit(
+        &self,
+        record: &Record,
+        nested: &[Nested<'_>],
+        out: &mut String,
+    ) -> Result<(), String> {
         let Self { name, rust, paths } = self;
         if record.cases || record.fields.iter().any(|(_, types)| types != &[0]) {
             return Err("an existing record must have only int fields".into());
         }
         for &(field, path) in *paths {
-            if !record.fields.iter().any(|f| f.0 == field) || !path.split('.').all(identifier) {
-                return Err(format!("unknown field or invalid path {field} -> {path}"));
+            if !record.fields.iter().any(|f| f.0 == field) {
+                return Err(format!(
+                    "the rules have no field {field} in it, check the pairs for `bind` in the \
+                     build script"
+                ));
+            }
+            if !path.split('.').all(identifier) {
+                return Err(format!(
+                    "`{path}` for {field} has to be names of fields in Rust with dots between \
+                     them, such as `held.move_x`"
+                ));
             }
         }
-        let mut back = String::new();
         let mut used = std::collections::BTreeSet::new();
-        let nested = paths.iter().any(|p| p.1.contains('.'));
+        let mut fields = Vec::new();
         writeln!(out, "impl From<{rust}> for {name} {{\n    fn from(value: {rust}) -> Self {{\n        Self {{").unwrap();
         for (field, _) in &record.fields {
             let path = paths
@@ -203,35 +220,77 @@ impl Binding<'_> {
                 return Err(format!("invalid or duplicate binding {field} -> {path}"));
             }
             writeln!(out, "            {field}: i64::from(value.{path}),").unwrap();
-            let checked = format!(
-                "value.{field}.try_into().map_err(|_| \"{name}.{field} out of range\".to_string())?"
-            );
-            if nested {
-                writeln!(back, "        result.{path} = {checked};").unwrap();
-            } else {
-                writeln!(back, "            {path}: {checked},").unwrap();
-            }
+            fields.push((path, field.as_str()));
         }
         out.push_str("        }\n    }\n}\n\n");
+        let nested: Vec<_> = nested.iter().filter(|n| n.name == *name).collect();
+        for Nested { path, .. } in &nested {
+            let inside = format!("{path}.");
+            if !fields.iter().any(|f| f.0.starts_with(&inside)) {
+                return Err(format!("no path goes through `{path}`"));
+            }
+            if nested.iter().filter(|n| n.path == *path).count() > 1 {
+                return Err(format!(
+                    "`{path}` has more than one type, so keep only one .nested(\"{name}\", \"{path}\", ...)"
+                ));
+            }
+        }
         writeln!(
             out,
             "impl TryFrom<{name}> for {rust} {{
     type Error = String;
 
-    fn try_from(value: {name}) -> Result<Self, String> {{"
+    fn try_from(value: {name}) -> Result<Self, String> {{
+        Ok(Self {{{}
+        }})
+    }}
+}}
+",
+            self.literal("", &fields, &nested, 3)?
         )
         .unwrap();
-        if nested {
-            writeln!(
-                out,
-                "        let mut result = Self::default();\n{back}        Ok(result)"
-            )
-            .unwrap();
-        } else {
-            writeln!(out, "        Ok(Self {{\n{back}        }})").unwrap();
-        }
-        out.push_str("    }\n}\n\n");
         Ok(())
+    }
+
+    /// The fields of the Rust record at `prefix`, which is empty or ends with a dot. It is a
+    /// literal without a default, so rustc refuses it if a field is missing.
+    fn literal(
+        &self,
+        prefix: &str,
+        fields: &[(String, &str)],
+        nested: &[&Nested<'_>],
+        depth: usize,
+    ) -> Result<String, String> {
+        let Self { name, .. } = self;
+        let space = "    ".repeat(depth);
+        let mut out = format!(" // Each field of this record needs one of {name} in the rules.");
+        let mut done = Vec::new();
+        for (path, field) in fields {
+            let Some(rest) = path.strip_prefix(prefix) else {
+                continue;
+            };
+            let first = rest.split('.').next().unwrap_or(rest);
+            if first == rest {
+                write!(out, "\n{space}{first}: value.{field}.try_into().map_err(|_| \"{name}.{field} out of range\".to_string())?,").unwrap();
+                continue;
+            }
+            if done.contains(&first) {
+                continue;
+            }
+            done.push(first);
+            let at = format!("{prefix}{first}");
+            if fields.iter().any(|f| f.0 == at) {
+                return Err(format!("`{at}` is a number and a record"));
+            }
+            let Some(Nested { rust, .. }) = nested.iter().find(|n| n.path == at) else {
+                return Err(format!(
+                    "the Rust type of `{at}` is missing, add .nested(\"{name}\", \"{at}\", \"crate::...\")"
+                ));
+            };
+            let inner = self.literal(&format!("{at}."), fields, nested, depth + 1)?;
+            write!(out, "\n{space}{first}: {rust} {{{inner}\n{space}}},").unwrap();
+        }
+        Ok(out)
     }
 }
 

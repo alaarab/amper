@@ -1,0 +1,17 @@
+enum write_bits { Aa, Bb }
+enum write_change { Aa, Bb }
+enum write_masks { Aa, Bb }
+enum write_new { Aa, Bb }
+enum write_spawn { Aa, Bb }
+enum writeln { Aa, Bb }
+enum writer { Aa, Bb }
+enum writes { Aa, Bb }
+enum written { Aa, Bb }
+enum wrong { Aa, Bb }
+enum x { Aa, Bb }
+enum zero { Aa, Bb }
+enum zip { Aa, Bb }
+enum Zmode { Go(Zin), Stop }
+enum Zflat { Up, Down }
+interface Zin { a: number, s: string }
+interface Zmix { a: int, b: number, c: boolean, d: string, e: int[], m: Zmode, f: Zflat, l: Zin[] }

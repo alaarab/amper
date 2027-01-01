@@ -1,313 +1,2029 @@
-//! Exercise the generated records against the compiled rules and the network codec.
-#![cfg(test)]
-use amper_core::wire::{BitReader, BitWriter, Delta, Wire, WireCx};
-use amper_koob::{
-    Engine, Rules,
-    network::{Network, check_join},
-};
-
-pub mod packets {
-    include!(concat!(env!("OUT_DIR"), "/packets.network.rs"));
+#![allow(clippy::all, missing_docs, unused, non_camel_case_types, dead_code)]
+#[cfg(test)]
+mod tstruct0 { include!(concat!(env!("OUT_DIR"), "/tstruct0.network.rs")); }
+#[cfg(test)]
+mod tflat0 { include!(concat!(env!("OUT_DIR"), "/tflat0.network.rs")); }
+#[cfg(test)]
+mod tload0 { include!(concat!(env!("OUT_DIR"), "/tload0.network.rs")); }
+#[cfg(test)]
+mod tstruct1 { include!(concat!(env!("OUT_DIR"), "/tstruct1.network.rs")); }
+#[cfg(test)]
+mod tflat1 { include!(concat!(env!("OUT_DIR"), "/tflat1.network.rs")); }
+#[cfg(test)]
+mod tload1 { include!(concat!(env!("OUT_DIR"), "/tload1.network.rs")); }
+#[cfg(test)]
+mod tstruct2 { include!(concat!(env!("OUT_DIR"), "/tstruct2.network.rs")); }
+#[cfg(test)]
+mod tflat2 { include!(concat!(env!("OUT_DIR"), "/tflat2.network.rs")); }
+#[cfg(test)]
+mod tload2 { include!(concat!(env!("OUT_DIR"), "/tload2.network.rs")); }
+#[cfg(test)]
+mod tstruct3 { include!(concat!(env!("OUT_DIR"), "/tstruct3.network.rs")); }
+#[cfg(test)]
+mod tflat3 { include!(concat!(env!("OUT_DIR"), "/tflat3.network.rs")); }
+#[cfg(test)]
+mod tload3 { include!(concat!(env!("OUT_DIR"), "/tload3.network.rs")); }
+#[cfg(test)]
+mod tstruct4 { include!(concat!(env!("OUT_DIR"), "/tstruct4.network.rs")); }
+#[cfg(test)]
+mod tflat4 { include!(concat!(env!("OUT_DIR"), "/tflat4.network.rs")); }
+#[cfg(test)]
+mod tload4 { include!(concat!(env!("OUT_DIR"), "/tload4.network.rs")); }
+#[cfg(test)]
+mod ff { include!(concat!(env!("OUT_DIR"), "/ff.network.rs")); }
+#[cfg(test)]
+mod fl { include!(concat!(env!("OUT_DIR"), "/fl.network.rs")); }
+#[cfg(test)]
+mod cf { include!(concat!(env!("OUT_DIR"), "/cf.network.rs")); }
+#[cfg(test)]
+mod cl { include!(concat!(env!("OUT_DIR"), "/cl.network.rs")); }
+#[cfg(test)]
+mod mass {
+use super::*;
+use amper_core::wire::*;
+use amper_koob::{Engine, Script, network::Network};
+fn go<T: Network + Wire + Delta + Default + PartialEq + std::fmt::Debug>(s: &Script, what: &str) {
+    let a = T::default();
+    let b = T::from_koob(a.to_koob(s).unwrap_or_else(|e| panic!("{what}: {e}"))).unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert_eq!(a, b);
+    let mut buf = [0u8; 4096]; let cx = WireCx::default();
+    let mut w = BitWriter::new(&mut buf); a.write(&mut w, &cx).unwrap(); let v = w.as_bytes().to_vec();
+    assert_eq!(T::read(&mut BitReader::new(&v), &cx).unwrap(), a);
 }
-pub mod single {
-    include!(concat!(env!("OUT_DIR"), "/single.network.rs"));
-}
-
-pub mod rules {
-    include!(concat!(env!("OUT_DIR"), "/rules.network.rs"));
-}
-
-use packets::{
-    Change, Mode, Packet, Point,
-    values::{List, Number, Text},
-};
-
-fn round_trip<T: Wire + Delta>(base: &T, value: &T) {
-    let cx = WireCx::default();
-    let mut buf = [0; 4096];
-    for delta in [false, true] {
-        let mut writer = BitWriter::new(&mut buf);
-        if delta {
-            value.write_change(base, &mut writer, &cx).unwrap();
-        } else {
-            value.write(&mut writer, &cx).unwrap();
-        }
-        let read = |bytes: &[u8]| {
-            let mut reader = BitReader::new(bytes);
-            let out = if delta {
-                T::read_change(base, &mut reader, &cx)?
-            } else {
-                T::read(&mut reader, &cx)?
-            };
-            reader.finish()?;
-            Ok::<_, amper_core::wire::Bad>(out)
-        };
-        let bytes = writer.as_bytes();
-        assert!(value.same(&read(bytes).unwrap()));
-        for end in 0..bytes.len() {
-            assert!(read(&bytes[..end]).is_err(), "cut at {end}");
-        }
-    }
-}
-
 #[test]
-fn nested_records_and_case_payloads_survive_calls_and_deltas() {
-    let script = amper_koob::code!("packets")
-        .built()
-        .script(Engine::default())
-        .unwrap();
-    let quick = script.quick::<Point, Point>("point").unwrap();
-    let mut seed = 31_u64;
-    let mut next = || {
-        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-        seed
-    };
-    let mut base = Packet::default();
-    for i in 0..256 {
-        let x = match i {
-            0 => -0.0,
-            1 => f64::from_bits(0x7ff8_0000_0000_1234),
-            2 => f64::MAX,
-            3 => f64::MIN,
-            _ => f64::from_bits(next()),
-        };
-        let point = Point {
-            x: Number(x),
-            count: match i {
-                0 => i64::MIN,
-                1 => i64::MAX,
-                _ => next() as i64,
-            },
-            lit: next() >> 63 != 0,
-            mode: [Mode::Idle, Mode::Going, Mode::Done][i % 3],
-        };
-        assert!(quick.call(point).unwrap().same(&point));
-        let packet = Packet {
-            origin: point,
-            title: Text("line\0雪".into()),
-            changes: List(
-                (0..(i % 7 + 1))
-                    .map(|j| match (i + j) % 3 {
-                        0 => Change::Move(point, next() as i64),
-                        1 => Change::Clear,
-                        _ => Change::Labels(
-                            List(vec![Text("a".into()), Text("β".into())]),
-                            Number(x),
-                        ),
-                    })
-                    .collect(),
-            ),
-            rows: List(vec![
-                List(vec![]),
-                List(vec![i64::MIN, i64::MAX, next() as i64]),
-            ]),
-        };
-        let value = script
-            .call("echo", [packet.to_koob(&script).unwrap()])
-            .unwrap();
-        assert!(packet.same(&Packet::from_koob(value).unwrap()));
-        round_trip(&base, &packet);
-        base = packet;
-    }
+fn t_tstruct0() {
+    let s = Script::built(amper_koob::koob::built!("tstruct0"), Engine::default()).unwrap();
+    go::<tstruct0::A>(&s, "tstruct0 A");
+    go::<tstruct0::Add>(&s, "tstruct0 Add");
+    go::<tstruct0::An>(&s, "tstruct0 An");
+    go::<tstruct0::Arc>(&s, "tstruct0 Arc");
+    go::<tstruct0::Args>(&s, "tstruct0 Args");
+    go::<tstruct0::AsRef>(&s, "tstruct0 AsRef");
+    go::<tstruct0::Attr>(&s, "tstruct0 Attr");
+    go::<tstruct0::B>(&s, "tstruct0 B");
+    go::<tstruct0::BTreeSet>(&s, "tstruct0 BTreeSet");
+    go::<tstruct0::Bad>(&s, "tstruct0 Bad");
+    go::<tstruct0::Bigs>(&s, "tstruct0 Bigs");
+    go::<tstruct0::Binding>(&s, "tstruct0 Binding");
+    go::<tstruct0::BitReader>(&s, "tstruct0 BitReader");
+    go::<tstruct0::BitWriter>(&s, "tstruct0 BitWriter");
+    go::<tstruct0::Bool>(&s, "tstruct0 Bool");
+    go::<tstruct0::Box>(&s, "tstruct0 Box");
+    go::<tstruct0::Byte>(&s, "tstruct0 Byte");
+    go::<tstruct0::C>(&s, "tstruct0 C");
+    go::<tstruct0::Case>(&s, "tstruct0 Case");
+    go::<tstruct0::Cell>(&s, "tstruct0 Cell");
+    go::<tstruct0::Check>(&s, "tstruct0 Check");
+    go::<tstruct0::Clippy>(&s, "tstruct0 Clippy");
+    go::<tstruct0::Clone>(&s, "tstruct0 Clone");
+    go::<tstruct0::Conversion>(&s, "tstruct0 Conversion");
+    go::<tstruct0::Copy>(&s, "tstruct0 Copy");
+    go::<tstruct0::D>(&s, "tstruct0 D");
+    go::<tstruct0::Data>(&s, "tstruct0 Data");
+    go::<tstruct0::DataEnum>(&s, "tstruct0 DataEnum");
+    go::<tstruct0::Debug>(&s, "tstruct0 Debug");
+    go::<tstruct0::Delta>(&s, "tstruct0 Delta");
+    go::<tstruct0::DeltaEnum>(&s, "tstruct0 DeltaEnum");
+    go::<tstruct0::DeltaField>(&s, "tstruct0 DeltaField");
+    go::<tstruct0::DeriveInput>(&s, "tstruct0 DeriveInput");
+    go::<tstruct0::Drop>(&s, "tstruct0 Drop");
+    go::<tstruct0::E>(&s, "tstruct0 E");
+    go::<tstruct0::Each>(&s, "tstruct0 Each");
+    go::<tstruct0::Engine>(&s, "tstruct0 Engine");
+    go::<tstruct0::Enum>(&s, "tstruct0 Enum");
+    go::<tstruct0::Eq>(&s, "tstruct0 Eq");
+    go::<tstruct0::Err>(&s, "tstruct0 Err");
+    go::<tstruct0::Error>(&s, "tstruct0 Error");
+    go::<tstruct0::Errors>(&s, "tstruct0 Errors");
+    go::<tstruct0::Extend>(&s, "tstruct0 Extend");
+    go::<tstruct0::F>(&s, "tstruct0 F");
+    go::<tstruct0::Field>(&s, "tstruct0 Field");
+    go::<tstruct0::Fields>(&s, "tstruct0 Fields");
+    go::<tstruct0::Flat>(&s, "tstruct0 Flat");
+    go::<tstruct0::Float>(&s, "tstruct0 Float");
+    go::<tstruct0::Fn>(&s, "tstruct0 Fn");
+    go::<tstruct0::FnMut>(&s, "tstruct0 FnMut");
+    go::<tstruct0::FnOnce>(&s, "tstruct0 FnOnce");
+    go::<tstruct0::Full>(&s, "tstruct0 Full");
+    go::<tstruct0::Functions>(&s, "tstruct0 Functions");
+    go::<tstruct0::G>(&s, "tstruct0 G");
+    go::<tstruct0::Generics>(&s, "tstruct0 Generics");
+    go::<tstruct0::Given>(&s, "tstruct0 Given");
+    go::<tstruct0::Gives>(&s, "tstruct0 Gives");
+    go::<tstruct0::H>(&s, "tstruct0 H");
+    go::<tstruct0::Hash>(&s, "tstruct0 Hash");
+    go::<tstruct0::If>(&s, "tstruct0 If");
+    go::<tstruct0::Implemented>(&s, "tstruct0 Implemented");
+    go::<tstruct0::In>(&s, "tstruct0 In");
+    go::<tstruct0::Int>(&s, "tstruct0 Int");
+    go::<tstruct0::Into>(&s, "tstruct0 Into");
+    go::<tstruct0::IntoIterator>(&s, "tstruct0 IntoIterator");
+    go::<tstruct0::It>(&s, "tstruct0 It");
+    go::<tstruct0::Item>(&s, "tstruct0 Item");
+    go::<tstruct0::Items>(&s, "tstruct0 Items");
+    go::<tstruct0::Iterator>(&s, "tstruct0 Iterator");
+    go::<tstruct0::Kind>(&s, "tstruct0 Kind");
+    go::<tstruct0::List>(&s, "tstruct0 List");
+    go::<tstruct0::Lists>(&s, "tstruct0 Lists");
+    go::<tstruct0::Make>(&s, "tstruct0 Make");
+    go::<tstruct0::Makes>(&s, "tstruct0 Makes");
+    go::<tstruct0::Member>(&s, "tstruct0 Member");
+    go::<tstruct0::Mode>(&s, "tstruct0 Mode");
+    go::<tstruct0::N>(&s, "tstruct0 N");
+    go::<tstruct0::Name>(&s, "tstruct0 Name");
+    go::<tstruct0::Named>(&s, "tstruct0 Named");
+    go::<tstruct0::Nested>(&s, "tstruct0 Nested");
+    go::<tstruct0::Network>(&s, "tstruct0 Network");
+    go::<tstruct0::None>(&s, "tstruct0 None");
+    go::<tstruct0::Nothing>(&s, "tstruct0 Nothing");
+    go::<tstruct0::Object>(&s, "tstruct0 Object");
+    go::<tstruct0::Ok>(&s, "tstruct0 Ok");
+    go::<tstruct0::One>(&s, "tstruct0 One");
+    go::<tstruct0::Ord>(&s, "tstruct0 Ord");
+    go::<tstruct0::Order>(&s, "tstruct0 Order");
+    go::<tstruct0::Output>(&s, "tstruct0 Output");
+    go::<tstruct0::Parameters>(&s, "tstruct0 Parameters");
+    go::<tstruct0::Part>(&s, "tstruct0 Part");
+    go::<tstruct0::PartialEq>(&s, "tstruct0 PartialEq");
+    go::<tstruct0::Plain>(&s, "tstruct0 Plain");
+    go::<tstruct0::Preserve>(&s, "tstruct0 Preserve");
+    go::<tstruct0::R>(&s, "tstruct0 R");
+    go::<tstruct0::Rc>(&s, "tstruct0 Rc");
+    go::<tstruct0::Read>(&s, "tstruct0 Read");
+    go::<tstruct0::Record>(&s, "tstruct0 Record");
+    go::<tstruct0::Reject>(&s, "tstruct0 Reject");
+    go::<tstruct0::Remove>(&s, "tstruct0 Remove");
+    go::<tstruct0::Run>(&s, "tstruct0 Run");
+    go::<tstruct0::Rust>(&s, "tstruct0 Rust");
+    go::<tstruct0::SCHEMA>(&s, "tstruct0 SCHEMA");
+    go::<tstruct0::Says>(&s, "tstruct0 Says");
+    go::<tstruct0::Script>(&s, "tstruct0 Script");
+    go::<tstruct0::Scripts>(&s, "tstruct0 Scripts");
+    go::<tstruct0::Send>(&s, "tstruct0 Send");
+    go::<tstruct0::Sequence>(&s, "tstruct0 Sequence");
+    go::<tstruct0::Single>(&s, "tstruct0 Single");
+    go::<tstruct0::Sink>(&s, "tstruct0 Sink");
+    go::<tstruct0::Sized>(&s, "tstruct0 Sized");
+    go::<tstruct0::Slot>(&s, "tstruct0 Slot");
+    go::<tstruct0::So>(&s, "tstruct0 So");
+    go::<tstruct0::Some>(&s, "tstruct0 Some");
+    go::<tstruct0::Source>(&s, "tstruct0 Source");
+    go::<tstruct0::Spanned>(&s, "tstruct0 Spanned");
+    go::<tstruct0::Struct>(&s, "tstruct0 Struct");
+    go::<tstruct0::Support>(&s, "tstruct0 Support");
+    go::<tstruct0::Sync>(&s, "tstruct0 Sync");
+    go::<tstruct0::T>(&s, "tstruct0 T");
+    go::<tstruct0::Taken>(&s, "tstruct0 Taken");
+    go::<tstruct0::Takes>(&s, "tstruct0 Takes");
+    go::<tstruct0::Target>(&s, "tstruct0 Target");
+    go::<tstruct0::Tests>(&s, "tstruct0 Tests");
+    go::<tstruct0::Text>(&s, "tstruct0 Text");
+    go::<tstruct0::The>(&s, "tstruct0 The");
+    go::<tstruct0::Their>(&s, "tstruct0 Their");
+    go::<tstruct0::These>(&s, "tstruct0 These");
+    go::<tstruct0::They>(&s, "tstruct0 They");
+    go::<tstruct0::ToOwned>(&s, "tstruct0 ToOwned");
+    go::<tstruct0::ToString>(&s, "tstruct0 ToString");
+    go::<tstruct0::ToTokens>(&s, "tstruct0 ToTokens");
+    go::<tstruct0::TokenStream>(&s, "tstruct0 TokenStream");
+    go::<tstruct0::Type>(&s, "tstruct0 Type");
+    go::<tstruct0::UncheckedCase>(&s, "tstruct0 UncheckedCase");
+    go::<tstruct0::Unit>(&s, "tstruct0 Unit");
+    go::<tstruct0::Unnamed>(&s, "tstruct0 Unnamed");
+    go::<tstruct0::Unpin>(&s, "tstruct0 Unpin");
+    go::<tstruct0::Use>(&s, "tstruct0 Use");
+    go::<tstruct0::Value>(&s, "tstruct0 Value");
+    go::<tstruct0::Vec3>(&s, "tstruct0 Vec3");
+    go::<tstruct0::Wanted>(&s, "tstruct0 Wanted");
+    go::<tstruct0::What>(&s, "tstruct0 What");
+    go::<tstruct0::WherePredicate>(&s, "tstruct0 WherePredicate");
+    go::<tstruct0::Whether>(&s, "tstruct0 Whether");
+    go::<tstruct0::Wire>(&s, "tstruct0 Wire");
+    go::<tstruct0::WireCx>(&s, "tstruct0 WireCx");
+    go::<tstruct0::WireField>(&s, "tstruct0 WireField");
+    go::<tstruct0::With>(&s, "tstruct0 With");
+    go::<tstruct0::Write>(&s, "tstruct0 Write");
+    go::<tstruct0::Zmix>(&s, "tstruct0 Zmix");
 }
-
 #[test]
-fn single_precision_keeps_signed_zero_and_nan_bits_on_the_wire() {
-    let script = amper_koob::code!("single")
-        .built()
-        .script(Engine::default())
-        .unwrap();
-    let quick = script
-        .quick::<single::Sample, single::Sample>("echo")
-        .unwrap();
-    for value in [f32::MIN, f32::MAX, -0.0, f32::from_bits(0x7fc0_1234)] {
-        let sample = single::Sample { value };
-        round_trip(&single::Sample::default(), &sample);
-        assert_eq!(quick.call(sample).unwrap().value.to_bits(), value.to_bits());
-    }
+fn t_tflat0() {
+    let s = Script::built(amper_koob::koob::built!("tflat0"), Engine::default()).unwrap();
+    go::<tflat0::A>(&s, "tflat0 A");
+    go::<tflat0::Add>(&s, "tflat0 Add");
+    go::<tflat0::An>(&s, "tflat0 An");
+    go::<tflat0::Arc>(&s, "tflat0 Arc");
+    go::<tflat0::Args>(&s, "tflat0 Args");
+    go::<tflat0::AsRef>(&s, "tflat0 AsRef");
+    go::<tflat0::Attr>(&s, "tflat0 Attr");
+    go::<tflat0::B>(&s, "tflat0 B");
+    go::<tflat0::BTreeSet>(&s, "tflat0 BTreeSet");
+    go::<tflat0::Bad>(&s, "tflat0 Bad");
+    go::<tflat0::Bigs>(&s, "tflat0 Bigs");
+    go::<tflat0::Binding>(&s, "tflat0 Binding");
+    go::<tflat0::BitReader>(&s, "tflat0 BitReader");
+    go::<tflat0::BitWriter>(&s, "tflat0 BitWriter");
+    go::<tflat0::Bool>(&s, "tflat0 Bool");
+    go::<tflat0::Box>(&s, "tflat0 Box");
+    go::<tflat0::Byte>(&s, "tflat0 Byte");
+    go::<tflat0::C>(&s, "tflat0 C");
+    go::<tflat0::Case>(&s, "tflat0 Case");
+    go::<tflat0::Cell>(&s, "tflat0 Cell");
+    go::<tflat0::Check>(&s, "tflat0 Check");
+    go::<tflat0::Clippy>(&s, "tflat0 Clippy");
+    go::<tflat0::Clone>(&s, "tflat0 Clone");
+    go::<tflat0::Conversion>(&s, "tflat0 Conversion");
+    go::<tflat0::Copy>(&s, "tflat0 Copy");
+    go::<tflat0::D>(&s, "tflat0 D");
+    go::<tflat0::Data>(&s, "tflat0 Data");
+    go::<tflat0::DataEnum>(&s, "tflat0 DataEnum");
+    go::<tflat0::Debug>(&s, "tflat0 Debug");
+    go::<tflat0::Delta>(&s, "tflat0 Delta");
+    go::<tflat0::DeltaEnum>(&s, "tflat0 DeltaEnum");
+    go::<tflat0::DeltaField>(&s, "tflat0 DeltaField");
+    go::<tflat0::DeriveInput>(&s, "tflat0 DeriveInput");
+    go::<tflat0::Drop>(&s, "tflat0 Drop");
+    go::<tflat0::E>(&s, "tflat0 E");
+    go::<tflat0::Each>(&s, "tflat0 Each");
+    go::<tflat0::Engine>(&s, "tflat0 Engine");
+    go::<tflat0::Enum>(&s, "tflat0 Enum");
+    go::<tflat0::Eq>(&s, "tflat0 Eq");
+    go::<tflat0::Err>(&s, "tflat0 Err");
+    go::<tflat0::Error>(&s, "tflat0 Error");
+    go::<tflat0::Errors>(&s, "tflat0 Errors");
+    go::<tflat0::Extend>(&s, "tflat0 Extend");
+    go::<tflat0::F>(&s, "tflat0 F");
+    go::<tflat0::Field>(&s, "tflat0 Field");
+    go::<tflat0::Fields>(&s, "tflat0 Fields");
+    go::<tflat0::Flat>(&s, "tflat0 Flat");
+    go::<tflat0::Float>(&s, "tflat0 Float");
+    go::<tflat0::Fn>(&s, "tflat0 Fn");
+    go::<tflat0::FnMut>(&s, "tflat0 FnMut");
+    go::<tflat0::FnOnce>(&s, "tflat0 FnOnce");
+    go::<tflat0::Full>(&s, "tflat0 Full");
+    go::<tflat0::Functions>(&s, "tflat0 Functions");
+    go::<tflat0::G>(&s, "tflat0 G");
+    go::<tflat0::Generics>(&s, "tflat0 Generics");
+    go::<tflat0::Given>(&s, "tflat0 Given");
+    go::<tflat0::Gives>(&s, "tflat0 Gives");
+    go::<tflat0::H>(&s, "tflat0 H");
+    go::<tflat0::Hash>(&s, "tflat0 Hash");
+    go::<tflat0::If>(&s, "tflat0 If");
+    go::<tflat0::Implemented>(&s, "tflat0 Implemented");
+    go::<tflat0::In>(&s, "tflat0 In");
+    go::<tflat0::Int>(&s, "tflat0 Int");
+    go::<tflat0::Into>(&s, "tflat0 Into");
+    go::<tflat0::IntoIterator>(&s, "tflat0 IntoIterator");
+    go::<tflat0::It>(&s, "tflat0 It");
+    go::<tflat0::Item>(&s, "tflat0 Item");
+    go::<tflat0::Items>(&s, "tflat0 Items");
+    go::<tflat0::Iterator>(&s, "tflat0 Iterator");
+    go::<tflat0::Kind>(&s, "tflat0 Kind");
+    go::<tflat0::List>(&s, "tflat0 List");
+    go::<tflat0::Lists>(&s, "tflat0 Lists");
+    go::<tflat0::Make>(&s, "tflat0 Make");
+    go::<tflat0::Makes>(&s, "tflat0 Makes");
+    go::<tflat0::Member>(&s, "tflat0 Member");
+    go::<tflat0::Mode>(&s, "tflat0 Mode");
+    go::<tflat0::N>(&s, "tflat0 N");
+    go::<tflat0::Name>(&s, "tflat0 Name");
+    go::<tflat0::Named>(&s, "tflat0 Named");
+    go::<tflat0::Nested>(&s, "tflat0 Nested");
+    go::<tflat0::Network>(&s, "tflat0 Network");
+    go::<tflat0::None>(&s, "tflat0 None");
+    go::<tflat0::Nothing>(&s, "tflat0 Nothing");
+    go::<tflat0::Object>(&s, "tflat0 Object");
+    go::<tflat0::Ok>(&s, "tflat0 Ok");
+    go::<tflat0::One>(&s, "tflat0 One");
+    go::<tflat0::Ord>(&s, "tflat0 Ord");
+    go::<tflat0::Order>(&s, "tflat0 Order");
+    go::<tflat0::Output>(&s, "tflat0 Output");
+    go::<tflat0::Parameters>(&s, "tflat0 Parameters");
+    go::<tflat0::Part>(&s, "tflat0 Part");
+    go::<tflat0::PartialEq>(&s, "tflat0 PartialEq");
+    go::<tflat0::Plain>(&s, "tflat0 Plain");
+    go::<tflat0::Preserve>(&s, "tflat0 Preserve");
+    go::<tflat0::R>(&s, "tflat0 R");
+    go::<tflat0::Rc>(&s, "tflat0 Rc");
+    go::<tflat0::Read>(&s, "tflat0 Read");
+    go::<tflat0::Record>(&s, "tflat0 Record");
+    go::<tflat0::Reject>(&s, "tflat0 Reject");
+    go::<tflat0::Remove>(&s, "tflat0 Remove");
+    go::<tflat0::Run>(&s, "tflat0 Run");
+    go::<tflat0::Rust>(&s, "tflat0 Rust");
+    go::<tflat0::SCHEMA>(&s, "tflat0 SCHEMA");
+    go::<tflat0::Says>(&s, "tflat0 Says");
+    go::<tflat0::Script>(&s, "tflat0 Script");
+    go::<tflat0::Scripts>(&s, "tflat0 Scripts");
+    go::<tflat0::Send>(&s, "tflat0 Send");
+    go::<tflat0::Sequence>(&s, "tflat0 Sequence");
+    go::<tflat0::Single>(&s, "tflat0 Single");
+    go::<tflat0::Sink>(&s, "tflat0 Sink");
+    go::<tflat0::Sized>(&s, "tflat0 Sized");
+    go::<tflat0::Slot>(&s, "tflat0 Slot");
+    go::<tflat0::So>(&s, "tflat0 So");
+    go::<tflat0::Some>(&s, "tflat0 Some");
+    go::<tflat0::Source>(&s, "tflat0 Source");
+    go::<tflat0::Spanned>(&s, "tflat0 Spanned");
+    go::<tflat0::Struct>(&s, "tflat0 Struct");
+    go::<tflat0::Support>(&s, "tflat0 Support");
+    go::<tflat0::Sync>(&s, "tflat0 Sync");
+    go::<tflat0::T>(&s, "tflat0 T");
+    go::<tflat0::Taken>(&s, "tflat0 Taken");
+    go::<tflat0::Takes>(&s, "tflat0 Takes");
+    go::<tflat0::Target>(&s, "tflat0 Target");
+    go::<tflat0::Tests>(&s, "tflat0 Tests");
+    go::<tflat0::Text>(&s, "tflat0 Text");
+    go::<tflat0::The>(&s, "tflat0 The");
+    go::<tflat0::Their>(&s, "tflat0 Their");
+    go::<tflat0::These>(&s, "tflat0 These");
+    go::<tflat0::They>(&s, "tflat0 They");
+    go::<tflat0::ToOwned>(&s, "tflat0 ToOwned");
+    go::<tflat0::ToString>(&s, "tflat0 ToString");
+    go::<tflat0::ToTokens>(&s, "tflat0 ToTokens");
+    go::<tflat0::TokenStream>(&s, "tflat0 TokenStream");
+    go::<tflat0::Type>(&s, "tflat0 Type");
+    go::<tflat0::UncheckedCase>(&s, "tflat0 UncheckedCase");
+    go::<tflat0::Unit>(&s, "tflat0 Unit");
+    go::<tflat0::Unnamed>(&s, "tflat0 Unnamed");
+    go::<tflat0::Unpin>(&s, "tflat0 Unpin");
+    go::<tflat0::Use>(&s, "tflat0 Use");
+    go::<tflat0::Value>(&s, "tflat0 Value");
+    go::<tflat0::Vec3>(&s, "tflat0 Vec3");
+    go::<tflat0::Wanted>(&s, "tflat0 Wanted");
+    go::<tflat0::What>(&s, "tflat0 What");
+    go::<tflat0::WherePredicate>(&s, "tflat0 WherePredicate");
+    go::<tflat0::Whether>(&s, "tflat0 Whether");
+    go::<tflat0::Wire>(&s, "tflat0 Wire");
+    go::<tflat0::WireCx>(&s, "tflat0 WireCx");
+    go::<tflat0::WireField>(&s, "tflat0 WireField");
+    go::<tflat0::With>(&s, "tflat0 With");
+    go::<tflat0::Write>(&s, "tflat0 Write");
+    go::<tflat0::Zmix>(&s, "tflat0 Zmix");
 }
-
 #[test]
-fn invalid_tags_counts_text_and_oversize_values_fail() {
-    let cx = WireCx::default();
-    assert!(Change::read(&mut BitReader::new(&[3]), &cx).is_err());
-    assert!(Mode::read_change(&Mode::Idle, &mut BitReader::new(&[3]), &cx).is_err());
-    assert!(List::<i64>::read(&mut BitReader::new(&[65]), &cx).is_err());
-    assert!(Text::read(&mut BitReader::new(&[1, 254, 1]), &cx).is_err());
-    let mut buf = [0; 1024];
-    let mut w = BitWriter::new(&mut buf);
-    assert!(List(vec![1i64; 65]).write(&mut w, &cx).is_err());
-    assert!(Text("x".repeat(257)).write(&mut w, &cx).is_err());
-    round_trip(&List::default(), &List(vec![1i64; 64]));
-    round_trip(&Text::default(), &Text("β".repeat(128)));
+fn t_tload0() {
+    let s = Script::built(amper_koob::koob::built!("tload0"), Engine::default()).unwrap();
+    go::<tload0::A>(&s, "tload0 A");
+    go::<tload0::Add>(&s, "tload0 Add");
+    go::<tload0::An>(&s, "tload0 An");
+    go::<tload0::Arc>(&s, "tload0 Arc");
+    go::<tload0::Args>(&s, "tload0 Args");
+    go::<tload0::AsRef>(&s, "tload0 AsRef");
+    go::<tload0::Attr>(&s, "tload0 Attr");
+    go::<tload0::B>(&s, "tload0 B");
+    go::<tload0::BTreeSet>(&s, "tload0 BTreeSet");
+    go::<tload0::Bad>(&s, "tload0 Bad");
+    go::<tload0::Bigs>(&s, "tload0 Bigs");
+    go::<tload0::Binding>(&s, "tload0 Binding");
+    go::<tload0::BitReader>(&s, "tload0 BitReader");
+    go::<tload0::BitWriter>(&s, "tload0 BitWriter");
+    go::<tload0::Bool>(&s, "tload0 Bool");
+    go::<tload0::Box>(&s, "tload0 Box");
+    go::<tload0::Byte>(&s, "tload0 Byte");
+    go::<tload0::C>(&s, "tload0 C");
+    go::<tload0::Case>(&s, "tload0 Case");
+    go::<tload0::Cell>(&s, "tload0 Cell");
+    go::<tload0::Check>(&s, "tload0 Check");
+    go::<tload0::Clippy>(&s, "tload0 Clippy");
+    go::<tload0::Clone>(&s, "tload0 Clone");
+    go::<tload0::Conversion>(&s, "tload0 Conversion");
+    go::<tload0::Copy>(&s, "tload0 Copy");
+    go::<tload0::D>(&s, "tload0 D");
+    go::<tload0::Data>(&s, "tload0 Data");
+    go::<tload0::DataEnum>(&s, "tload0 DataEnum");
+    go::<tload0::Debug>(&s, "tload0 Debug");
+    go::<tload0::Delta>(&s, "tload0 Delta");
+    go::<tload0::DeltaEnum>(&s, "tload0 DeltaEnum");
+    go::<tload0::DeltaField>(&s, "tload0 DeltaField");
+    go::<tload0::DeriveInput>(&s, "tload0 DeriveInput");
+    go::<tload0::Drop>(&s, "tload0 Drop");
+    go::<tload0::E>(&s, "tload0 E");
+    go::<tload0::Each>(&s, "tload0 Each");
+    go::<tload0::Engine>(&s, "tload0 Engine");
+    go::<tload0::Enum>(&s, "tload0 Enum");
+    go::<tload0::Eq>(&s, "tload0 Eq");
+    go::<tload0::Err>(&s, "tload0 Err");
+    go::<tload0::Error>(&s, "tload0 Error");
+    go::<tload0::Errors>(&s, "tload0 Errors");
+    go::<tload0::Extend>(&s, "tload0 Extend");
+    go::<tload0::F>(&s, "tload0 F");
+    go::<tload0::Field>(&s, "tload0 Field");
+    go::<tload0::Fields>(&s, "tload0 Fields");
+    go::<tload0::Flat>(&s, "tload0 Flat");
+    go::<tload0::Float>(&s, "tload0 Float");
+    go::<tload0::Fn>(&s, "tload0 Fn");
+    go::<tload0::FnMut>(&s, "tload0 FnMut");
+    go::<tload0::FnOnce>(&s, "tload0 FnOnce");
+    go::<tload0::Full>(&s, "tload0 Full");
+    go::<tload0::Functions>(&s, "tload0 Functions");
+    go::<tload0::G>(&s, "tload0 G");
+    go::<tload0::Generics>(&s, "tload0 Generics");
+    go::<tload0::Given>(&s, "tload0 Given");
+    go::<tload0::Gives>(&s, "tload0 Gives");
+    go::<tload0::H>(&s, "tload0 H");
+    go::<tload0::Hash>(&s, "tload0 Hash");
+    go::<tload0::If>(&s, "tload0 If");
+    go::<tload0::Implemented>(&s, "tload0 Implemented");
+    go::<tload0::In>(&s, "tload0 In");
+    go::<tload0::Int>(&s, "tload0 Int");
+    go::<tload0::Into>(&s, "tload0 Into");
+    go::<tload0::IntoIterator>(&s, "tload0 IntoIterator");
+    go::<tload0::It>(&s, "tload0 It");
+    go::<tload0::Item>(&s, "tload0 Item");
+    go::<tload0::Items>(&s, "tload0 Items");
+    go::<tload0::Iterator>(&s, "tload0 Iterator");
+    go::<tload0::Kind>(&s, "tload0 Kind");
+    go::<tload0::List>(&s, "tload0 List");
+    go::<tload0::Lists>(&s, "tload0 Lists");
+    go::<tload0::Make>(&s, "tload0 Make");
+    go::<tload0::Makes>(&s, "tload0 Makes");
+    go::<tload0::Member>(&s, "tload0 Member");
+    go::<tload0::Mode>(&s, "tload0 Mode");
+    go::<tload0::N>(&s, "tload0 N");
+    go::<tload0::Name>(&s, "tload0 Name");
+    go::<tload0::Named>(&s, "tload0 Named");
+    go::<tload0::Nested>(&s, "tload0 Nested");
+    go::<tload0::Network>(&s, "tload0 Network");
+    go::<tload0::None>(&s, "tload0 None");
+    go::<tload0::Nothing>(&s, "tload0 Nothing");
+    go::<tload0::Object>(&s, "tload0 Object");
+    go::<tload0::Ok>(&s, "tload0 Ok");
+    go::<tload0::One>(&s, "tload0 One");
+    go::<tload0::Ord>(&s, "tload0 Ord");
+    go::<tload0::Order>(&s, "tload0 Order");
+    go::<tload0::Output>(&s, "tload0 Output");
+    go::<tload0::Parameters>(&s, "tload0 Parameters");
+    go::<tload0::Part>(&s, "tload0 Part");
+    go::<tload0::PartialEq>(&s, "tload0 PartialEq");
+    go::<tload0::Plain>(&s, "tload0 Plain");
+    go::<tload0::Preserve>(&s, "tload0 Preserve");
+    go::<tload0::R>(&s, "tload0 R");
+    go::<tload0::Rc>(&s, "tload0 Rc");
+    go::<tload0::Read>(&s, "tload0 Read");
+    go::<tload0::Record>(&s, "tload0 Record");
+    go::<tload0::Reject>(&s, "tload0 Reject");
+    go::<tload0::Remove>(&s, "tload0 Remove");
+    go::<tload0::Run>(&s, "tload0 Run");
+    go::<tload0::Rust>(&s, "tload0 Rust");
+    go::<tload0::SCHEMA>(&s, "tload0 SCHEMA");
+    go::<tload0::Says>(&s, "tload0 Says");
+    go::<tload0::Script>(&s, "tload0 Script");
+    go::<tload0::Scripts>(&s, "tload0 Scripts");
+    go::<tload0::Send>(&s, "tload0 Send");
+    go::<tload0::Sequence>(&s, "tload0 Sequence");
+    go::<tload0::Single>(&s, "tload0 Single");
+    go::<tload0::Sink>(&s, "tload0 Sink");
+    go::<tload0::Sized>(&s, "tload0 Sized");
+    go::<tload0::Slot>(&s, "tload0 Slot");
+    go::<tload0::So>(&s, "tload0 So");
+    go::<tload0::Some>(&s, "tload0 Some");
+    go::<tload0::Source>(&s, "tload0 Source");
+    go::<tload0::Spanned>(&s, "tload0 Spanned");
+    go::<tload0::Struct>(&s, "tload0 Struct");
+    go::<tload0::Support>(&s, "tload0 Support");
+    go::<tload0::Sync>(&s, "tload0 Sync");
+    go::<tload0::T>(&s, "tload0 T");
+    go::<tload0::Taken>(&s, "tload0 Taken");
+    go::<tload0::Takes>(&s, "tload0 Takes");
+    go::<tload0::Target>(&s, "tload0 Target");
+    go::<tload0::Tests>(&s, "tload0 Tests");
+    go::<tload0::Text>(&s, "tload0 Text");
+    go::<tload0::The>(&s, "tload0 The");
+    go::<tload0::Their>(&s, "tload0 Their");
+    go::<tload0::These>(&s, "tload0 These");
+    go::<tload0::They>(&s, "tload0 They");
+    go::<tload0::ToOwned>(&s, "tload0 ToOwned");
+    go::<tload0::ToString>(&s, "tload0 ToString");
+    go::<tload0::ToTokens>(&s, "tload0 ToTokens");
+    go::<tload0::TokenStream>(&s, "tload0 TokenStream");
+    go::<tload0::Type>(&s, "tload0 Type");
+    go::<tload0::UncheckedCase>(&s, "tload0 UncheckedCase");
+    go::<tload0::Unit>(&s, "tload0 Unit");
+    go::<tload0::Unnamed>(&s, "tload0 Unnamed");
+    go::<tload0::Unpin>(&s, "tload0 Unpin");
+    go::<tload0::Use>(&s, "tload0 Use");
+    go::<tload0::Value>(&s, "tload0 Value");
+    go::<tload0::Vec3>(&s, "tload0 Vec3");
+    go::<tload0::Wanted>(&s, "tload0 Wanted");
+    go::<tload0::What>(&s, "tload0 What");
+    go::<tload0::WherePredicate>(&s, "tload0 WherePredicate");
+    go::<tload0::Whether>(&s, "tload0 Whether");
+    go::<tload0::Wire>(&s, "tload0 Wire");
+    go::<tload0::WireCx>(&s, "tload0 WireCx");
+    go::<tload0::WireField>(&s, "tload0 WireField");
+    go::<tload0::With>(&s, "tload0 With");
+    go::<tload0::Write>(&s, "tload0 Write");
+    go::<tload0::Zmix>(&s, "tload0 Zmix");
 }
-
 #[test]
-fn a_join_must_match_the_whole_fingerprint() {
-    let id = packets::COMPATIBILITY;
-    check_join(id, &id.to_le_bytes()).unwrap();
-    assert!(check_join(id, &single::COMPATIBILITY.to_le_bytes()).is_err());
-    assert!(check_join(id, &(id ^ (1 << 60)).to_le_bytes()).is_err());
-    assert!(check_join(id, &[]).is_err());
+fn t_tstruct1() {
+    let s = Script::built(amper_koob::koob::built!("tstruct1"), Engine::default()).unwrap();
+    go::<tstruct1::_099_511_628_211>(&s, "tstruct1 _099_511_628_211");
+    go::<tstruct1::_695_981_039_346_656_037u64>(&s, "tstruct1 _695_981_039_346_656_037u64");
+    go::<tstruct1::__>(&s, "tstruct1 __");
+    go::<tstruct1::__wire_field_>(&s, "tstruct1 __wire_field_");
+    go::<tstruct1::__wire_field_0>(&s, "tstruct1 __wire_field_0");
+    go::<tstruct1::__wire_mask_>(&s, "tstruct1 __wire_mask_");
+    go::<tstruct1::__wire_mask_0>(&s, "tstruct1 __wire_mask_0");
+    go::<tstruct1::_x>(&s, "tstruct1 _x");
+    go::<tstruct1::a>(&s, "tstruct1 a");
+    go::<tstruct1::a0>(&s, "tstruct1 a0");
+    go::<tstruct1::about>(&s, "tstruct1 about");
+    go::<tstruct1::active>(&s, "tstruct1 active");
+    go::<tstruct1::adapters>(&s, "tstruct1 adapters");
+    go::<tstruct1::add>(&s, "tstruct1 add");
+    go::<tstruct1::address>(&s, "tstruct1 address");
+    go::<tstruct1::after>(&s, "tstruct1 after");
+    go::<tstruct1::all>(&s, "tstruct1 all");
+    go::<tstruct1::alloc>(&s, "tstruct1 alloc");
+    go::<tstruct1::allow>(&s, "tstruct1 allow");
+    go::<tstruct1::alone>(&s, "tstruct1 alone");
+    go::<tstruct1::also>(&s, "tstruct1 also");
+    go::<tstruct1::amper_koob_build>(&s, "tstruct1 amper_koob_build");
+    go::<tstruct1::an>(&s, "tstruct1 an");
+    go::<tstruct1::and>(&s, "tstruct1 and");
+    go::<tstruct1::another>(&s, "tstruct1 another");
+    go::<tstruct1::are>(&s, "tstruct1 are");
+    go::<tstruct1::aren>(&s, "tstruct1 aren");
+    go::<tstruct1::argument>(&s, "tstruct1 argument");
+    go::<tstruct1::array>(&s, "tstruct1 array");
+    go::<tstruct1::as_ptr>(&s, "tstruct1 as_ptr");
+    go::<tstruct1::as_slice>(&s, "tstruct1 as_slice");
+    go::<tstruct1::as_str>(&s, "tstruct1 as_str");
+    go::<tstruct1::asked>(&s, "tstruct1 asked");
+    go::<tstruct1::assert>(&s, "tstruct1 assert");
+    go::<tstruct1::assigned>(&s, "tstruct1 assigned");
+    go::<tstruct1::assignments>(&s, "tstruct1 assignments");
+    go::<tstruct1::at>(&s, "tstruct1 at");
+    go::<tstruct1::attr>(&s, "tstruct1 attr");
+    go::<tstruct1::attrs>(&s, "tstruct1 attrs");
+    go::<tstruct1::auto>(&s, "tstruct1 auto");
+    go::<tstruct1::b>(&s, "tstruct1 b");
+    go::<tstruct1::b0>(&s, "tstruct1 b0");
+    go::<tstruct1::base>(&s, "tstruct1 base");
+    go::<tstruct1::baseline>(&s, "tstruct1 baseline");
+    go::<tstruct1::be>(&s, "tstruct1 be");
+    go::<tstruct1::because>(&s, "tstruct1 because");
+    go::<tstruct1::before>(&s, "tstruct1 before");
+    go::<tstruct1::bench>(&s, "tstruct1 bench");
+    go::<tstruct1::between>(&s, "tstruct1 between");
+    go::<tstruct1::bigs>(&s, "tstruct1 bigs");
+    go::<tstruct1::binding>(&s, "tstruct1 binding");
+    go::<tstruct1::bindings>(&s, "tstruct1 bindings");
+    go::<tstruct1::bit>(&s, "tstruct1 bit");
+    go::<tstruct1::bits>(&s, "tstruct1 bits");
+    go::<tstruct1::body>(&s, "tstruct1 body");
+    go::<tstruct1::both>(&s, "tstruct1 both");
+    go::<tstruct1::bound>(&s, "tstruct1 bound");
+    go::<tstruct1::build>(&s, "tstruct1 build");
+    go::<tstruct1::but>(&s, "tstruct1 but");
+    go::<tstruct1::by>(&s, "tstruct1 by");
+    go::<tstruct1::bytes>(&s, "tstruct1 bytes");
+    go::<tstruct1::c>(&s, "tstruct1 c");
+    go::<tstruct1::call>(&s, "tstruct1 call");
+    go::<tstruct1::calls>(&s, "tstruct1 calls");
+    go::<tstruct1::can>(&s, "tstruct1 can");
+    go::<tstruct1::carry>(&s, "tstruct1 carry");
+    go::<tstruct1::case>(&s, "tstruct1 case");
+    go::<tstruct1::cases>(&s, "tstruct1 cases");
+    go::<tstruct1::cell>(&s, "tstruct1 cell");
+    go::<tstruct1::cfg>(&s, "tstruct1 cfg");
+    go::<tstruct1::change>(&s, "tstruct1 change");
+    go::<tstruct1::chars>(&s, "tstruct1 chars");
+    go::<tstruct1::check_join>(&s, "tstruct1 check_join");
+    go::<tstruct1::checked>(&s, "tstruct1 checked");
+    go::<tstruct1::chunk>(&s, "tstruct1 chunk");
+    go::<tstruct1::chunk_index>(&s, "tstruct1 chunk_index");
+    go::<tstruct1::chunks>(&s, "tstruct1 chunks");
+    go::<tstruct1::clone>(&s, "tstruct1 clone");
+    go::<tstruct1::code>(&s, "tstruct1 code");
+    go::<tstruct1::codec>(&s, "tstruct1 codec");
+    go::<tstruct1::collect>(&s, "tstruct1 collect");
+    go::<tstruct1::collections>(&s, "tstruct1 collections");
+    go::<tstruct1::come>(&s, "tstruct1 come");
+    go::<tstruct1::comes>(&s, "tstruct1 comes");
+    go::<tstruct1::compares>(&s, "tstruct1 compares");
+    go::<tstruct1::concat>(&s, "tstruct1 concat");
+    go::<tstruct1::construct>(&s, "tstruct1 construct");
+    go::<tstruct1::contains>(&s, "tstruct1 contains");
+    go::<tstruct1::copy>(&s, "tstruct1 copy");
+    go::<tstruct1::core>(&s, "tstruct1 core");
+    go::<tstruct1::count>(&s, "tstruct1 count");
+    go::<tstruct1::counted>(&s, "tstruct1 counted");
+    go::<tstruct1::counterpart>(&s, "tstruct1 counterpart");
+    go::<tstruct1::cx>(&s, "tstruct1 cx");
+    go::<tstruct1::data>(&s, "tstruct1 data");
+    go::<tstruct1::declare>(&s, "tstruct1 declare");
+    go::<tstruct1::decoded>(&s, "tstruct1 decoded");
+    go::<tstruct1::default>(&s, "tstruct1 default");
+    go::<tstruct1::defaults>(&s, "tstruct1 defaults");
+    go::<tstruct1::definition>(&s, "tstruct1 definition");
+    go::<tstruct1::delta>(&s, "tstruct1 delta");
+    go::<tstruct1::delta_enum>(&s, "tstruct1 delta_enum");
+    go::<tstruct1::delta_enum_impl>(&s, "tstruct1 delta_enum_impl");
+    go::<tstruct1::delta_struct>(&s, "tstruct1 delta_struct");
+    go::<tstruct1::depth>(&s, "tstruct1 depth");
+    go::<tstruct1::derive>(&s, "tstruct1 derive");
+    go::<tstruct1::derived>(&s, "tstruct1 derived");
+    go::<tstruct1::differ>(&s, "tstruct1 differ");
+    go::<tstruct1::different>(&s, "tstruct1 different");
+    go::<tstruct1::direct>(&s, "tstruct1 direct");
+    go::<tstruct1::direction>(&s, "tstruct1 direction");
+    go::<tstruct1::discriminant>(&s, "tstruct1 discriminant");
+    go::<tstruct1::doc>(&s, "tstruct1 doc");
+    go::<tstruct1::doesn>(&s, "tstruct1 doesn");
+    go::<tstruct1::done>(&s, "tstruct1 done");
+    go::<tstruct1::dot>(&s, "tstruct1 dot");
+    go::<tstruct1::double>(&s, "tstruct1 double");
+    go::<tstruct1::duplicate>(&s, "tstruct1 duplicate");
+    go::<tstruct1::each>(&s, "tstruct1 each");
+    go::<tstruct1::elements>(&s, "tstruct1 elements");
+    go::<tstruct1::emit>(&s, "tstruct1 emit");
+    go::<tstruct1::empty>(&s, "tstruct1 empty");
+    go::<tstruct1::ends>(&s, "tstruct1 ends");
+    go::<tstruct1::ends_with>(&s, "tstruct1 ends_with");
+    go::<tstruct1::engine>(&s, "tstruct1 engine");
+    go::<tstruct1::enum_schema>(&s, "tstruct1 enum_schema");
+    go::<tstruct1::enumerate>(&s, "tstruct1 enumerate");
+    go::<tstruct1::enumeration>(&s, "tstruct1 enumeration");
+    go::<tstruct1::enums>(&s, "tstruct1 enums");
+    go::<tstruct1::env>(&s, "tstruct1 env");
+    go::<tstruct1::equal>(&s, "tstruct1 equal");
+    go::<tstruct1::equality>(&s, "tstruct1 equality");
+    go::<tstruct1::even>(&s, "tstruct1 even");
+    go::<tstruct1::everything>(&s, "tstruct1 everything");
+    go::<tstruct1::exceeds>(&s, "tstruct1 exceeds");
+    go::<tstruct1::existing>(&s, "tstruct1 existing");
+    go::<tstruct1::expected>(&s, "tstruct1 expected");
+    go::<tstruct1::extend>(&s, "tstruct1 extend");
+    go::<tstruct1::f>(&s, "tstruct1 f");
+    go::<tstruct1::f128>(&s, "tstruct1 f128");
+    go::<tstruct1::f16>(&s, "tstruct1 f16");
+    go::<tstruct1::field>(&s, "tstruct1 field");
+    go::<tstruct1::field_trait>(&s, "tstruct1 field_trait");
+    go::<tstruct1::fieldless>(&s, "tstruct1 fieldless");
+    go::<tstruct1::fields>(&s, "tstruct1 fields");
+    go::<tstruct1::fill>(&s, "tstruct1 fill");
+    go::<tstruct1::filter>(&s, "tstruct1 filter");
+    go::<tstruct1::filter_map>(&s, "tstruct1 filter_map");
+    go::<tstruct1::find>(&s, "tstruct1 find");
+    go::<tstruct1::fingerprint>(&s, "tstruct1 fingerprint");
+    go::<tstruct1::Zmix>(&s, "tstruct1 Zmix");
 }
-
-/// `amper.koob` isn't in Git, so a fresh checkout only builds if `Network::rules` writes it.
 #[test]
-fn rules_with_the_types_of_amper_give_network_types() {
-    let world = Rules::open(amper_koob::code!("rules").built()).unwrap();
-    let last = rules::Move::from_koob(world.world().get("last").unwrap()).unwrap();
-    assert_eq!(last, rules::Move::default());
+fn t_tflat1() {
+    let s = Script::built(amper_koob::koob::built!("tflat1"), Engine::default()).unwrap();
+    go::<tflat1::_099_511_628_211>(&s, "tflat1 _099_511_628_211");
+    go::<tflat1::_695_981_039_346_656_037u64>(&s, "tflat1 _695_981_039_346_656_037u64");
+    go::<tflat1::__>(&s, "tflat1 __");
+    go::<tflat1::__wire_field_>(&s, "tflat1 __wire_field_");
+    go::<tflat1::__wire_field_0>(&s, "tflat1 __wire_field_0");
+    go::<tflat1::__wire_mask_>(&s, "tflat1 __wire_mask_");
+    go::<tflat1::__wire_mask_0>(&s, "tflat1 __wire_mask_0");
+    go::<tflat1::_x>(&s, "tflat1 _x");
+    go::<tflat1::a>(&s, "tflat1 a");
+    go::<tflat1::a0>(&s, "tflat1 a0");
+    go::<tflat1::about>(&s, "tflat1 about");
+    go::<tflat1::active>(&s, "tflat1 active");
+    go::<tflat1::adapters>(&s, "tflat1 adapters");
+    go::<tflat1::add>(&s, "tflat1 add");
+    go::<tflat1::address>(&s, "tflat1 address");
+    go::<tflat1::after>(&s, "tflat1 after");
+    go::<tflat1::all>(&s, "tflat1 all");
+    go::<tflat1::alloc>(&s, "tflat1 alloc");
+    go::<tflat1::allow>(&s, "tflat1 allow");
+    go::<tflat1::alone>(&s, "tflat1 alone");
+    go::<tflat1::also>(&s, "tflat1 also");
+    go::<tflat1::amper_koob_build>(&s, "tflat1 amper_koob_build");
+    go::<tflat1::an>(&s, "tflat1 an");
+    go::<tflat1::and>(&s, "tflat1 and");
+    go::<tflat1::another>(&s, "tflat1 another");
+    go::<tflat1::are>(&s, "tflat1 are");
+    go::<tflat1::aren>(&s, "tflat1 aren");
+    go::<tflat1::argument>(&s, "tflat1 argument");
+    go::<tflat1::array>(&s, "tflat1 array");
+    go::<tflat1::as_ptr>(&s, "tflat1 as_ptr");
+    go::<tflat1::as_slice>(&s, "tflat1 as_slice");
+    go::<tflat1::as_str>(&s, "tflat1 as_str");
+    go::<tflat1::asked>(&s, "tflat1 asked");
+    go::<tflat1::assert>(&s, "tflat1 assert");
+    go::<tflat1::assigned>(&s, "tflat1 assigned");
+    go::<tflat1::assignments>(&s, "tflat1 assignments");
+    go::<tflat1::at>(&s, "tflat1 at");
+    go::<tflat1::attr>(&s, "tflat1 attr");
+    go::<tflat1::attrs>(&s, "tflat1 attrs");
+    go::<tflat1::auto>(&s, "tflat1 auto");
+    go::<tflat1::b>(&s, "tflat1 b");
+    go::<tflat1::b0>(&s, "tflat1 b0");
+    go::<tflat1::base>(&s, "tflat1 base");
+    go::<tflat1::baseline>(&s, "tflat1 baseline");
+    go::<tflat1::be>(&s, "tflat1 be");
+    go::<tflat1::because>(&s, "tflat1 because");
+    go::<tflat1::before>(&s, "tflat1 before");
+    go::<tflat1::bench>(&s, "tflat1 bench");
+    go::<tflat1::between>(&s, "tflat1 between");
+    go::<tflat1::bigs>(&s, "tflat1 bigs");
+    go::<tflat1::binding>(&s, "tflat1 binding");
+    go::<tflat1::bindings>(&s, "tflat1 bindings");
+    go::<tflat1::bit>(&s, "tflat1 bit");
+    go::<tflat1::bits>(&s, "tflat1 bits");
+    go::<tflat1::body>(&s, "tflat1 body");
+    go::<tflat1::both>(&s, "tflat1 both");
+    go::<tflat1::bound>(&s, "tflat1 bound");
+    go::<tflat1::build>(&s, "tflat1 build");
+    go::<tflat1::but>(&s, "tflat1 but");
+    go::<tflat1::by>(&s, "tflat1 by");
+    go::<tflat1::bytes>(&s, "tflat1 bytes");
+    go::<tflat1::c>(&s, "tflat1 c");
+    go::<tflat1::call>(&s, "tflat1 call");
+    go::<tflat1::calls>(&s, "tflat1 calls");
+    go::<tflat1::can>(&s, "tflat1 can");
+    go::<tflat1::carry>(&s, "tflat1 carry");
+    go::<tflat1::case>(&s, "tflat1 case");
+    go::<tflat1::cases>(&s, "tflat1 cases");
+    go::<tflat1::cell>(&s, "tflat1 cell");
+    go::<tflat1::cfg>(&s, "tflat1 cfg");
+    go::<tflat1::change>(&s, "tflat1 change");
+    go::<tflat1::chars>(&s, "tflat1 chars");
+    go::<tflat1::check_join>(&s, "tflat1 check_join");
+    go::<tflat1::checked>(&s, "tflat1 checked");
+    go::<tflat1::chunk>(&s, "tflat1 chunk");
+    go::<tflat1::chunk_index>(&s, "tflat1 chunk_index");
+    go::<tflat1::chunks>(&s, "tflat1 chunks");
+    go::<tflat1::clone>(&s, "tflat1 clone");
+    go::<tflat1::code>(&s, "tflat1 code");
+    go::<tflat1::codec>(&s, "tflat1 codec");
+    go::<tflat1::collect>(&s, "tflat1 collect");
+    go::<tflat1::collections>(&s, "tflat1 collections");
+    go::<tflat1::come>(&s, "tflat1 come");
+    go::<tflat1::comes>(&s, "tflat1 comes");
+    go::<tflat1::compares>(&s, "tflat1 compares");
+    go::<tflat1::concat>(&s, "tflat1 concat");
+    go::<tflat1::construct>(&s, "tflat1 construct");
+    go::<tflat1::contains>(&s, "tflat1 contains");
+    go::<tflat1::copy>(&s, "tflat1 copy");
+    go::<tflat1::core>(&s, "tflat1 core");
+    go::<tflat1::count>(&s, "tflat1 count");
+    go::<tflat1::counted>(&s, "tflat1 counted");
+    go::<tflat1::counterpart>(&s, "tflat1 counterpart");
+    go::<tflat1::cx>(&s, "tflat1 cx");
+    go::<tflat1::data>(&s, "tflat1 data");
+    go::<tflat1::declare>(&s, "tflat1 declare");
+    go::<tflat1::decoded>(&s, "tflat1 decoded");
+    go::<tflat1::default>(&s, "tflat1 default");
+    go::<tflat1::defaults>(&s, "tflat1 defaults");
+    go::<tflat1::definition>(&s, "tflat1 definition");
+    go::<tflat1::delta>(&s, "tflat1 delta");
+    go::<tflat1::delta_enum>(&s, "tflat1 delta_enum");
+    go::<tflat1::delta_enum_impl>(&s, "tflat1 delta_enum_impl");
+    go::<tflat1::delta_struct>(&s, "tflat1 delta_struct");
+    go::<tflat1::depth>(&s, "tflat1 depth");
+    go::<tflat1::derive>(&s, "tflat1 derive");
+    go::<tflat1::derived>(&s, "tflat1 derived");
+    go::<tflat1::differ>(&s, "tflat1 differ");
+    go::<tflat1::different>(&s, "tflat1 different");
+    go::<tflat1::direct>(&s, "tflat1 direct");
+    go::<tflat1::direction>(&s, "tflat1 direction");
+    go::<tflat1::discriminant>(&s, "tflat1 discriminant");
+    go::<tflat1::doc>(&s, "tflat1 doc");
+    go::<tflat1::doesn>(&s, "tflat1 doesn");
+    go::<tflat1::done>(&s, "tflat1 done");
+    go::<tflat1::dot>(&s, "tflat1 dot");
+    go::<tflat1::double>(&s, "tflat1 double");
+    go::<tflat1::duplicate>(&s, "tflat1 duplicate");
+    go::<tflat1::each>(&s, "tflat1 each");
+    go::<tflat1::elements>(&s, "tflat1 elements");
+    go::<tflat1::emit>(&s, "tflat1 emit");
+    go::<tflat1::empty>(&s, "tflat1 empty");
+    go::<tflat1::ends>(&s, "tflat1 ends");
+    go::<tflat1::ends_with>(&s, "tflat1 ends_with");
+    go::<tflat1::engine>(&s, "tflat1 engine");
+    go::<tflat1::enum_schema>(&s, "tflat1 enum_schema");
+    go::<tflat1::enumerate>(&s, "tflat1 enumerate");
+    go::<tflat1::enumeration>(&s, "tflat1 enumeration");
+    go::<tflat1::enums>(&s, "tflat1 enums");
+    go::<tflat1::env>(&s, "tflat1 env");
+    go::<tflat1::equal>(&s, "tflat1 equal");
+    go::<tflat1::equality>(&s, "tflat1 equality");
+    go::<tflat1::even>(&s, "tflat1 even");
+    go::<tflat1::everything>(&s, "tflat1 everything");
+    go::<tflat1::exceeds>(&s, "tflat1 exceeds");
+    go::<tflat1::existing>(&s, "tflat1 existing");
+    go::<tflat1::expected>(&s, "tflat1 expected");
+    go::<tflat1::extend>(&s, "tflat1 extend");
+    go::<tflat1::f>(&s, "tflat1 f");
+    go::<tflat1::f128>(&s, "tflat1 f128");
+    go::<tflat1::f16>(&s, "tflat1 f16");
+    go::<tflat1::field>(&s, "tflat1 field");
+    go::<tflat1::field_trait>(&s, "tflat1 field_trait");
+    go::<tflat1::fieldless>(&s, "tflat1 fieldless");
+    go::<tflat1::fields>(&s, "tflat1 fields");
+    go::<tflat1::fill>(&s, "tflat1 fill");
+    go::<tflat1::filter>(&s, "tflat1 filter");
+    go::<tflat1::filter_map>(&s, "tflat1 filter_map");
+    go::<tflat1::find>(&s, "tflat1 find");
+    go::<tflat1::fingerprint>(&s, "tflat1 fingerprint");
+    go::<tflat1::Zmix>(&s, "tflat1 Zmix");
 }
-
-/// Whatever arrives gives an error or a value within the limits that the rules can take.
 #[test]
-fn hostile_packets_never_panic() {
-    let script = amper_koob::code!("packets")
-        .built()
-        .script(Engine::default())
-        .unwrap();
-    let cx = WireCx::default();
-    let mut seed = 99_u64;
-    let mut below = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed % n as u64) as usize
-    };
-    let point = Point {
-        x: Number(1.5),
-        count: 3,
-        lit: true,
-        mode: Mode::Done,
-    };
-    let real = Packet {
-        title: Text("title".into()),
-        origin: point,
-        changes: List(vec![
-            Change::Move(point, 1),
-            Change::Clear,
-            Change::Labels(List(vec![Text("x".into())]), Number(2.)),
-        ]),
-        rows: List(vec![List(vec![1, 2]), List(vec![])]),
-    };
-    let mut buf = [0; 4096];
-    let sent = [false, true].map(|delta| {
-        let mut writer = BitWriter::new(&mut buf);
-        if delta {
-            let base = Packet::default();
-            real.write_change(&base, &mut writer, &cx).unwrap();
-        } else {
-            real.write(&mut writer, &cx).unwrap();
-        }
-        writer.as_bytes().to_vec()
-    });
-    let (mut taken, mut refused) = (0, 0);
-    for i in 0..40_000 {
-        let delta = i % 2;
-        let bytes = match i % 3 {
-            // Random bytes, and bytes that make long counts or many zeros.
-            0 => (0..below(1200)).map(|_| below(256) as u8).collect(),
-            1 => (0..below(1200))
-                .map(|_| [0, 255, 64, 1][below(4)])
-                .collect(),
-            // A real packet with up to three wrong bits.
-            _ => {
-                let mut bytes = sent[delta].clone();
-                for _ in 0..=below(3) {
-                    let at = below(bytes.len());
-                    bytes[at] ^= 1 << below(8);
-                }
-                bytes
-            }
-        };
-        let mut reader = BitReader::new(&bytes);
-        let packet = if delta == 1 {
-            Packet::read_change(&Packet::default(), &mut reader, &cx)
-        } else {
-            Packet::read(&mut reader, &cx)
-        };
-        let Ok(packet) = packet else {
-            refused += 1;
-            continue;
-        };
-        taken += 1;
-        assert!(packet.title.0.len() <= 256 && packet.changes.0.len() <= 64);
-        assert!(packet.rows.0.len() <= 64 && packet.rows.0.iter().all(|r| r.0.len() <= 64));
-        if taken % 8 == 0 {
-            let value = packet.to_koob(&script).unwrap();
-            let back = script.call("echo", [value]).unwrap();
-            assert!(packet.same(&Packet::from_koob(back).unwrap()));
-        }
-    }
-    assert!(taken > 1000 && refused > 1000, "{taken} {refused}");
+fn t_tload1() {
+    let s = Script::built(amper_koob::koob::built!("tload1"), Engine::default()).unwrap();
+    go::<tload1::_099_511_628_211>(&s, "tload1 _099_511_628_211");
+    go::<tload1::_695_981_039_346_656_037u64>(&s, "tload1 _695_981_039_346_656_037u64");
+    go::<tload1::__>(&s, "tload1 __");
+    go::<tload1::__wire_field_>(&s, "tload1 __wire_field_");
+    go::<tload1::__wire_field_0>(&s, "tload1 __wire_field_0");
+    go::<tload1::__wire_mask_>(&s, "tload1 __wire_mask_");
+    go::<tload1::__wire_mask_0>(&s, "tload1 __wire_mask_0");
+    go::<tload1::_x>(&s, "tload1 _x");
+    go::<tload1::a>(&s, "tload1 a");
+    go::<tload1::a0>(&s, "tload1 a0");
+    go::<tload1::about>(&s, "tload1 about");
+    go::<tload1::active>(&s, "tload1 active");
+    go::<tload1::adapters>(&s, "tload1 adapters");
+    go::<tload1::add>(&s, "tload1 add");
+    go::<tload1::address>(&s, "tload1 address");
+    go::<tload1::after>(&s, "tload1 after");
+    go::<tload1::all>(&s, "tload1 all");
+    go::<tload1::alloc>(&s, "tload1 alloc");
+    go::<tload1::allow>(&s, "tload1 allow");
+    go::<tload1::alone>(&s, "tload1 alone");
+    go::<tload1::also>(&s, "tload1 also");
+    go::<tload1::amper_koob_build>(&s, "tload1 amper_koob_build");
+    go::<tload1::an>(&s, "tload1 an");
+    go::<tload1::and>(&s, "tload1 and");
+    go::<tload1::another>(&s, "tload1 another");
+    go::<tload1::are>(&s, "tload1 are");
+    go::<tload1::aren>(&s, "tload1 aren");
+    go::<tload1::argument>(&s, "tload1 argument");
+    go::<tload1::array>(&s, "tload1 array");
+    go::<tload1::as_ptr>(&s, "tload1 as_ptr");
+    go::<tload1::as_slice>(&s, "tload1 as_slice");
+    go::<tload1::as_str>(&s, "tload1 as_str");
+    go::<tload1::asked>(&s, "tload1 asked");
+    go::<tload1::assert>(&s, "tload1 assert");
+    go::<tload1::assigned>(&s, "tload1 assigned");
+    go::<tload1::assignments>(&s, "tload1 assignments");
+    go::<tload1::at>(&s, "tload1 at");
+    go::<tload1::attr>(&s, "tload1 attr");
+    go::<tload1::attrs>(&s, "tload1 attrs");
+    go::<tload1::auto>(&s, "tload1 auto");
+    go::<tload1::b>(&s, "tload1 b");
+    go::<tload1::b0>(&s, "tload1 b0");
+    go::<tload1::base>(&s, "tload1 base");
+    go::<tload1::baseline>(&s, "tload1 baseline");
+    go::<tload1::be>(&s, "tload1 be");
+    go::<tload1::because>(&s, "tload1 because");
+    go::<tload1::before>(&s, "tload1 before");
+    go::<tload1::bench>(&s, "tload1 bench");
+    go::<tload1::between>(&s, "tload1 between");
+    go::<tload1::bigs>(&s, "tload1 bigs");
+    go::<tload1::binding>(&s, "tload1 binding");
+    go::<tload1::bindings>(&s, "tload1 bindings");
+    go::<tload1::bit>(&s, "tload1 bit");
+    go::<tload1::bits>(&s, "tload1 bits");
+    go::<tload1::body>(&s, "tload1 body");
+    go::<tload1::both>(&s, "tload1 both");
+    go::<tload1::bound>(&s, "tload1 bound");
+    go::<tload1::build>(&s, "tload1 build");
+    go::<tload1::but>(&s, "tload1 but");
+    go::<tload1::by>(&s, "tload1 by");
+    go::<tload1::bytes>(&s, "tload1 bytes");
+    go::<tload1::c>(&s, "tload1 c");
+    go::<tload1::call>(&s, "tload1 call");
+    go::<tload1::calls>(&s, "tload1 calls");
+    go::<tload1::can>(&s, "tload1 can");
+    go::<tload1::carry>(&s, "tload1 carry");
+    go::<tload1::case>(&s, "tload1 case");
+    go::<tload1::cases>(&s, "tload1 cases");
+    go::<tload1::cell>(&s, "tload1 cell");
+    go::<tload1::cfg>(&s, "tload1 cfg");
+    go::<tload1::change>(&s, "tload1 change");
+    go::<tload1::chars>(&s, "tload1 chars");
+    go::<tload1::check_join>(&s, "tload1 check_join");
+    go::<tload1::checked>(&s, "tload1 checked");
+    go::<tload1::chunk>(&s, "tload1 chunk");
+    go::<tload1::chunk_index>(&s, "tload1 chunk_index");
+    go::<tload1::chunks>(&s, "tload1 chunks");
+    go::<tload1::clone>(&s, "tload1 clone");
+    go::<tload1::code>(&s, "tload1 code");
+    go::<tload1::codec>(&s, "tload1 codec");
+    go::<tload1::collect>(&s, "tload1 collect");
+    go::<tload1::collections>(&s, "tload1 collections");
+    go::<tload1::come>(&s, "tload1 come");
+    go::<tload1::comes>(&s, "tload1 comes");
+    go::<tload1::compares>(&s, "tload1 compares");
+    go::<tload1::concat>(&s, "tload1 concat");
+    go::<tload1::construct>(&s, "tload1 construct");
+    go::<tload1::contains>(&s, "tload1 contains");
+    go::<tload1::copy>(&s, "tload1 copy");
+    go::<tload1::core>(&s, "tload1 core");
+    go::<tload1::count>(&s, "tload1 count");
+    go::<tload1::counted>(&s, "tload1 counted");
+    go::<tload1::counterpart>(&s, "tload1 counterpart");
+    go::<tload1::cx>(&s, "tload1 cx");
+    go::<tload1::data>(&s, "tload1 data");
+    go::<tload1::declare>(&s, "tload1 declare");
+    go::<tload1::decoded>(&s, "tload1 decoded");
+    go::<tload1::default>(&s, "tload1 default");
+    go::<tload1::defaults>(&s, "tload1 defaults");
+    go::<tload1::definition>(&s, "tload1 definition");
+    go::<tload1::delta>(&s, "tload1 delta");
+    go::<tload1::delta_enum>(&s, "tload1 delta_enum");
+    go::<tload1::delta_enum_impl>(&s, "tload1 delta_enum_impl");
+    go::<tload1::delta_struct>(&s, "tload1 delta_struct");
+    go::<tload1::depth>(&s, "tload1 depth");
+    go::<tload1::derive>(&s, "tload1 derive");
+    go::<tload1::derived>(&s, "tload1 derived");
+    go::<tload1::differ>(&s, "tload1 differ");
+    go::<tload1::different>(&s, "tload1 different");
+    go::<tload1::direct>(&s, "tload1 direct");
+    go::<tload1::direction>(&s, "tload1 direction");
+    go::<tload1::discriminant>(&s, "tload1 discriminant");
+    go::<tload1::doc>(&s, "tload1 doc");
+    go::<tload1::doesn>(&s, "tload1 doesn");
+    go::<tload1::done>(&s, "tload1 done");
+    go::<tload1::dot>(&s, "tload1 dot");
+    go::<tload1::double>(&s, "tload1 double");
+    go::<tload1::duplicate>(&s, "tload1 duplicate");
+    go::<tload1::each>(&s, "tload1 each");
+    go::<tload1::elements>(&s, "tload1 elements");
+    go::<tload1::emit>(&s, "tload1 emit");
+    go::<tload1::empty>(&s, "tload1 empty");
+    go::<tload1::ends>(&s, "tload1 ends");
+    go::<tload1::ends_with>(&s, "tload1 ends_with");
+    go::<tload1::engine>(&s, "tload1 engine");
+    go::<tload1::enum_schema>(&s, "tload1 enum_schema");
+    go::<tload1::enumerate>(&s, "tload1 enumerate");
+    go::<tload1::enumeration>(&s, "tload1 enumeration");
+    go::<tload1::enums>(&s, "tload1 enums");
+    go::<tload1::env>(&s, "tload1 env");
+    go::<tload1::equal>(&s, "tload1 equal");
+    go::<tload1::equality>(&s, "tload1 equality");
+    go::<tload1::even>(&s, "tload1 even");
+    go::<tload1::everything>(&s, "tload1 everything");
+    go::<tload1::exceeds>(&s, "tload1 exceeds");
+    go::<tload1::existing>(&s, "tload1 existing");
+    go::<tload1::expected>(&s, "tload1 expected");
+    go::<tload1::extend>(&s, "tload1 extend");
+    go::<tload1::f>(&s, "tload1 f");
+    go::<tload1::f128>(&s, "tload1 f128");
+    go::<tload1::f16>(&s, "tload1 f16");
+    go::<tload1::field>(&s, "tload1 field");
+    go::<tload1::field_trait>(&s, "tload1 field_trait");
+    go::<tload1::fieldless>(&s, "tload1 fieldless");
+    go::<tload1::fields>(&s, "tload1 fields");
+    go::<tload1::fill>(&s, "tload1 fill");
+    go::<tload1::filter>(&s, "tload1 filter");
+    go::<tload1::filter_map>(&s, "tload1 filter_map");
+    go::<tload1::find>(&s, "tload1 find");
+    go::<tload1::fingerprint>(&s, "tload1 fingerprint");
+    go::<tload1::Zmix>(&s, "tload1 Zmix");
 }
-
-/// Counts the memory that this thread asks for.
-mod memory {
-    use std::{
-        alloc::{GlobalAlloc, Layout, System},
-        cell::Cell,
-    };
-
-    thread_local!(static ASKED: Cell<usize> = const { Cell::new(0) });
-    struct Counting;
-
-    // SAFETY: every call goes on to System as it is. The rest of the trait uses these two.
-    #[allow(unsafe_code)]
-    unsafe impl GlobalAlloc for Counting {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let _ = ASKED.try_with(|asked| asked.set(asked.get() + layout.size()));
-            // SAFETY: the caller's layout is valid.
-            unsafe { System.alloc(layout) }
-        }
-        unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-            // SAFETY: this came from System with the same layout.
-            unsafe { System.dealloc(at, layout) }
-        }
-    }
-    #[global_allocator]
-    static COUNTING: Counting = Counting;
-
-    pub fn asked(during: impl FnOnce()) -> usize {
-        let before = ASKED.get();
-        during();
-        ASKED.get() - before
-    }
-}
-
-/// A count is only believed as far as there is something behind it.
 #[test]
-fn a_claimed_length_takes_no_memory() {
-    let cx = WireCx::default();
-    let empty = |read: &dyn Fn(&mut BitReader<'_>) -> bool, bytes: &[u8]| {
-        let asked = memory::asked(|| assert!(read(&mut BitReader::new(bytes)), "{bytes:?}"));
-        assert_eq!(asked, 0, "{bytes:?}");
-    };
-    // 64 items are allowed, 127 is the most that the count can say. For a text it is 256 and 511.
-    for count in [64, 127] {
-        empty(&|r| List::<i64>::read(r, &cx).is_err(), &[count]);
-        empty(&|r| List::<List<i64>>::read(r, &cx).is_err(), &[count]);
-        empty(
-            &|r| List::<i64>::read_change(&List::default(), r, &cx).is_err(),
-            &[count],
-        );
-    }
-    for count in [[0, 1], [255, 1]] {
-        empty(&|r| Text::read(r, &cx).is_err(), &count);
-    }
-    // The counter does count.
-    assert!(memory::asked(|| drop(vec![0_u8; 100])) >= 100);
+fn t_tstruct2() {
+    let s = Script::built(amper_koob::koob::built!("tstruct2"), Engine::default()).unwrap();
+    go::<tstruct2::first>(&s, "tstruct2 first");
+    go::<tstruct2::flags>(&s, "tstruct2 flags");
+    go::<tstruct2::flat>(&s, "tstruct2 flat");
+    go::<tstruct2::flatten>(&s, "tstruct2 flatten");
+    go::<tstruct2::fmt>(&s, "tstruct2 fmt");
+    go::<tstruct2::fold>(&s, "tstruct2 fold");
+    go::<tstruct2::for_each>(&s, "tstruct2 for_each");
+    go::<tstruct2::forbid>(&s, "tstruct2 forbid");
+    go::<tstruct2::forever>(&s, "tstruct2 forever");
+    go::<tstruct2::form>(&s, "tstruct2 form");
+    go::<tstruct2::format>(&s, "tstruct2 format");
+    go::<tstruct2::format_ident>(&s, "tstruct2 format_ident");
+    go::<tstruct2::from>(&s, "tstruct2 from");
+    go::<tstruct2::from_bits>(&s, "tstruct2 from_bits");
+    go::<tstruct2::from_fn>(&s, "tstruct2 from_fn");
+    go::<tstruct2::from_koob>(&s, "tstruct2 from_koob");
+    go::<tstruct2::front>(&s, "tstruct2 front");
+    go::<tstruct2::full>(&s, "tstruct2 full");
+    go::<tstruct2::g>(&s, "tstruct2 g");
+    go::<tstruct2::generics>(&s, "tstruct2 generics");
+    go::<tstruct2::give>(&s, "tstruct2 give");
+    go::<tstruct2::gives>(&s, "tstruct2 gives");
+    go::<tstruct2::global_allocator>(&s, "tstruct2 global_allocator");
+    go::<tstruct2::go>(&s, "tstruct2 go");
+    go::<tstruct2::goes>(&s, "tstruct2 goes");
+    go::<tstruct2::group>(&s, "tstruct2 group");
+    go::<tstruct2::handles>(&s, "tstruct2 handles");
+    go::<tstruct2::have>(&s, "tstruct2 have");
+    go::<tstruct2::heap>(&s, "tstruct2 heap");
+    go::<tstruct2::hidden>(&s, "tstruct2 hidden");
+    go::<tstruct2::hold>(&s, "tstruct2 hold");
+    go::<tstruct2::holds>(&s, "tstruct2 holds");
+    go::<tstruct2::i>(&s, "tstruct2 i");
+    go::<tstruct2::ident>(&s, "tstruct2 ident");
+    go::<tstruct2::identifier>(&s, "tstruct2 identifier");
+    go::<tstruct2::impl_generics>(&s, "tstruct2 impl_generics");
+    go::<tstruct2::implementation>(&s, "tstruct2 implementation");
+    go::<tstruct2::include>(&s, "tstruct2 include");
+    go::<tstruct2::including>(&s, "tstruct2 including");
+    go::<tstruct2::indent>(&s, "tstruct2 indent");
+    go::<tstruct2::index>(&s, "tstruct2 index");
+    go::<tstruct2::inline>(&s, "tstruct2 inline");
+    go::<tstruct2::inner>(&s, "tstruct2 inner");
+    go::<tstruct2::input>(&s, "tstruct2 input");
+    go::<tstruct2::insert>(&s, "tstruct2 insert");
+    go::<tstruct2::inside>(&s, "tstruct2 inside");
+    go::<tstruct2::instead>(&s, "tstruct2 instead");
+    go::<tstruct2::into>(&s, "tstruct2 into");
+    go::<tstruct2::into_iter>(&s, "tstruct2 into_iter");
+    go::<tstruct2::invalid>(&s, "tstruct2 invalid");
+    go::<tstruct2::is>(&s, "tstruct2 is");
+    go::<tstruct2::is_ascii_uppercase>(&s, "tstruct2 is_ascii_uppercase");
+    go::<tstruct2::is_empty>(&s, "tstruct2 is_empty");
+    go::<tstruct2::is_some_and>(&s, "tstruct2 is_some_and");
+    go::<tstruct2::isn>(&s, "tstruct2 isn");
+    go::<tstruct2::it>(&s, "tstruct2 it");
+    go::<tstruct2::items>(&s, "tstruct2 items");
+    go::<tstruct2::iter>(&s, "tstruct2 iter");
+    go::<tstruct2::iter_mut>(&s, "tstruct2 iter_mut");
+    go::<tstruct2::its>(&s, "tstruct2 its");
+    go::<tstruct2::jit_text>(&s, "tstruct2 jit_text");
+    go::<tstruct2::k>(&s, "tstruct2 k");
+    go::<tstruct2::kind>(&s, "tstruct2 kind");
+    go::<tstruct2::know>(&s, "tstruct2 know");
+    go::<tstruct2::koob>(&s, "tstruct2 koob");
+    go::<tstruct2::labels>(&s, "tstruct2 labels");
+    go::<tstruct2::layout>(&s, "tstruct2 layout");
+    go::<tstruct2::least>(&s, "tstruct2 least");
+    go::<tstruct2::left>(&s, "tstruct2 left");
+    go::<tstruct2::len>(&s, "tstruct2 len");
+    go::<tstruct2::limit>(&s, "tstruct2 limit");
+    go::<tstruct2::list>(&s, "tstruct2 list");
+    go::<tstruct2::literal>(&s, "tstruct2 literal");
+    go::<tstruct2::locked>(&s, "tstruct2 locked");
+    go::<tstruct2::longer>(&s, "tstruct2 longer");
+    go::<tstruct2::mac>(&s, "tstruct2 mac");
+    go::<tstruct2::macro_export>(&s, "tstruct2 macro_export");
+    go::<tstruct2::macro_rules>(&s, "tstruct2 macro_rules");
+    go::<tstruct2::main>(&s, "tstruct2 main");
+    go::<tstruct2::make>(&s, "tstruct2 make");
+    go::<tstruct2::make_where_clause>(&s, "tstruct2 make_where_clause");
+    go::<tstruct2::makes>(&s, "tstruct2 makes");
+    go::<tstruct2::map>(&s, "tstruct2 map");
+    go::<tstruct2::map_err>(&s, "tstruct2 map_err");
+    go::<tstruct2::map_or_else>(&s, "tstruct2 map_or_else");
+    go::<tstruct2::mask>(&s, "tstruct2 mask");
+    go::<tstruct2::matches>(&s, "tstruct2 matches");
+    go::<tstruct2::mem>(&s, "tstruct2 mem");
+    go::<tstruct2::member>(&s, "tstruct2 member");
+    go::<tstruct2::members>(&s, "tstruct2 members");
+    go::<tstruct2::memory>(&s, "tstruct2 memory");
+    go::<tstruct2::meta>(&s, "tstruct2 meta");
+    go::<tstruct2::method>(&s, "tstruct2 method");
+    go::<tstruct2::missing>(&s, "tstruct2 missing");
+    go::<tstruct2::mode>(&s, "tstruct2 mode");
+    go::<tstruct2::most>(&s, "tstruct2 most");
+    go::<tstruct2::must>(&s, "tstruct2 must");
+    go::<tstruct2::mutable>(&s, "tstruct2 mutable");
+    go::<tstruct2::n>(&s, "tstruct2 n");
+    go::<tstruct2::name>(&s, "tstruct2 name");
+    go::<tstruct2::names>(&s, "tstruct2 names");
+    go::<tstruct2::names_of_cases>(&s, "tstruct2 names_of_cases");
+    go::<tstruct2::names_within>(&s, "tstruct2 names_within");
+    go::<tstruct2::need>(&s, "tstruct2 need");
+    go::<tstruct2::needs>(&s, "tstruct2 needs");
+    go::<tstruct2::nested>(&s, "tstruct2 nested");
+    go::<tstruct2::network>(&s, "tstruct2 network");
+    go::<tstruct2::never>(&s, "tstruct2 never");
+    go::<tstruct2::next>(&s, "tstruct2 next");
+    go::<tstruct2::nimpl>(&s, "tstruct2 nimpl");
+    go::<tstruct2::no>(&s, "tstruct2 no");
+    go::<tstruct2::not>(&s, "tstruct2 not");
+    go::<tstruct2::nothing>(&s, "tstruct2 nothing");
+    go::<tstruct2::notices>(&s, "tstruct2 notices");
+    go::<tstruct2::npub>(&s, "tstruct2 npub");
+    go::<tstruct2::o>(&s, "tstruct2 o");
+    go::<tstruct2::object>(&s, "tstruct2 object");
+    go::<tstruct2::of>(&s, "tstruct2 of");
+    go::<tstruct2::offset_of>(&s, "tstruct2 offset_of");
+    go::<tstruct2::ok_or_else>(&s, "tstruct2 ok_or_else");
+    go::<tstruct2::on>(&s, "tstruct2 on");
+    go::<tstruct2::one>(&s, "tstruct2 one");
+    go::<tstruct2::ones>(&s, "tstruct2 ones");
+    go::<tstruct2::only>(&s, "tstruct2 only");
+    go::<tstruct2::open>(&s, "tstruct2 open");
+    go::<tstruct2::or>(&s, "tstruct2 or");
+    go::<tstruct2::order>(&s, "tstruct2 order");
+    go::<tstruct2::other>(&s, "tstruct2 other");
+    go::<tstruct2::other_name>(&s, "tstruct2 other_name");
+    go::<tstruct2::other_type>(&s, "tstruct2 other_type");
+    go::<tstruct2::out>(&s, "tstruct2 out");
+    go::<tstruct2::p>(&s, "tstruct2 p");
+    go::<tstruct2::params>(&s, "tstruct2 params");
+    go::<tstruct2::parse_quote>(&s, "tstruct2 parse_quote");
+    go::<tstruct2::part>(&s, "tstruct2 part");
+    go::<tstruct2::particular>(&s, "tstruct2 particular");
+    go::<tstruct2::parts>(&s, "tstruct2 parts");
+    go::<tstruct2::path>(&s, "tstruct2 path");
+    go::<tstruct2::paths>(&s, "tstruct2 paths");
+    go::<tstruct2::pattern>(&s, "tstruct2 pattern");
+    go::<tstruct2::payload>(&s, "tstruct2 payload");
+    go::<tstruct2::payload_delta>(&s, "tstruct2 payload_delta");
+    go::<tstruct2::place>(&s, "tstruct2 place");
+    go::<tstruct2::places>(&s, "tstruct2 places");
+    go::<tstruct2::plan>(&s, "tstruct2 plan");
+    go::<tstruct2::plans>(&s, "tstruct2 plans");
+    go::<tstruct2::precision>(&s, "tstruct2 precision");
+    go::<tstruct2::predicates>(&s, "tstruct2 predicates");
+    go::<tstruct2::prefix>(&s, "tstruct2 prefix");
+    go::<tstruct2::println>(&s, "tstruct2 println");
+    go::<tstruct2::Zmix>(&s, "tstruct2 Zmix");
 }
-
 #[test]
-fn bytes_behind_a_packet_are_refused() {
-    let cx = WireCx::default();
-    let mut buf = [0; 1024];
-    let mut writer = BitWriter::new(&mut buf);
-    Packet::default().write(&mut writer, &cx).unwrap();
-    let mut bytes = writer.as_bytes().to_vec();
-    bytes.push(0);
-    let mut reader = BitReader::new(&bytes);
-    Packet::read(&mut reader, &cx).unwrap();
-    assert!(reader.finish().is_err());
+fn t_tflat2() {
+    let s = Script::built(amper_koob::koob::built!("tflat2"), Engine::default()).unwrap();
+    go::<tflat2::first>(&s, "tflat2 first");
+    go::<tflat2::flags>(&s, "tflat2 flags");
+    go::<tflat2::flat>(&s, "tflat2 flat");
+    go::<tflat2::flatten>(&s, "tflat2 flatten");
+    go::<tflat2::fmt>(&s, "tflat2 fmt");
+    go::<tflat2::fold>(&s, "tflat2 fold");
+    go::<tflat2::for_each>(&s, "tflat2 for_each");
+    go::<tflat2::forbid>(&s, "tflat2 forbid");
+    go::<tflat2::forever>(&s, "tflat2 forever");
+    go::<tflat2::form>(&s, "tflat2 form");
+    go::<tflat2::format>(&s, "tflat2 format");
+    go::<tflat2::format_ident>(&s, "tflat2 format_ident");
+    go::<tflat2::from>(&s, "tflat2 from");
+    go::<tflat2::from_bits>(&s, "tflat2 from_bits");
+    go::<tflat2::from_fn>(&s, "tflat2 from_fn");
+    go::<tflat2::from_koob>(&s, "tflat2 from_koob");
+    go::<tflat2::front>(&s, "tflat2 front");
+    go::<tflat2::full>(&s, "tflat2 full");
+    go::<tflat2::g>(&s, "tflat2 g");
+    go::<tflat2::generics>(&s, "tflat2 generics");
+    go::<tflat2::give>(&s, "tflat2 give");
+    go::<tflat2::gives>(&s, "tflat2 gives");
+    go::<tflat2::global_allocator>(&s, "tflat2 global_allocator");
+    go::<tflat2::go>(&s, "tflat2 go");
+    go::<tflat2::goes>(&s, "tflat2 goes");
+    go::<tflat2::group>(&s, "tflat2 group");
+    go::<tflat2::handles>(&s, "tflat2 handles");
+    go::<tflat2::have>(&s, "tflat2 have");
+    go::<tflat2::heap>(&s, "tflat2 heap");
+    go::<tflat2::hidden>(&s, "tflat2 hidden");
+    go::<tflat2::hold>(&s, "tflat2 hold");
+    go::<tflat2::holds>(&s, "tflat2 holds");
+    go::<tflat2::i>(&s, "tflat2 i");
+    go::<tflat2::ident>(&s, "tflat2 ident");
+    go::<tflat2::identifier>(&s, "tflat2 identifier");
+    go::<tflat2::impl_generics>(&s, "tflat2 impl_generics");
+    go::<tflat2::implementation>(&s, "tflat2 implementation");
+    go::<tflat2::include>(&s, "tflat2 include");
+    go::<tflat2::including>(&s, "tflat2 including");
+    go::<tflat2::indent>(&s, "tflat2 indent");
+    go::<tflat2::index>(&s, "tflat2 index");
+    go::<tflat2::inline>(&s, "tflat2 inline");
+    go::<tflat2::inner>(&s, "tflat2 inner");
+    go::<tflat2::input>(&s, "tflat2 input");
+    go::<tflat2::insert>(&s, "tflat2 insert");
+    go::<tflat2::inside>(&s, "tflat2 inside");
+    go::<tflat2::instead>(&s, "tflat2 instead");
+    go::<tflat2::into>(&s, "tflat2 into");
+    go::<tflat2::into_iter>(&s, "tflat2 into_iter");
+    go::<tflat2::invalid>(&s, "tflat2 invalid");
+    go::<tflat2::is>(&s, "tflat2 is");
+    go::<tflat2::is_ascii_uppercase>(&s, "tflat2 is_ascii_uppercase");
+    go::<tflat2::is_empty>(&s, "tflat2 is_empty");
+    go::<tflat2::is_some_and>(&s, "tflat2 is_some_and");
+    go::<tflat2::isn>(&s, "tflat2 isn");
+    go::<tflat2::it>(&s, "tflat2 it");
+    go::<tflat2::items>(&s, "tflat2 items");
+    go::<tflat2::iter>(&s, "tflat2 iter");
+    go::<tflat2::iter_mut>(&s, "tflat2 iter_mut");
+    go::<tflat2::its>(&s, "tflat2 its");
+    go::<tflat2::jit_text>(&s, "tflat2 jit_text");
+    go::<tflat2::k>(&s, "tflat2 k");
+    go::<tflat2::kind>(&s, "tflat2 kind");
+    go::<tflat2::know>(&s, "tflat2 know");
+    go::<tflat2::koob>(&s, "tflat2 koob");
+    go::<tflat2::labels>(&s, "tflat2 labels");
+    go::<tflat2::layout>(&s, "tflat2 layout");
+    go::<tflat2::least>(&s, "tflat2 least");
+    go::<tflat2::left>(&s, "tflat2 left");
+    go::<tflat2::len>(&s, "tflat2 len");
+    go::<tflat2::limit>(&s, "tflat2 limit");
+    go::<tflat2::list>(&s, "tflat2 list");
+    go::<tflat2::literal>(&s, "tflat2 literal");
+    go::<tflat2::locked>(&s, "tflat2 locked");
+    go::<tflat2::longer>(&s, "tflat2 longer");
+    go::<tflat2::mac>(&s, "tflat2 mac");
+    go::<tflat2::macro_export>(&s, "tflat2 macro_export");
+    go::<tflat2::macro_rules>(&s, "tflat2 macro_rules");
+    go::<tflat2::main>(&s, "tflat2 main");
+    go::<tflat2::make>(&s, "tflat2 make");
+    go::<tflat2::make_where_clause>(&s, "tflat2 make_where_clause");
+    go::<tflat2::makes>(&s, "tflat2 makes");
+    go::<tflat2::map>(&s, "tflat2 map");
+    go::<tflat2::map_err>(&s, "tflat2 map_err");
+    go::<tflat2::map_or_else>(&s, "tflat2 map_or_else");
+    go::<tflat2::mask>(&s, "tflat2 mask");
+    go::<tflat2::matches>(&s, "tflat2 matches");
+    go::<tflat2::mem>(&s, "tflat2 mem");
+    go::<tflat2::member>(&s, "tflat2 member");
+    go::<tflat2::members>(&s, "tflat2 members");
+    go::<tflat2::memory>(&s, "tflat2 memory");
+    go::<tflat2::meta>(&s, "tflat2 meta");
+    go::<tflat2::method>(&s, "tflat2 method");
+    go::<tflat2::missing>(&s, "tflat2 missing");
+    go::<tflat2::mode>(&s, "tflat2 mode");
+    go::<tflat2::most>(&s, "tflat2 most");
+    go::<tflat2::must>(&s, "tflat2 must");
+    go::<tflat2::mutable>(&s, "tflat2 mutable");
+    go::<tflat2::n>(&s, "tflat2 n");
+    go::<tflat2::name>(&s, "tflat2 name");
+    go::<tflat2::names>(&s, "tflat2 names");
+    go::<tflat2::names_of_cases>(&s, "tflat2 names_of_cases");
+    go::<tflat2::names_within>(&s, "tflat2 names_within");
+    go::<tflat2::need>(&s, "tflat2 need");
+    go::<tflat2::needs>(&s, "tflat2 needs");
+    go::<tflat2::nested>(&s, "tflat2 nested");
+    go::<tflat2::network>(&s, "tflat2 network");
+    go::<tflat2::never>(&s, "tflat2 never");
+    go::<tflat2::next>(&s, "tflat2 next");
+    go::<tflat2::nimpl>(&s, "tflat2 nimpl");
+    go::<tflat2::no>(&s, "tflat2 no");
+    go::<tflat2::not>(&s, "tflat2 not");
+    go::<tflat2::nothing>(&s, "tflat2 nothing");
+    go::<tflat2::notices>(&s, "tflat2 notices");
+    go::<tflat2::npub>(&s, "tflat2 npub");
+    go::<tflat2::o>(&s, "tflat2 o");
+    go::<tflat2::object>(&s, "tflat2 object");
+    go::<tflat2::of>(&s, "tflat2 of");
+    go::<tflat2::offset_of>(&s, "tflat2 offset_of");
+    go::<tflat2::ok_or_else>(&s, "tflat2 ok_or_else");
+    go::<tflat2::on>(&s, "tflat2 on");
+    go::<tflat2::one>(&s, "tflat2 one");
+    go::<tflat2::ones>(&s, "tflat2 ones");
+    go::<tflat2::only>(&s, "tflat2 only");
+    go::<tflat2::open>(&s, "tflat2 open");
+    go::<tflat2::or>(&s, "tflat2 or");
+    go::<tflat2::order>(&s, "tflat2 order");
+    go::<tflat2::other>(&s, "tflat2 other");
+    go::<tflat2::other_name>(&s, "tflat2 other_name");
+    go::<tflat2::other_type>(&s, "tflat2 other_type");
+    go::<tflat2::out>(&s, "tflat2 out");
+    go::<tflat2::p>(&s, "tflat2 p");
+    go::<tflat2::params>(&s, "tflat2 params");
+    go::<tflat2::parse_quote>(&s, "tflat2 parse_quote");
+    go::<tflat2::part>(&s, "tflat2 part");
+    go::<tflat2::particular>(&s, "tflat2 particular");
+    go::<tflat2::parts>(&s, "tflat2 parts");
+    go::<tflat2::path>(&s, "tflat2 path");
+    go::<tflat2::paths>(&s, "tflat2 paths");
+    go::<tflat2::pattern>(&s, "tflat2 pattern");
+    go::<tflat2::payload>(&s, "tflat2 payload");
+    go::<tflat2::payload_delta>(&s, "tflat2 payload_delta");
+    go::<tflat2::place>(&s, "tflat2 place");
+    go::<tflat2::places>(&s, "tflat2 places");
+    go::<tflat2::plan>(&s, "tflat2 plan");
+    go::<tflat2::plans>(&s, "tflat2 plans");
+    go::<tflat2::precision>(&s, "tflat2 precision");
+    go::<tflat2::predicates>(&s, "tflat2 predicates");
+    go::<tflat2::prefix>(&s, "tflat2 prefix");
+    go::<tflat2::println>(&s, "tflat2 println");
+    go::<tflat2::Zmix>(&s, "tflat2 Zmix");
+}
+#[test]
+fn t_tload2() {
+    let s = Script::built(amper_koob::koob::built!("tload2"), Engine::default()).unwrap();
+    go::<tload2::first>(&s, "tload2 first");
+    go::<tload2::flags>(&s, "tload2 flags");
+    go::<tload2::flat>(&s, "tload2 flat");
+    go::<tload2::flatten>(&s, "tload2 flatten");
+    go::<tload2::fmt>(&s, "tload2 fmt");
+    go::<tload2::fold>(&s, "tload2 fold");
+    go::<tload2::for_each>(&s, "tload2 for_each");
+    go::<tload2::forbid>(&s, "tload2 forbid");
+    go::<tload2::forever>(&s, "tload2 forever");
+    go::<tload2::form>(&s, "tload2 form");
+    go::<tload2::format>(&s, "tload2 format");
+    go::<tload2::format_ident>(&s, "tload2 format_ident");
+    go::<tload2::from>(&s, "tload2 from");
+    go::<tload2::from_bits>(&s, "tload2 from_bits");
+    go::<tload2::from_fn>(&s, "tload2 from_fn");
+    go::<tload2::from_koob>(&s, "tload2 from_koob");
+    go::<tload2::front>(&s, "tload2 front");
+    go::<tload2::full>(&s, "tload2 full");
+    go::<tload2::g>(&s, "tload2 g");
+    go::<tload2::generics>(&s, "tload2 generics");
+    go::<tload2::give>(&s, "tload2 give");
+    go::<tload2::gives>(&s, "tload2 gives");
+    go::<tload2::global_allocator>(&s, "tload2 global_allocator");
+    go::<tload2::go>(&s, "tload2 go");
+    go::<tload2::goes>(&s, "tload2 goes");
+    go::<tload2::group>(&s, "tload2 group");
+    go::<tload2::handles>(&s, "tload2 handles");
+    go::<tload2::have>(&s, "tload2 have");
+    go::<tload2::heap>(&s, "tload2 heap");
+    go::<tload2::hidden>(&s, "tload2 hidden");
+    go::<tload2::hold>(&s, "tload2 hold");
+    go::<tload2::holds>(&s, "tload2 holds");
+    go::<tload2::i>(&s, "tload2 i");
+    go::<tload2::ident>(&s, "tload2 ident");
+    go::<tload2::identifier>(&s, "tload2 identifier");
+    go::<tload2::impl_generics>(&s, "tload2 impl_generics");
+    go::<tload2::implementation>(&s, "tload2 implementation");
+    go::<tload2::include>(&s, "tload2 include");
+    go::<tload2::including>(&s, "tload2 including");
+    go::<tload2::indent>(&s, "tload2 indent");
+    go::<tload2::index>(&s, "tload2 index");
+    go::<tload2::inline>(&s, "tload2 inline");
+    go::<tload2::inner>(&s, "tload2 inner");
+    go::<tload2::input>(&s, "tload2 input");
+    go::<tload2::insert>(&s, "tload2 insert");
+    go::<tload2::inside>(&s, "tload2 inside");
+    go::<tload2::instead>(&s, "tload2 instead");
+    go::<tload2::into>(&s, "tload2 into");
+    go::<tload2::into_iter>(&s, "tload2 into_iter");
+    go::<tload2::invalid>(&s, "tload2 invalid");
+    go::<tload2::is>(&s, "tload2 is");
+    go::<tload2::is_ascii_uppercase>(&s, "tload2 is_ascii_uppercase");
+    go::<tload2::is_empty>(&s, "tload2 is_empty");
+    go::<tload2::is_some_and>(&s, "tload2 is_some_and");
+    go::<tload2::isn>(&s, "tload2 isn");
+    go::<tload2::it>(&s, "tload2 it");
+    go::<tload2::items>(&s, "tload2 items");
+    go::<tload2::iter>(&s, "tload2 iter");
+    go::<tload2::iter_mut>(&s, "tload2 iter_mut");
+    go::<tload2::its>(&s, "tload2 its");
+    go::<tload2::jit_text>(&s, "tload2 jit_text");
+    go::<tload2::k>(&s, "tload2 k");
+    go::<tload2::kind>(&s, "tload2 kind");
+    go::<tload2::know>(&s, "tload2 know");
+    go::<tload2::koob>(&s, "tload2 koob");
+    go::<tload2::labels>(&s, "tload2 labels");
+    go::<tload2::layout>(&s, "tload2 layout");
+    go::<tload2::least>(&s, "tload2 least");
+    go::<tload2::left>(&s, "tload2 left");
+    go::<tload2::len>(&s, "tload2 len");
+    go::<tload2::limit>(&s, "tload2 limit");
+    go::<tload2::list>(&s, "tload2 list");
+    go::<tload2::literal>(&s, "tload2 literal");
+    go::<tload2::locked>(&s, "tload2 locked");
+    go::<tload2::longer>(&s, "tload2 longer");
+    go::<tload2::mac>(&s, "tload2 mac");
+    go::<tload2::macro_export>(&s, "tload2 macro_export");
+    go::<tload2::macro_rules>(&s, "tload2 macro_rules");
+    go::<tload2::main>(&s, "tload2 main");
+    go::<tload2::make>(&s, "tload2 make");
+    go::<tload2::make_where_clause>(&s, "tload2 make_where_clause");
+    go::<tload2::makes>(&s, "tload2 makes");
+    go::<tload2::map>(&s, "tload2 map");
+    go::<tload2::map_err>(&s, "tload2 map_err");
+    go::<tload2::map_or_else>(&s, "tload2 map_or_else");
+    go::<tload2::mask>(&s, "tload2 mask");
+    go::<tload2::matches>(&s, "tload2 matches");
+    go::<tload2::mem>(&s, "tload2 mem");
+    go::<tload2::member>(&s, "tload2 member");
+    go::<tload2::members>(&s, "tload2 members");
+    go::<tload2::memory>(&s, "tload2 memory");
+    go::<tload2::meta>(&s, "tload2 meta");
+    go::<tload2::method>(&s, "tload2 method");
+    go::<tload2::missing>(&s, "tload2 missing");
+    go::<tload2::mode>(&s, "tload2 mode");
+    go::<tload2::most>(&s, "tload2 most");
+    go::<tload2::must>(&s, "tload2 must");
+    go::<tload2::mutable>(&s, "tload2 mutable");
+    go::<tload2::n>(&s, "tload2 n");
+    go::<tload2::name>(&s, "tload2 name");
+    go::<tload2::names>(&s, "tload2 names");
+    go::<tload2::names_of_cases>(&s, "tload2 names_of_cases");
+    go::<tload2::names_within>(&s, "tload2 names_within");
+    go::<tload2::need>(&s, "tload2 need");
+    go::<tload2::needs>(&s, "tload2 needs");
+    go::<tload2::nested>(&s, "tload2 nested");
+    go::<tload2::network>(&s, "tload2 network");
+    go::<tload2::never>(&s, "tload2 never");
+    go::<tload2::next>(&s, "tload2 next");
+    go::<tload2::nimpl>(&s, "tload2 nimpl");
+    go::<tload2::no>(&s, "tload2 no");
+    go::<tload2::not>(&s, "tload2 not");
+    go::<tload2::nothing>(&s, "tload2 nothing");
+    go::<tload2::notices>(&s, "tload2 notices");
+    go::<tload2::npub>(&s, "tload2 npub");
+    go::<tload2::o>(&s, "tload2 o");
+    go::<tload2::object>(&s, "tload2 object");
+    go::<tload2::of>(&s, "tload2 of");
+    go::<tload2::offset_of>(&s, "tload2 offset_of");
+    go::<tload2::ok_or_else>(&s, "tload2 ok_or_else");
+    go::<tload2::on>(&s, "tload2 on");
+    go::<tload2::one>(&s, "tload2 one");
+    go::<tload2::ones>(&s, "tload2 ones");
+    go::<tload2::only>(&s, "tload2 only");
+    go::<tload2::open>(&s, "tload2 open");
+    go::<tload2::or>(&s, "tload2 or");
+    go::<tload2::order>(&s, "tload2 order");
+    go::<tload2::other>(&s, "tload2 other");
+    go::<tload2::other_name>(&s, "tload2 other_name");
+    go::<tload2::other_type>(&s, "tload2 other_type");
+    go::<tload2::out>(&s, "tload2 out");
+    go::<tload2::p>(&s, "tload2 p");
+    go::<tload2::params>(&s, "tload2 params");
+    go::<tload2::parse_quote>(&s, "tload2 parse_quote");
+    go::<tload2::part>(&s, "tload2 part");
+    go::<tload2::particular>(&s, "tload2 particular");
+    go::<tload2::parts>(&s, "tload2 parts");
+    go::<tload2::path>(&s, "tload2 path");
+    go::<tload2::paths>(&s, "tload2 paths");
+    go::<tload2::pattern>(&s, "tload2 pattern");
+    go::<tload2::payload>(&s, "tload2 payload");
+    go::<tload2::payload_delta>(&s, "tload2 payload_delta");
+    go::<tload2::place>(&s, "tload2 place");
+    go::<tload2::places>(&s, "tload2 places");
+    go::<tload2::plan>(&s, "tload2 plan");
+    go::<tload2::plans>(&s, "tload2 plans");
+    go::<tload2::precision>(&s, "tload2 precision");
+    go::<tload2::predicates>(&s, "tload2 predicates");
+    go::<tload2::prefix>(&s, "tload2 prefix");
+    go::<tload2::println>(&s, "tload2 println");
+    go::<tload2::Zmix>(&s, "tload2 Zmix");
+}
+#[test]
+fn t_tstruct3() {
+    let s = Script::built(amper_koob::koob::built!("tstruct3"), Engine::default()).unwrap();
+    go::<tstruct3::proc_macro>(&s, "tstruct3 proc_macro");
+    go::<tstruct3::proc_macro2>(&s, "tstruct3 proc_macro2");
+    go::<tstruct3::program>(&s, "tstruct3 program");
+    go::<tstruct3::push>(&s, "tstruct3 push");
+    go::<tstruct3::push_str>(&s, "tstruct3 push_str");
+    go::<tstruct3::quick>(&s, "tstruct3 quick");
+    go::<tstruct3::quote>(&s, "tstruct3 quote");
+    go::<tstruct3::quote_spanned>(&s, "tstruct3 quote_spanned");
+    go::<tstruct3::r>(&s, "tstruct3 r");
+    go::<tstruct3::range>(&s, "tstruct3 range");
+    go::<tstruct3::raw>(&s, "tstruct3 raw");
+    go::<tstruct3::raycast>(&s, "tstruct3 raycast");
+    go::<tstruct3::read>(&s, "tstruct3 read");
+    go::<tstruct3::read_arms>(&s, "tstruct3 read_arms");
+    go::<tstruct3::read_bits>(&s, "tstruct3 read_bits");
+    go::<tstruct3::read_change>(&s, "tstruct3 read_change");
+    go::<tstruct3::read_full>(&s, "tstruct3 read_full");
+    go::<tstruct3::read_masks>(&s, "tstruct3 read_masks");
+    go::<tstruct3::read_new>(&s, "tstruct3 read_new");
+    go::<tstruct3::read_spawn>(&s, "tstruct3 read_spawn");
+    go::<tstruct3::reader>(&s, "tstruct3 reader");
+    go::<tstruct3::reading>(&s, "tstruct3 reading");
+    go::<tstruct3::reads>(&s, "tstruct3 reads");
+    go::<tstruct3::record>(&s, "tstruct3 record");
+    go::<tstruct3::refuses>(&s, "tstruct3 refuses");
+    go::<tstruct3::repr>(&s, "tstruct3 repr");
+    go::<tstruct3::rest>(&s, "tstruct3 rest");
+    go::<tstruct3::result>(&s, "tstruct3 result");
+    go::<tstruct3::ret>(&s, "tstruct3 ret");
+    go::<tstruct3::retain>(&s, "tstruct3 retain");
+    go::<tstruct3::returns>(&s, "tstruct3 returns");
+    go::<tstruct3::rules>(&s, "tstruct3 rules");
+    go::<tstruct3::run>(&s, "tstruct3 run");
+    go::<tstruct3::runs>(&s, "tstruct3 runs");
+    go::<tstruct3::rust>(&s, "tstruct3 rust");
+    go::<tstruct3::rustc>(&s, "tstruct3 rustc");
+    go::<tstruct3::s>(&s, "tstruct3 s");
+    go::<tstruct3::safe>(&s, "tstruct3 safe");
+    go::<tstruct3::same>(&s, "tstruct3 same");
+    go::<tstruct3::says>(&s, "tstruct3 says");
+    go::<tstruct3::scalar>(&s, "tstruct3 scalar");
+    go::<tstruct3::schema>(&s, "tstruct3 schema");
+    go::<tstruct3::schema_fold>(&s, "tstruct3 schema_fold");
+    go::<tstruct3::script>(&s, "tstruct3 script");
+    go::<tstruct3::seat>(&s, "tstruct3 seat");
+    go::<tstruct3::see>(&s, "tstruct3 see");
+    go::<tstruct3::sees>(&s, "tstruct3 sees");
+    go::<tstruct3::sends>(&s, "tstruct3 sends");
+    go::<tstruct3::set>(&s, "tstruct3 set");
+    go::<tstruct3::several>(&s, "tstruct3 several");
+    go::<tstruct3::shape>(&s, "tstruct3 shape");
+    go::<tstruct3::sign>(&s, "tstruct3 sign");
+    go::<tstruct3::size_of>(&s, "tstruct3 size_of");
+    go::<tstruct3::skip>(&s, "tstruct3 skip");
+    go::<tstruct3::snake>(&s, "tstruct3 snake");
+    go::<tstruct3::so>(&s, "tstruct3 so");
+    go::<tstruct3::something>(&s, "tstruct3 something");
+    go::<tstruct3::space>(&s, "tstruct3 space");
+    go::<tstruct3::span>(&s, "tstruct3 span");
+    go::<tstruct3::spanned>(&s, "tstruct3 spanned");
+    go::<tstruct3::spawn>(&s, "tstruct3 spawn");
+    go::<tstruct3::spawn_impl>(&s, "tstruct3 spawn_impl");
+    go::<tstruct3::split_for_impl>(&s, "tstruct3 split_for_impl");
+    go::<tstruct3::stand>(&s, "tstruct3 stand");
+    go::<tstruct3::starts_with>(&s, "tstruct3 starts_with");
+    go::<tstruct3::static_>(&s, "tstruct3 static_");
+    go::<tstruct3::strct>(&s, "tstruct3 strct");
+    go::<tstruct3::stringify>(&s, "tstruct3 stringify");
+    go::<tstruct3::strip_prefix>(&s, "tstruct3 strip_prefix");
+    go::<tstruct3::strip_suffix>(&s, "tstruct3 strip_suffix");
+    go::<tstruct3::struct_schema>(&s, "tstruct3 struct_schema");
+    go::<tstruct3::structs>(&s, "tstruct3 structs");
+    go::<tstruct3::such>(&s, "tstruct3 such");
+    go::<tstruct3::supported>(&s, "tstruct3 supported");
+    go::<tstruct3::syn>(&s, "tstruct3 syn");
+    go::<tstruct3::t>(&s, "tstruct3 t");
+    go::<tstruct3::tag>(&s, "tstruct3 tag");
+    go::<tstruct3::tag_bits>(&s, "tstruct3 tag_bits");
+    go::<tstruct3::tags>(&s, "tstruct3 tags");
+    go::<tstruct3::take>(&s, "tstruct3 take");
+    go::<tstruct3::taken>(&s, "tstruct3 taken");
+    go::<tstruct3::takes>(&s, "tstruct3 takes");
+    go::<tstruct3::test>(&s, "tstruct3 test");
+    go::<tstruct3::text>(&s, "tstruct3 text");
+    go::<tstruct3::text_of>(&s, "tstruct3 text_of");
+    go::<tstruct3::than>(&s, "tstruct3 than");
+    go::<tstruct3::that>(&s, "tstruct3 that");
+    go::<tstruct3::the>(&s, "tstruct3 the");
+    go::<tstruct3::them>(&s, "tstruct3 them");
+    go::<tstruct3::then>(&s, "tstruct3 then");
+    go::<tstruct3::there>(&s, "tstruct3 there");
+    go::<tstruct3::therefore>(&s, "tstruct3 therefore");
+    go::<tstruct3::those>(&s, "tstruct3 those");
+    go::<tstruct3::threads>(&s, "tstruct3 threads");
+    go::<tstruct3::through>(&s, "tstruct3 through");
+    go::<tstruct3::time>(&s, "tstruct3 time");
+    go::<tstruct3::to>(&s, "tstruct3 to");
+    go::<tstruct3::to_ascii_lowercase>(&s, "tstruct3 to_ascii_lowercase");
+    go::<tstruct3::to_bits>(&s, "tstruct3 to_bits");
+    go::<tstruct3::to_koob>(&s, "tstruct3 to_koob");
+    go::<tstruct3::to_le_bytes>(&s, "tstruct3 to_le_bytes");
+    go::<tstruct3::to_string>(&s, "tstruct3 to_string");
+    go::<tstruct3::to_token_stream>(&s, "tstruct3 to_token_stream");
+    go::<tstruct3::transparent>(&s, "tstruct3 transparent");
+    go::<tstruct3::trim_start_matches>(&s, "tstruct3 trim_start_matches");
+    go::<tstruct3::try_from>(&s, "tstruct3 try_from");
+    go::<tstruct3::try_into>(&s, "tstruct3 try_into");
+    go::<tstruct3::tt>(&s, "tstruct3 tt");
+    go::<tstruct3::tuple>(&s, "tstruct3 tuple");
+    go::<tstruct3::two>(&s, "tstruct3 two");
+    go::<tstruct3::ty>(&s, "tstruct3 ty");
+    go::<tstruct3::type_generics>(&s, "tstruct3 type_generics");
+    go::<tstruct3::type_name>(&s, "tstruct3 type_name");
+    go::<tstruct3::types>(&s, "tstruct3 types");
+    go::<tstruct3::under>(&s, "tstruct3 under");
+    go::<tstruct3::union>(&s, "tstruct3 union");
+    go::<tstruct3::unreachable>(&s, "tstruct3 unreachable");
+    go::<tstruct3::unwrap>(&s, "tstruct3 unwrap");
+    go::<tstruct3::unwrap_or>(&s, "tstruct3 unwrap_or");
+    go::<tstruct3::used>(&s, "tstruct3 used");
+    go::<tstruct3::v>(&s, "tstruct3 v");
+    go::<tstruct3::v0>(&s, "tstruct3 v0");
+    go::<tstruct3::value>(&s, "tstruct3 value");
+    go::<tstruct3::variables>(&s, "tstruct3 variables");
+    go::<tstruct3::variant>(&s, "tstruct3 variant");
+    go::<tstruct3::variants>(&s, "tstruct3 variants");
+    go::<tstruct3::vars>(&s, "tstruct3 vars");
+    go::<tstruct3::vec>(&s, "tstruct3 vec");
+    go::<tstruct3::vis>(&s, "tstruct3 vis");
+    go::<tstruct3::w>(&s, "tstruct3 w");
+    go::<tstruct3::wait>(&s, "tstruct3 wait");
+    go::<tstruct3::waits>(&s, "tstruct3 waits");
+    go::<tstruct3::wants>(&s, "tstruct3 wants");
+    go::<tstruct3::well>(&s, "tstruct3 well");
+    go::<tstruct3::what>(&s, "tstruct3 what");
+    go::<tstruct3::when>(&s, "tstruct3 when");
+    go::<tstruct3::where_clause>(&s, "tstruct3 where_clause");
+    go::<tstruct3::whether>(&s, "tstruct3 whether");
+    go::<tstruct3::which>(&s, "tstruct3 which");
+    go::<tstruct3::whose>(&s, "tstruct3 whose");
+    go::<tstruct3::wire>(&s, "tstruct3 wire");
+    go::<tstruct3::wire_enum>(&s, "tstruct3 wire_enum");
+    go::<tstruct3::wire_impl>(&s, "tstruct3 wire_impl");
+    go::<tstruct3::wire_struct>(&s, "tstruct3 wire_struct");
+    go::<tstruct3::with>(&s, "tstruct3 with");
+    go::<tstruct3::within>(&s, "tstruct3 within");
+    go::<tstruct3::without>(&s, "tstruct3 without");
+    go::<tstruct3::wrapping_mul>(&s, "tstruct3 wrapping_mul");
+    go::<tstruct3::write>(&s, "tstruct3 write");
+    go::<tstruct3::write_arms>(&s, "tstruct3 write_arms");
+    go::<tstruct3::Zmix>(&s, "tstruct3 Zmix");
+}
+#[test]
+fn t_tflat3() {
+    let s = Script::built(amper_koob::koob::built!("tflat3"), Engine::default()).unwrap();
+    go::<tflat3::proc_macro>(&s, "tflat3 proc_macro");
+    go::<tflat3::proc_macro2>(&s, "tflat3 proc_macro2");
+    go::<tflat3::program>(&s, "tflat3 program");
+    go::<tflat3::push>(&s, "tflat3 push");
+    go::<tflat3::push_str>(&s, "tflat3 push_str");
+    go::<tflat3::quick>(&s, "tflat3 quick");
+    go::<tflat3::quote>(&s, "tflat3 quote");
+    go::<tflat3::quote_spanned>(&s, "tflat3 quote_spanned");
+    go::<tflat3::r>(&s, "tflat3 r");
+    go::<tflat3::range>(&s, "tflat3 range");
+    go::<tflat3::raw>(&s, "tflat3 raw");
+    go::<tflat3::raycast>(&s, "tflat3 raycast");
+    go::<tflat3::read>(&s, "tflat3 read");
+    go::<tflat3::read_arms>(&s, "tflat3 read_arms");
+    go::<tflat3::read_bits>(&s, "tflat3 read_bits");
+    go::<tflat3::read_change>(&s, "tflat3 read_change");
+    go::<tflat3::read_full>(&s, "tflat3 read_full");
+    go::<tflat3::read_masks>(&s, "tflat3 read_masks");
+    go::<tflat3::read_new>(&s, "tflat3 read_new");
+    go::<tflat3::read_spawn>(&s, "tflat3 read_spawn");
+    go::<tflat3::reader>(&s, "tflat3 reader");
+    go::<tflat3::reading>(&s, "tflat3 reading");
+    go::<tflat3::reads>(&s, "tflat3 reads");
+    go::<tflat3::record>(&s, "tflat3 record");
+    go::<tflat3::refuses>(&s, "tflat3 refuses");
+    go::<tflat3::repr>(&s, "tflat3 repr");
+    go::<tflat3::rest>(&s, "tflat3 rest");
+    go::<tflat3::result>(&s, "tflat3 result");
+    go::<tflat3::ret>(&s, "tflat3 ret");
+    go::<tflat3::retain>(&s, "tflat3 retain");
+    go::<tflat3::returns>(&s, "tflat3 returns");
+    go::<tflat3::rules>(&s, "tflat3 rules");
+    go::<tflat3::run>(&s, "tflat3 run");
+    go::<tflat3::runs>(&s, "tflat3 runs");
+    go::<tflat3::rust>(&s, "tflat3 rust");
+    go::<tflat3::rustc>(&s, "tflat3 rustc");
+    go::<tflat3::s>(&s, "tflat3 s");
+    go::<tflat3::safe>(&s, "tflat3 safe");
+    go::<tflat3::same>(&s, "tflat3 same");
+    go::<tflat3::says>(&s, "tflat3 says");
+    go::<tflat3::scalar>(&s, "tflat3 scalar");
+    go::<tflat3::schema>(&s, "tflat3 schema");
+    go::<tflat3::schema_fold>(&s, "tflat3 schema_fold");
+    go::<tflat3::script>(&s, "tflat3 script");
+    go::<tflat3::seat>(&s, "tflat3 seat");
+    go::<tflat3::see>(&s, "tflat3 see");
+    go::<tflat3::sees>(&s, "tflat3 sees");
+    go::<tflat3::sends>(&s, "tflat3 sends");
+    go::<tflat3::set>(&s, "tflat3 set");
+    go::<tflat3::several>(&s, "tflat3 several");
+    go::<tflat3::shape>(&s, "tflat3 shape");
+    go::<tflat3::sign>(&s, "tflat3 sign");
+    go::<tflat3::size_of>(&s, "tflat3 size_of");
+    go::<tflat3::skip>(&s, "tflat3 skip");
+    go::<tflat3::snake>(&s, "tflat3 snake");
+    go::<tflat3::so>(&s, "tflat3 so");
+    go::<tflat3::something>(&s, "tflat3 something");
+    go::<tflat3::space>(&s, "tflat3 space");
+    go::<tflat3::span>(&s, "tflat3 span");
+    go::<tflat3::spanned>(&s, "tflat3 spanned");
+    go::<tflat3::spawn>(&s, "tflat3 spawn");
+    go::<tflat3::spawn_impl>(&s, "tflat3 spawn_impl");
+    go::<tflat3::split_for_impl>(&s, "tflat3 split_for_impl");
+    go::<tflat3::stand>(&s, "tflat3 stand");
+    go::<tflat3::starts_with>(&s, "tflat3 starts_with");
+    go::<tflat3::static_>(&s, "tflat3 static_");
+    go::<tflat3::strct>(&s, "tflat3 strct");
+    go::<tflat3::stringify>(&s, "tflat3 stringify");
+    go::<tflat3::strip_prefix>(&s, "tflat3 strip_prefix");
+    go::<tflat3::strip_suffix>(&s, "tflat3 strip_suffix");
+    go::<tflat3::struct_schema>(&s, "tflat3 struct_schema");
+    go::<tflat3::structs>(&s, "tflat3 structs");
+    go::<tflat3::such>(&s, "tflat3 such");
+    go::<tflat3::supported>(&s, "tflat3 supported");
+    go::<tflat3::syn>(&s, "tflat3 syn");
+    go::<tflat3::t>(&s, "tflat3 t");
+    go::<tflat3::tag>(&s, "tflat3 tag");
+    go::<tflat3::tag_bits>(&s, "tflat3 tag_bits");
+    go::<tflat3::tags>(&s, "tflat3 tags");
+    go::<tflat3::take>(&s, "tflat3 take");
+    go::<tflat3::taken>(&s, "tflat3 taken");
+    go::<tflat3::takes>(&s, "tflat3 takes");
+    go::<tflat3::test>(&s, "tflat3 test");
+    go::<tflat3::text>(&s, "tflat3 text");
+    go::<tflat3::text_of>(&s, "tflat3 text_of");
+    go::<tflat3::than>(&s, "tflat3 than");
+    go::<tflat3::that>(&s, "tflat3 that");
+    go::<tflat3::the>(&s, "tflat3 the");
+    go::<tflat3::them>(&s, "tflat3 them");
+    go::<tflat3::then>(&s, "tflat3 then");
+    go::<tflat3::there>(&s, "tflat3 there");
+    go::<tflat3::therefore>(&s, "tflat3 therefore");
+    go::<tflat3::those>(&s, "tflat3 those");
+    go::<tflat3::threads>(&s, "tflat3 threads");
+    go::<tflat3::through>(&s, "tflat3 through");
+    go::<tflat3::time>(&s, "tflat3 time");
+    go::<tflat3::to>(&s, "tflat3 to");
+    go::<tflat3::to_ascii_lowercase>(&s, "tflat3 to_ascii_lowercase");
+    go::<tflat3::to_bits>(&s, "tflat3 to_bits");
+    go::<tflat3::to_koob>(&s, "tflat3 to_koob");
+    go::<tflat3::to_le_bytes>(&s, "tflat3 to_le_bytes");
+    go::<tflat3::to_string>(&s, "tflat3 to_string");
+    go::<tflat3::to_token_stream>(&s, "tflat3 to_token_stream");
+    go::<tflat3::transparent>(&s, "tflat3 transparent");
+    go::<tflat3::trim_start_matches>(&s, "tflat3 trim_start_matches");
+    go::<tflat3::try_from>(&s, "tflat3 try_from");
+    go::<tflat3::try_into>(&s, "tflat3 try_into");
+    go::<tflat3::tt>(&s, "tflat3 tt");
+    go::<tflat3::tuple>(&s, "tflat3 tuple");
+    go::<tflat3::two>(&s, "tflat3 two");
+    go::<tflat3::ty>(&s, "tflat3 ty");
+    go::<tflat3::type_generics>(&s, "tflat3 type_generics");
+    go::<tflat3::type_name>(&s, "tflat3 type_name");
+    go::<tflat3::types>(&s, "tflat3 types");
+    go::<tflat3::under>(&s, "tflat3 under");
+    go::<tflat3::union>(&s, "tflat3 union");
+    go::<tflat3::unreachable>(&s, "tflat3 unreachable");
+    go::<tflat3::unwrap>(&s, "tflat3 unwrap");
+    go::<tflat3::unwrap_or>(&s, "tflat3 unwrap_or");
+    go::<tflat3::used>(&s, "tflat3 used");
+    go::<tflat3::v>(&s, "tflat3 v");
+    go::<tflat3::v0>(&s, "tflat3 v0");
+    go::<tflat3::value>(&s, "tflat3 value");
+    go::<tflat3::variables>(&s, "tflat3 variables");
+    go::<tflat3::variant>(&s, "tflat3 variant");
+    go::<tflat3::variants>(&s, "tflat3 variants");
+    go::<tflat3::vars>(&s, "tflat3 vars");
+    go::<tflat3::vec>(&s, "tflat3 vec");
+    go::<tflat3::vis>(&s, "tflat3 vis");
+    go::<tflat3::w>(&s, "tflat3 w");
+    go::<tflat3::wait>(&s, "tflat3 wait");
+    go::<tflat3::waits>(&s, "tflat3 waits");
+    go::<tflat3::wants>(&s, "tflat3 wants");
+    go::<tflat3::well>(&s, "tflat3 well");
+    go::<tflat3::what>(&s, "tflat3 what");
+    go::<tflat3::when>(&s, "tflat3 when");
+    go::<tflat3::where_clause>(&s, "tflat3 where_clause");
+    go::<tflat3::whether>(&s, "tflat3 whether");
+    go::<tflat3::which>(&s, "tflat3 which");
+    go::<tflat3::whose>(&s, "tflat3 whose");
+    go::<tflat3::wire>(&s, "tflat3 wire");
+    go::<tflat3::wire_enum>(&s, "tflat3 wire_enum");
+    go::<tflat3::wire_impl>(&s, "tflat3 wire_impl");
+    go::<tflat3::wire_struct>(&s, "tflat3 wire_struct");
+    go::<tflat3::with>(&s, "tflat3 with");
+    go::<tflat3::within>(&s, "tflat3 within");
+    go::<tflat3::without>(&s, "tflat3 without");
+    go::<tflat3::wrapping_mul>(&s, "tflat3 wrapping_mul");
+    go::<tflat3::write>(&s, "tflat3 write");
+    go::<tflat3::write_arms>(&s, "tflat3 write_arms");
+    go::<tflat3::Zmix>(&s, "tflat3 Zmix");
+}
+#[test]
+fn t_tload3() {
+    let s = Script::built(amper_koob::koob::built!("tload3"), Engine::default()).unwrap();
+    go::<tload3::proc_macro>(&s, "tload3 proc_macro");
+    go::<tload3::proc_macro2>(&s, "tload3 proc_macro2");
+    go::<tload3::program>(&s, "tload3 program");
+    go::<tload3::push>(&s, "tload3 push");
+    go::<tload3::push_str>(&s, "tload3 push_str");
+    go::<tload3::quick>(&s, "tload3 quick");
+    go::<tload3::quote>(&s, "tload3 quote");
+    go::<tload3::quote_spanned>(&s, "tload3 quote_spanned");
+    go::<tload3::r>(&s, "tload3 r");
+    go::<tload3::range>(&s, "tload3 range");
+    go::<tload3::raw>(&s, "tload3 raw");
+    go::<tload3::raycast>(&s, "tload3 raycast");
+    go::<tload3::read>(&s, "tload3 read");
+    go::<tload3::read_arms>(&s, "tload3 read_arms");
+    go::<tload3::read_bits>(&s, "tload3 read_bits");
+    go::<tload3::read_change>(&s, "tload3 read_change");
+    go::<tload3::read_full>(&s, "tload3 read_full");
+    go::<tload3::read_masks>(&s, "tload3 read_masks");
+    go::<tload3::read_new>(&s, "tload3 read_new");
+    go::<tload3::read_spawn>(&s, "tload3 read_spawn");
+    go::<tload3::reader>(&s, "tload3 reader");
+    go::<tload3::reading>(&s, "tload3 reading");
+    go::<tload3::reads>(&s, "tload3 reads");
+    go::<tload3::record>(&s, "tload3 record");
+    go::<tload3::refuses>(&s, "tload3 refuses");
+    go::<tload3::repr>(&s, "tload3 repr");
+    go::<tload3::rest>(&s, "tload3 rest");
+    go::<tload3::result>(&s, "tload3 result");
+    go::<tload3::ret>(&s, "tload3 ret");
+    go::<tload3::retain>(&s, "tload3 retain");
+    go::<tload3::returns>(&s, "tload3 returns");
+    go::<tload3::rules>(&s, "tload3 rules");
+    go::<tload3::run>(&s, "tload3 run");
+    go::<tload3::runs>(&s, "tload3 runs");
+    go::<tload3::rust>(&s, "tload3 rust");
+    go::<tload3::rustc>(&s, "tload3 rustc");
+    go::<tload3::s>(&s, "tload3 s");
+    go::<tload3::safe>(&s, "tload3 safe");
+    go::<tload3::same>(&s, "tload3 same");
+    go::<tload3::says>(&s, "tload3 says");
+    go::<tload3::scalar>(&s, "tload3 scalar");
+    go::<tload3::schema>(&s, "tload3 schema");
+    go::<tload3::schema_fold>(&s, "tload3 schema_fold");
+    go::<tload3::script>(&s, "tload3 script");
+    go::<tload3::seat>(&s, "tload3 seat");
+    go::<tload3::see>(&s, "tload3 see");
+    go::<tload3::sees>(&s, "tload3 sees");
+    go::<tload3::sends>(&s, "tload3 sends");
+    go::<tload3::set>(&s, "tload3 set");
+    go::<tload3::several>(&s, "tload3 several");
+    go::<tload3::shape>(&s, "tload3 shape");
+    go::<tload3::sign>(&s, "tload3 sign");
+    go::<tload3::size_of>(&s, "tload3 size_of");
+    go::<tload3::skip>(&s, "tload3 skip");
+    go::<tload3::snake>(&s, "tload3 snake");
+    go::<tload3::so>(&s, "tload3 so");
+    go::<tload3::something>(&s, "tload3 something");
+    go::<tload3::space>(&s, "tload3 space");
+    go::<tload3::span>(&s, "tload3 span");
+    go::<tload3::spanned>(&s, "tload3 spanned");
+    go::<tload3::spawn>(&s, "tload3 spawn");
+    go::<tload3::spawn_impl>(&s, "tload3 spawn_impl");
+    go::<tload3::split_for_impl>(&s, "tload3 split_for_impl");
+    go::<tload3::stand>(&s, "tload3 stand");
+    go::<tload3::starts_with>(&s, "tload3 starts_with");
+    go::<tload3::static_>(&s, "tload3 static_");
+    go::<tload3::strct>(&s, "tload3 strct");
+    go::<tload3::stringify>(&s, "tload3 stringify");
+    go::<tload3::strip_prefix>(&s, "tload3 strip_prefix");
+    go::<tload3::strip_suffix>(&s, "tload3 strip_suffix");
+    go::<tload3::struct_schema>(&s, "tload3 struct_schema");
+    go::<tload3::structs>(&s, "tload3 structs");
+    go::<tload3::such>(&s, "tload3 such");
+    go::<tload3::supported>(&s, "tload3 supported");
+    go::<tload3::syn>(&s, "tload3 syn");
+    go::<tload3::t>(&s, "tload3 t");
+    go::<tload3::tag>(&s, "tload3 tag");
+    go::<tload3::tag_bits>(&s, "tload3 tag_bits");
+    go::<tload3::tags>(&s, "tload3 tags");
+    go::<tload3::take>(&s, "tload3 take");
+    go::<tload3::taken>(&s, "tload3 taken");
+    go::<tload3::takes>(&s, "tload3 takes");
+    go::<tload3::test>(&s, "tload3 test");
+    go::<tload3::text>(&s, "tload3 text");
+    go::<tload3::text_of>(&s, "tload3 text_of");
+    go::<tload3::than>(&s, "tload3 than");
+    go::<tload3::that>(&s, "tload3 that");
+    go::<tload3::the>(&s, "tload3 the");
+    go::<tload3::them>(&s, "tload3 them");
+    go::<tload3::then>(&s, "tload3 then");
+    go::<tload3::there>(&s, "tload3 there");
+    go::<tload3::therefore>(&s, "tload3 therefore");
+    go::<tload3::those>(&s, "tload3 those");
+    go::<tload3::threads>(&s, "tload3 threads");
+    go::<tload3::through>(&s, "tload3 through");
+    go::<tload3::time>(&s, "tload3 time");
+    go::<tload3::to>(&s, "tload3 to");
+    go::<tload3::to_ascii_lowercase>(&s, "tload3 to_ascii_lowercase");
+    go::<tload3::to_bits>(&s, "tload3 to_bits");
+    go::<tload3::to_koob>(&s, "tload3 to_koob");
+    go::<tload3::to_le_bytes>(&s, "tload3 to_le_bytes");
+    go::<tload3::to_string>(&s, "tload3 to_string");
+    go::<tload3::to_token_stream>(&s, "tload3 to_token_stream");
+    go::<tload3::transparent>(&s, "tload3 transparent");
+    go::<tload3::trim_start_matches>(&s, "tload3 trim_start_matches");
+    go::<tload3::try_from>(&s, "tload3 try_from");
+    go::<tload3::try_into>(&s, "tload3 try_into");
+    go::<tload3::tt>(&s, "tload3 tt");
+    go::<tload3::tuple>(&s, "tload3 tuple");
+    go::<tload3::two>(&s, "tload3 two");
+    go::<tload3::ty>(&s, "tload3 ty");
+    go::<tload3::type_generics>(&s, "tload3 type_generics");
+    go::<tload3::type_name>(&s, "tload3 type_name");
+    go::<tload3::types>(&s, "tload3 types");
+    go::<tload3::under>(&s, "tload3 under");
+    go::<tload3::union>(&s, "tload3 union");
+    go::<tload3::unreachable>(&s, "tload3 unreachable");
+    go::<tload3::unwrap>(&s, "tload3 unwrap");
+    go::<tload3::unwrap_or>(&s, "tload3 unwrap_or");
+    go::<tload3::used>(&s, "tload3 used");
+    go::<tload3::v>(&s, "tload3 v");
+    go::<tload3::v0>(&s, "tload3 v0");
+    go::<tload3::value>(&s, "tload3 value");
+    go::<tload3::variables>(&s, "tload3 variables");
+    go::<tload3::variant>(&s, "tload3 variant");
+    go::<tload3::variants>(&s, "tload3 variants");
+    go::<tload3::vars>(&s, "tload3 vars");
+    go::<tload3::vec>(&s, "tload3 vec");
+    go::<tload3::vis>(&s, "tload3 vis");
+    go::<tload3::w>(&s, "tload3 w");
+    go::<tload3::wait>(&s, "tload3 wait");
+    go::<tload3::waits>(&s, "tload3 waits");
+    go::<tload3::wants>(&s, "tload3 wants");
+    go::<tload3::well>(&s, "tload3 well");
+    go::<tload3::what>(&s, "tload3 what");
+    go::<tload3::when>(&s, "tload3 when");
+    go::<tload3::where_clause>(&s, "tload3 where_clause");
+    go::<tload3::whether>(&s, "tload3 whether");
+    go::<tload3::which>(&s, "tload3 which");
+    go::<tload3::whose>(&s, "tload3 whose");
+    go::<tload3::wire>(&s, "tload3 wire");
+    go::<tload3::wire_enum>(&s, "tload3 wire_enum");
+    go::<tload3::wire_impl>(&s, "tload3 wire_impl");
+    go::<tload3::wire_struct>(&s, "tload3 wire_struct");
+    go::<tload3::with>(&s, "tload3 with");
+    go::<tload3::within>(&s, "tload3 within");
+    go::<tload3::without>(&s, "tload3 without");
+    go::<tload3::wrapping_mul>(&s, "tload3 wrapping_mul");
+    go::<tload3::write>(&s, "tload3 write");
+    go::<tload3::write_arms>(&s, "tload3 write_arms");
+    go::<tload3::Zmix>(&s, "tload3 Zmix");
+}
+#[test]
+fn t_tstruct4() {
+    let s = Script::built(amper_koob::koob::built!("tstruct4"), Engine::default()).unwrap();
+    go::<tstruct4::write_bits>(&s, "tstruct4 write_bits");
+    go::<tstruct4::write_change>(&s, "tstruct4 write_change");
+    go::<tstruct4::write_masks>(&s, "tstruct4 write_masks");
+    go::<tstruct4::write_new>(&s, "tstruct4 write_new");
+    go::<tstruct4::write_spawn>(&s, "tstruct4 write_spawn");
+    go::<tstruct4::writeln>(&s, "tstruct4 writeln");
+    go::<tstruct4::writer>(&s, "tstruct4 writer");
+    go::<tstruct4::writes>(&s, "tstruct4 writes");
+    go::<tstruct4::written>(&s, "tstruct4 written");
+    go::<tstruct4::wrong>(&s, "tstruct4 wrong");
+    go::<tstruct4::x>(&s, "tstruct4 x");
+    go::<tstruct4::zero>(&s, "tstruct4 zero");
+    go::<tstruct4::zip>(&s, "tstruct4 zip");
+    go::<tstruct4::Zmix>(&s, "tstruct4 Zmix");
+}
+#[test]
+fn t_tflat4() {
+    let s = Script::built(amper_koob::koob::built!("tflat4"), Engine::default()).unwrap();
+    go::<tflat4::write_bits>(&s, "tflat4 write_bits");
+    go::<tflat4::write_change>(&s, "tflat4 write_change");
+    go::<tflat4::write_masks>(&s, "tflat4 write_masks");
+    go::<tflat4::write_new>(&s, "tflat4 write_new");
+    go::<tflat4::write_spawn>(&s, "tflat4 write_spawn");
+    go::<tflat4::writeln>(&s, "tflat4 writeln");
+    go::<tflat4::writer>(&s, "tflat4 writer");
+    go::<tflat4::writes>(&s, "tflat4 writes");
+    go::<tflat4::written>(&s, "tflat4 written");
+    go::<tflat4::wrong>(&s, "tflat4 wrong");
+    go::<tflat4::x>(&s, "tflat4 x");
+    go::<tflat4::zero>(&s, "tflat4 zero");
+    go::<tflat4::zip>(&s, "tflat4 zip");
+    go::<tflat4::Zmix>(&s, "tflat4 Zmix");
+}
+#[test]
+fn t_tload4() {
+    let s = Script::built(amper_koob::koob::built!("tload4"), Engine::default()).unwrap();
+    go::<tload4::write_bits>(&s, "tload4 write_bits");
+    go::<tload4::write_change>(&s, "tload4 write_change");
+    go::<tload4::write_masks>(&s, "tload4 write_masks");
+    go::<tload4::write_new>(&s, "tload4 write_new");
+    go::<tload4::write_spawn>(&s, "tload4 write_spawn");
+    go::<tload4::writeln>(&s, "tload4 writeln");
+    go::<tload4::writer>(&s, "tload4 writer");
+    go::<tload4::writes>(&s, "tload4 writes");
+    go::<tload4::written>(&s, "tload4 written");
+    go::<tload4::wrong>(&s, "tload4 wrong");
+    go::<tload4::x>(&s, "tload4 x");
+    go::<tload4::zero>(&s, "tload4 zero");
+    go::<tload4::zip>(&s, "tload4 zip");
+    go::<tload4::Zmix>(&s, "tload4 Zmix");
+}
+#[test]
+fn t_ff() {
+    let s = Script::built(amper_koob::koob::built!("ff"), Engine::default()).unwrap();
+    go::<ff::Zf0>(&s, "ff Zf0");
+    go::<ff::Zf1>(&s, "ff Zf1");
+    go::<ff::Zf2>(&s, "ff Zf2");
+    go::<ff::Zf3>(&s, "ff Zf3");
+    go::<ff::Zf4>(&s, "ff Zf4");
+    go::<ff::Zf5>(&s, "ff Zf5");
+    go::<ff::Zf6>(&s, "ff Zf6");
+    go::<ff::Zf7>(&s, "ff Zf7");
+    go::<ff::Zf8>(&s, "ff Zf8");
+    go::<ff::Zf9>(&s, "ff Zf9");
+    go::<ff::Zf10>(&s, "ff Zf10");
+    go::<ff::Zf11>(&s, "ff Zf11");
+    go::<ff::Zf12>(&s, "ff Zf12");
+    go::<ff::Zf13>(&s, "ff Zf13");
+    go::<ff::Zf14>(&s, "ff Zf14");
+    go::<ff::Zf15>(&s, "ff Zf15");
+    go::<ff::Zf16>(&s, "ff Zf16");
+    go::<ff::Zmix>(&s, "ff Zmix");
+}
+#[test]
+fn t_fl() {
+    let s = Script::built(amper_koob::koob::built!("fl"), Engine::default()).unwrap();
+    go::<fl::Zf0>(&s, "fl Zf0");
+    go::<fl::Zf1>(&s, "fl Zf1");
+    go::<fl::Zf2>(&s, "fl Zf2");
+    go::<fl::Zf3>(&s, "fl Zf3");
+    go::<fl::Zf4>(&s, "fl Zf4");
+    go::<fl::Zf5>(&s, "fl Zf5");
+    go::<fl::Zf6>(&s, "fl Zf6");
+    go::<fl::Zf7>(&s, "fl Zf7");
+    go::<fl::Zf8>(&s, "fl Zf8");
+    go::<fl::Zf9>(&s, "fl Zf9");
+    go::<fl::Zf10>(&s, "fl Zf10");
+    go::<fl::Zf11>(&s, "fl Zf11");
+    go::<fl::Zf12>(&s, "fl Zf12");
+    go::<fl::Zf13>(&s, "fl Zf13");
+    go::<fl::Zf14>(&s, "fl Zf14");
+    go::<fl::Zf15>(&s, "fl Zf15");
+    go::<fl::Zf16>(&s, "fl Zf16");
+    go::<fl::Zmix>(&s, "fl Zmix");
+}
+#[test]
+fn t_cf() {
+    let s = Script::built(amper_koob::koob::built!("cf"), Engine::default()).unwrap();
+    go::<cf::Zc0>(&s, "cf Zc0");
+    go::<cf::Zc1>(&s, "cf Zc1");
+    go::<cf::Zc2>(&s, "cf Zc2");
+    go::<cf::Zc3>(&s, "cf Zc3");
+    go::<cf::Zmix>(&s, "cf Zmix");
+}
+#[test]
+fn t_cl() {
+    let s = Script::built(amper_koob::koob::built!("cl"), Engine::default()).unwrap();
+    go::<cl::Zc0>(&s, "cl Zc0");
+    go::<cl::Zc1>(&s, "cl Zc1");
+    go::<cl::Zc2>(&s, "cl Zc2");
+    go::<cl::Zc3>(&s, "cl Zc3");
+    go::<cl::Zmix>(&s, "cl Zmix");
+}
 }

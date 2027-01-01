@@ -20,6 +20,7 @@ pub struct Network<'a> {
     folder: &'a str,
     names: &'a [&'a str],
     types: bool,
+    nested: Vec<Nested<'a>>,
     bindings: Vec<Binding<'a>>,
 }
 
@@ -29,6 +30,13 @@ struct Binding<'a> {
     paths: &'a [(&'a str, &'a str)],
 }
 
+/// The Rust type of the record at a path in a bound one.
+struct Nested<'a> {
+    name: &'a str,
+    path: &'a str,
+    rust: &'a str,
+}
+
 impl<'a> Network<'a> {
     /// Select Koob types as in [network()].
     pub fn new(folder: &'a str, names: &'a [&'a str]) -> Self {
@@ -36,6 +44,7 @@ impl<'a> Network<'a> {
             folder,
             names,
             types: false,
+            nested: Vec::new(),
             bindings: Vec::new(),
         }
     }
@@ -49,10 +58,20 @@ impl<'a> Network<'a> {
 
     /// Convert an integer record to and from an existing Rust record. Fields use
     /// snake case unless a pair gives a Koob name and its Rust path, e.g.
-    /// `("moveX", "held.move_x")`. Narrowing checks every integer.
+    /// `("moveX", "held.move_x")`, whose type [`Self::nested`] gives. Narrowing checks every
+    /// integer. A field of the Rust record that no Koob field goes to is an error from rustc.
     #[must_use]
     pub fn bind(mut self, name: &'a str, rust: &'a str, paths: &'a [(&'a str, &'a str)]) -> Self {
         self.bindings.push(Binding { name, rust, paths });
+        self
+    }
+
+    /// Give the Rust type of a record inside of the one that `name` is bound to, e.g.
+    /// `nested("Command", "held", "crate::Held")` for paths such as `held.move_x`.
+    /// A type with parameters needs an alias here.
+    #[must_use]
+    pub fn nested(mut self, name: &'a str, path: &'a str, rust: &'a str) -> Self {
+        self.nested.push(Nested { name, path, rust });
         self
     }
 
@@ -73,6 +92,11 @@ impl<'a> Network<'a> {
     }
 
     fn generate(&self, table: &Table) -> Result<String, String> {
+        self.source(table)
+            .map_err(|e| format!("{}: {e}", table.place()))
+    }
+
+    fn source(&self, table: &Table) -> Result<String, String> {
         if self.names.is_empty() {
             return Err("select at least one network type".into());
         }
@@ -83,12 +107,7 @@ impl<'a> Network<'a> {
             helpers: false,
         };
         for &name in self.names {
-            let record = table
-                .records
-                .iter()
-                .find(|r| r.name == name)
-                .ok_or_else(|| format!("{}: no Koob type named {name}", table.location(name)))?;
-            generator.record(record)?;
+            generator.record(table.declared(name)?)?;
         }
         for binding in &self.bindings {
             let name = binding.name;
@@ -96,12 +115,15 @@ impl<'a> Network<'a> {
                 .records
                 .iter()
                 .find(|r| r.name == name && generator.seen.contains_key(name))
-                .ok_or_else(|| {
-                    format!("{}: select {name} before binding it", table.location(name))
-                })?;
+                .ok_or_else(|| format!("select {name} before binding it"))?;
             binding
-                .emit(record, &mut generator.source)
-                .map_err(|e| format!("{}: {name}: {e}", table.location(name)))?;
+                .emit(record, &self.nested, &mut generator.source)
+                .map_err(|e| format!("{name}: {e}"))?;
+        }
+        for Nested { name, path, .. } in &self.nested {
+            if !self.bindings.iter().any(|b| b.name == *name) {
+                return Err(format!("bind {name} to say what is at {path} in it"));
+            }
         }
         let mut source = String::from("use amper_koob::network::Network as KoobNetwork;\n\n");
         if generator.helpers {
@@ -123,7 +145,7 @@ impl<'a> Network<'a> {
         }
         source.push_str("]);\n");
         Ok(format!(
-            "#[allow(non_snake_case, non_camel_case_types)]\nmod records {{\n{}}}\npub use records::*;\n",
+            "#[allow(non_snake_case, non_camel_case_types, bindings_with_variant_name)]\nmod records {{\n{}}}\npub use records::*;\n",
             indent(&source)
         ))
     }
@@ -182,39 +204,19 @@ impl<'a> Generator<'a> {
                 .clone()
                 .ok_or_else(|| format!("recursive network type {name}"));
         }
-        let location = || self.table.location(name);
-        if !identifier(name)
-            || matches!(
-                name,
-                "Id" | "NetId"
-                    | "Tick"
-                    | "Option"
-                    | "ArrayVec"
-                    | "String"
-                    | "Result"
-                    | "Self"
-                    | "KoobNetwork"
-                    | "Default"
-                    | "TryFrom"
-                    | "From"
-                    | "Vec"
-                    | "amper_core"
-                    | "amper_koob"
-                    | "amper_derive"
-                    | "values"
-                    | "COMPATIBILITY"
-            )
-        {
+        if name.contains('<') {
             return Err(format!(
-                "{}: unsupported network type name {name}",
-                location()
+                "{name} has type parameters, so declare a type without them for the network"
             ));
         }
-        if self.table.records.iter().filter(|r| r.name == name).count() != 1 {
-            return Err(format!("{}: ambiguous network type {name}", location()));
+        usable(name, name, TYPES)?;
+        if let Some(why) = self.table.ambiguous(name) {
+            return Err(why);
         }
         if record.fields.is_empty() {
-            return Err(format!("{}: empty network type {name}", location()));
+            return Err(format!(
+                "{name} has nothing to send, so give it a field in the rules or leave it out"
+            ));
         }
         self.seen.insert(name, None);
         let mut shape = Field {
@@ -224,17 +226,14 @@ impl<'a> Generator<'a> {
         };
         let mut types = Vec::new();
         for (field, codes) in &record.fields {
-            if !identifier(field) {
-                return Err(format!(
-                    "{}: unsupported Rust name {name}.{field}",
-                    location()
-                ));
-            }
+            // A case stands behind the name of its enum, where it hides nothing.
+            let taken = if record.cases { "" } else { FIELDS };
+            usable(&format!("{name}.{field}"), field, taken)?;
             let mut group = Vec::new();
             for &code in codes {
                 let ty = self
                     .field(code)
-                    .map_err(|e| format!("{}: {name}.{field}: {e}", location()))?;
+                    .map_err(|e| format!("{name}.{field}: {e}"))?;
                 shape.copy &= ty.copy;
                 shape.flat &= !record.cases && ty.flat;
                 group.push(ty.rust);
@@ -243,8 +242,7 @@ impl<'a> Generator<'a> {
         }
         if record.cases && record.fields.len() > 256 {
             return Err(format!(
-                "{}: {name} has more than 256 cases, which a byte can't count",
-                location()
+                "{name} has more than 256 cases, which a byte can't count"
             ));
         }
         record.emit(&shape, &types, &mut self.source);
@@ -282,11 +280,39 @@ fn indent(source: &str) -> String {
     out
 }
 
-fn identifier(name: &str) -> bool {
-    const RESERVED: &str = "as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final macro override priv typeof unsized virtual yield try gen _";
+/// Words that Rust reads as something else.
+const RESERVED: &str = "as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final macro override priv typeof unsized virtual yield try gen _";
+/// Types that would hide those the generated code uses, or that `amper_derive` knows by name.
+const TYPES: &str = "i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char str std Id NetId Tick Option ArrayVec String Result KoobNetwork Default TryFrom From Vec amper_core amper_koob amper_derive values records COMPATIBILITY";
+/// `let NAME = ...` compares with these instead of making a variable.
+const FIELDS: &str = "None Some Ok Err COMPATIBILITY";
+
+fn word(list: &str, name: &str) -> bool {
+    list.split_whitespace().any(|word| word == name)
+}
+
+fn plain(name: &str) -> bool {
     name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && !RESERVED.split_whitespace().any(|word| word == name)
+}
+
+fn identifier(name: &str) -> bool {
+    plain(name) && !word(RESERVED, name)
+}
+
+/// Whether a name of the rules can be one in the generated code. `whole` is how an error calls it.
+fn usable(whole: &str, name: &str, taken: &str) -> Result<(), String> {
+    if !plain(name) {
+        return Err(format!(
+            "{whole} becomes a name in Rust, so it can only have letters from a to z, digits and _"
+        ));
+    }
+    if word(RESERVED, name) || word(taken, name) {
+        return Err(format!(
+            "{name} already means something in Rust or Amper, so give {whole} another name in the rules"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -294,14 +320,211 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    fn order(code: usize) -> Table {
+        // Neither the comment nor the string declares anything.
+        let text =
+            "/*\ninterface Order\n*/\nconst s = \"type Order\"\ninterface Order { items: int }";
+        Table::of(text, &[("Order", false, &[("items", &[code])])])
+    }
+
+    #[test]
+    fn an_error_names_the_file_and_the_type_but_no_line() {
+        let rules = Network::new("rules", &["Order"]);
+        let mut table = order(0);
+        for (code, cause) in [
+            (8, "maps have no network encoding"),
+            (7, "recursive network type Order"),
+        ] {
+            table = order(code);
+            let error = rules.generate(&table).unwrap_err();
+            assert_eq!(error, format!("rules/order.koob: Order.items: {cause}"));
+        }
+        // With more files it can't know which one it is.
+        table.files.push(("rules/a.koob".into(), String::new()));
+        let error = rules.generate(&table).unwrap_err();
+        assert!(error.starts_with("rules: Order.items: "), "{error}");
+    }
+
+    #[test]
+    fn a_type_of_koobs_library_never_stands_for_one_of_the_rules() {
+        let input = Network::new("rules", &["Input"]);
+        let int: &[(&str, &[usize])] = &[("x", &[0])];
+        assert_eq!(
+            input.generate(&order(0)).unwrap_err(),
+            "rules/order.koob: the rules declare no type Input. Koob's own Input can't be sent \
+             by itself: declare a type under another name"
+        );
+        // An imported file can have one too, and then the name means both.
+        let table = Table::of("", &[("Input", false, int)]);
+        assert_eq!(
+            input.generate(&table).unwrap_err(),
+            "rules/order.koob: Koob has a type Input of its own, so give yours another name"
+        );
+        let table = Table::of("", &[("Order", false, int), ("Order", false, int)]);
+        assert_eq!(
+            Network::new("rules", &["Order"])
+                .generate(&table)
+                .unwrap_err(),
+            "rules/order.koob: 2 files declare a type Order, so give each its own name"
+        );
+        assert_eq!(
+            Network::new("rules", &["Ordr"])
+                .generate(&order(0))
+                .unwrap_err(),
+            "rules/order.koob: the rules declare no type Ordr, check the names for `network` \
+             in the build script. One with type parameters can't be sent"
+        );
+        assert_eq!(
+            Network::new("rules", &["Order"])
+                .generate(&Table::of("", &[("Order", false, &[])]))
+                .unwrap_err(),
+            "rules/order.koob: Order has nothing to send, so give it a field in the rules or \
+             leave it out"
+        );
+    }
+
+    #[test]
+    fn a_library_that_changed_says_what_to_mend() {
+        let mut table = order(0);
+        assert_eq!(table::starts_with_library(&table.records), Ok(()));
+        table.records[1].name = "Touch".into();
+        assert_eq!(
+            table::starts_with_library(&table.records).unwrap_err(),
+            "Koob's own types start with Input, Touch, and amper_koob_build expects Input, \
+             Finger: change LIBRARY in its network/table.rs"
+        );
+    }
+
+    #[test]
+    fn names_that_rust_cannot_have_are_refused_with_what_to_do() {
+        let error = |name: &str, cases, field: &str| {
+            let table = Table::of("", &[(name, cases, &[(field, &[0])])]);
+            let error = Network::new("rules", &[name]).generate(&table).err()?;
+            Some(error.strip_prefix("rules/order.koob: ").unwrap().to_owned())
+        };
+        for name in [
+            "u64", "i64", "bool", "f32", "str", "std", "records", "Vec", "Self", "Option",
+        ] {
+            assert_eq!(
+                error(name, false, "x").unwrap(),
+                format!(
+                    "{name} already means something in Rust or Amper, so give {name} another name in the rules"
+                )
+            );
+        }
+        for field in ["None", "Some", "COMPATIBILITY", "move", "self"] {
+            assert_eq!(
+                error("Order", false, field).unwrap(),
+                format!(
+                    "{field} already means something in Rust or Amper, so give Order.{field} another name in the rules"
+                )
+            );
+        }
+        assert_eq!(error("Order", true, "None"), None);
+        assert!(error("Order", true, "Self").is_some());
+        assert_eq!(
+            error("Order", true, "walk fast").unwrap(),
+            "Order.walk fast becomes a name in Rust, so it can only have letters from a to z, digits and _"
+        );
+        assert_eq!(
+            error("Box<int>", false, "x").unwrap(),
+            "Box<int> has type parameters, so declare a type without them for the network"
+        );
+    }
+
+    #[test]
+    fn a_dotted_path_needs_the_type_of_its_record() {
+        let table = Table::of("", &[("Order", false, &[("x", &[0]), ("press", &[0])])]);
+        let bound = |paths| Network::new("rules", &["Order"]).bind("Order", "crate::Order", paths);
+        let dotted = &[("x", "held.x")];
+        let missing = "rules/order.koob: Order: the Rust type of `held` is missing, add \
+                       .nested(\"Order\", \"held\", \"crate::...\")";
+        assert_eq!(bound(dotted).generate(&table).unwrap_err(), missing);
+        let source = bound(dotted)
+            .nested("Order", "held", "crate::Held")
+            .generate(&table)
+            .unwrap();
+        // Only a literal that names every field makes rustc notice one that is missing.
+        let back = source.split_once("impl TryFrom<Order>").unwrap().1;
+        assert!(back.contains("held: crate::Held {"), "{back}");
+        assert!(
+            !back.contains("default()") && !back.contains(".."),
+            "{back}"
+        );
+
+        let unused = bound(dotted).nested("Order", "held", "crate::Held").nested(
+            "Order",
+            "hold",
+            "crate::Held",
+        );
+        assert_eq!(
+            unused.generate(&table).unwrap_err(),
+            "rules/order.koob: Order: no path goes through `hold`"
+        );
+        let both =
+            bound(&[("x", "held.x"), ("press", "held")]).nested("Order", "held", "crate::Held");
+        assert_eq!(
+            both.generate(&table).unwrap_err(),
+            "rules/order.koob: Order: `held` is a number and a record"
+        );
+        let twice = bound(dotted).nested("Order", "held", "crate::Held").nested(
+            "Order",
+            "held",
+            "crate::Other",
+        );
+        assert_eq!(
+            twice.generate(&table).unwrap_err(),
+            "rules/order.koob: Order: `held` has more than one type, so keep only one \
+             .nested(\"Order\", \"held\", ...)"
+        );
+    }
+
+    #[test]
+    fn a_wrong_pair_in_bind_says_which_half_is_wrong() {
+        let table = Table::of("", &[("Order", false, &[("x", &[0])])]);
+        let error = |paths| {
+            let rules = Network::new("rules", &["Order"]).bind("Order", "crate::Order", paths);
+            rules.generate(&table).unwrap_err()
+        };
+        assert_eq!(
+            error(&[("y", "held.y")]),
+            "rules/order.koob: Order: the rules have no field y in it, check the pairs for \
+             `bind` in the build script"
+        );
+        assert_eq!(
+            error(&[("x", "held.0.x")]),
+            "rules/order.koob: Order: `held.0.x` for x has to be names of fields in Rust with \
+             dots between them, such as `held.move_x`"
+        );
+    }
+
+    #[test]
+    fn a_change_to_step_alone_changes_the_join() {
+        let rules = Network::new("rules", &["Order"]);
+        let mut table = order(0);
+        table.files[0]
+            .1
+            .push_str("\nfunction step(): int { return 1 }");
+        let first = rules.generate(&table).unwrap();
+        table.files[0].1 = table.files[0].1.replace("return 1", "return 2");
+        let second = rules.generate(&table).unwrap();
+        assert_ne!(
+            first.split_once("const COMPATIBILITY").unwrap().1,
+            second.split_once("const COMPATIBILITY").unwrap().1
+        );
+    }
+
     #[test]
     fn the_fingerprint_knows_the_version_but_not_the_line_ends() {
         let files = |text: &str| vec![("rules/a.koob".to_owned(), text.to_owned())];
         let unix = fingerprint(&["1", "1"], &files("interface A {\n  x: int\n}\n"));
         let windows = fingerprint(&["1", "1"], &files("interface A {\r\n  x: int\r\n}\r\n"));
         assert_eq!(unix, windows);
-        let other = fingerprint(&["2", "1"], &files("interface A {\n  x: int\n}\n"));
-        assert_ne!(unix, other);
+        // Koob's version is the first one and Amper's the second.
+        for versions in [["2", "1"], ["1", "2"]] {
+            let other = fingerprint(&versions, &files("interface A {\n  x: int\n}\n"));
+            assert_ne!(unix, other, "{versions:?}");
+        }
     }
     /// The commit or version in a `Cargo.lock`.
     fn locked(lock: &str) -> &str {

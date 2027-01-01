@@ -12,5 +12,6 @@ fn main() {
                 ("aimZ", "held.aim_z"),
             ],
         )
+        .nested("Command", "held", "crate::practice::rules::Held")
         .build();
 }
