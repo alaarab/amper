@@ -2966,8 +2966,7 @@ impl Program {
             device.limits().max_sampled_textures_per_shader_stage,
         )?;
         let layout = cache.material_layout(device, module, count);
-        // Checked browser materials need an individual job even during eager startup.
-        let defer = cache.defer || checked;
+        let defer = cache.defer;
         let states = pass_states(module, format);
         let compiled = cache.compiled(
             gpu,

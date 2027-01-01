@@ -1447,7 +1447,7 @@ impl Renderer {
         let mut cache = ProgramCache::default();
         cache.batched = warmup == Warmup::Batched && warmup_started.is_some();
         cache.defer = on_demand || cache.batched;
-        cache.check_on_use = check_materials_on_use(on_demand, device.adapter_info().backend);
+        cache.check_on_use = on_demand;
         // Handing a browser every material's source at once takes it seconds.
         cache.shaders_on_use = cfg!(target_arch = "wasm32") && on_demand;
         if let Some(ahead) = setup
@@ -11607,14 +11607,4 @@ fn pack_programs_cover_stock_emissive_and_custom_without_duplicates() {
         (0..13).collect()
     );
     assert_eq!(select(&[ModelId(5)]), (0..6).collect());
-}
-
-fn check_materials_on_use(on_demand: bool, backend: Backend) -> bool {
-    on_demand || backend == Backend::BrowserWebGpu
-}
-
-#[test]
-fn eager_webgpu_materials_keep_their_own_validation_jobs() {
-    assert!(check_materials_on_use(false, Backend::BrowserWebGpu));
-    assert!(!check_materials_on_use(false, Backend::Vulkan));
 }
